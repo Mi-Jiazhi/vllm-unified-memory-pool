@@ -624,6 +624,8 @@ class PeerFetchSession:
         self._writeback_status_stream: torch.cuda.Stream | None = None
         # Route 2 NVLS: Decode listens for the Prefill-exported MC POSIX FD.
         self._nvls_enabled = bool(config.nvls_multicast)
+        self._nvls_leader_only = bool(config.nvls_multicast and config.nvls_leader_only)
+        self._nvls_tp_rank = 0
         self._nvls_alloc_bytes = 0
         self._nvls_listener = None
         self._nvls_socket_path: str | None = None
@@ -931,6 +933,11 @@ class PeerFetchSession:
             }
         return payload
 
+    @property
+    def nvls_follower_only(self) -> bool:
+        """True on Decode TP1..K-1 when NVLS leader-only publish is active."""
+        return bool(self._nvls_leader_only and self._nvls_tp_rank > 0)
+
     def ensure_nvls_listener(
         self,
         *,
@@ -942,6 +949,7 @@ class PeerFetchSession:
         """Start the Decode-side UDS acceptor that receives the Prefill MC FD."""
         if not self._nvls_enabled:
             raise RuntimeError("NVLS listener requested but nvls_multicast is off")
+        self._nvls_tp_rank = int(tp_rank)
         if self._nvls_listener is not None and self._nvls_socket_path is not None:
             return self._nvls_socket_path
         from vllm.v1.unified_kv.nvls_fd_broker import (
@@ -1232,6 +1240,7 @@ class PeerFetchSession:
             0,
             int(staging_slot_base),
             **masks,
+            **({"follower_only": True} if self.nvls_follower_only else {}),
         )
         # Step 5: the side stream may only start waiting for completion after
         # the request is visible, so it waits on an event recorded here. The
@@ -1359,6 +1368,9 @@ class PeerFetchSession:
                     tb_policy=int(tb_args[8]),
                     tb_log2_decay=float(tb_args[9]),
                 )
+            dpm_flags = int(dpm.get("flags", 0))
+            if self.nvls_follower_only:
+                dpm_flags |= 1 << 3  # kDpmFlagFollowerOnly
             self._ext.detect_publish_map(
                 topk_indices,
                 dpm["block_table"],
@@ -1391,7 +1403,7 @@ class PeerFetchSession:
                 out_indices,
                 out_counts,
                 cand_out=dpm["candidates"],
-                flags=int(dpm.get("flags", 0)),
+                flags=dpm_flags,
                 **tb_kwargs,
                 **dpm_multi_kwargs,
             )
@@ -1471,6 +1483,7 @@ class PeerFetchSession:
                 if reservation.active_words > 0
                 else {}
             ),
+            **({"follower_only": True} if self.nvls_follower_only else {}),
         )
         reservation.published = True
         # Only the side-stream completion wait consumes the published event.

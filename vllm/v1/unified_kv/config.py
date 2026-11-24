@@ -518,6 +518,11 @@ class UnifiedKVConfig:
     # Skip redundant paged_mqa_logits + topk on Decode TP1..TP(K-1) since TP0's
     # topk_indices overwrites theirs via broadcast (also tightens gather skew).
     nvls_skip_slave_indexer: bool = True
+    # Leader-only NVLS publish: all K Decode TP ranks compute local DPM/map
+    # from the broadcast topk_indices, but only TP0 publishes FetchRequest to
+    # Prefill; Prefill skips gather+cmp and broadcasts KV + completion_seq to
+    # all K ranks immediately.
+    nvls_leader_only: bool = False
 
     @property
     def archive_transport_enabled(self) -> bool:
@@ -1686,4 +1691,5 @@ def _parse_unified_kv_config(
         nvls_skip_slave_indexer=_parse_bool(
             env, "UNIFIED_KV_NVLS_SKIP_SLAVE_INDEXER", default=True
         ),
+        nvls_leader_only=_parse_bool(env, "UNIFIED_KV_NVLS_LEADER_ONLY", default=False),
     )

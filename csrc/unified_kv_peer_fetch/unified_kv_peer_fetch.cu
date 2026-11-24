@@ -434,7 +434,9 @@ struct UkvNvlsPersistentArgs {
   uint64_t gather_grace_ns;
   int token_rows;
   uint32_t row_page_rows;
-  int fast_cmp;  // 1 = compare header+offsets only (when Decode syncs topk)
+  int fast_cmp;     // 1 = compare header+offsets only (when Decode syncs topk)
+  int leader_only;  // 1 = only TP0 publishes FetchRequest; P broadcasts to all
+                    // K
 };
 
 // ---------------------------------------------------------------------------
@@ -974,7 +976,7 @@ __global__ void __launch_bounds__(kPublishThreads)
     if (total_out != nullptr) {
       *total_out = running;
     }
-    if (publish != 0 && !overflow) {
+    if (publish == 1 && !overflow) {
       int iters = 0;
       while (ukv_acquire_load_u32(&control->request_ready) != 0u) {
         if (slot_wait_iters > 0 && ++iters > slot_wait_iters) {
@@ -987,7 +989,7 @@ __global__ void __launch_bounds__(kPublishThreads)
     }
   }
   __syncthreads();
-  const bool publish_wire = (publish != 0) && (s_skip_wire == 0);
+  const bool publish_wire = (publish == 1) && (s_skip_wire == 0);
 
   for (int r = threadIdx.x; r <= num_requests; r += blockDim.x) {
     offsets_out[r] = s_offsets[r];
@@ -1063,7 +1065,12 @@ __global__ void __launch_bounds__(kPublishThreads)
     __syncthreads();
   }
 
-  if (threadIdx.x == 0 && publish_wire && s_skip_wire == 0) {
+  if (threadIdx.x == 0 && publish == 2 && s_skip_wire == 0 &&
+      request != nullptr) {
+    if (s_offsets[num_requests] > 0) {
+      request->fetch_seq = fetch_seq;
+    }
+  } else if (threadIdx.x == 0 && publish_wire && s_skip_wire == 0) {
     request->request_count = static_cast<uint32_t>(num_requests);
     request->layer_index = layer_index;
     request->fetch_seq = fetch_seq;
@@ -1548,6 +1555,9 @@ struct UkvFusedPublishArgs {
   int32_t* stage_scratch;
   // Optional active bitmap word bound per request (0 -> page_stride / 32).
   int active_words;
+  // 1 = NVLS leader-only follower (TP1..K-1): stamp local fetch_seq only,
+  // skip slot_wait / FetchRequest payload / request_ready release.
+  int follower_only;
 };
 
 constexpr int kStageWholeOff = 0;
@@ -2387,10 +2397,15 @@ __global__ void __launch_bounds__(kPublishThreads)
   const int words_per_lane = (words + 31) / 32;
   const bool multi_prod =
       (f.num_producers > 1 && f.req_producer_slots != nullptr);
+  const bool follower_only = (f.follower_only != 0);
   const bool publish =
-      multi_prod
-          ? (f.multi_requests[0] != nullptr && f.multi_controls[0] != nullptr)
-          : (f.request != nullptr && f.control != nullptr);
+      !follower_only &&
+      (multi_prod
+           ? (f.multi_requests[0] != nullptr && f.multi_controls[0] != nullptr)
+           : (f.request != nullptr && f.control != nullptr));
+  const bool follower_stamp_seq =
+      follower_only &&
+      (multi_prod ? (f.multi_requests[0] != nullptr) : (f.request != nullptr));
   const bool grouping = f.packed != nullptr && f.selected != nullptr;
 
   const int W =
@@ -2825,6 +2840,23 @@ __global__ void __launch_bounds__(kPublishThreads)
     __threadfence_system();
     ukv_release_store_u32(&f.control->request_ready, 1u);
     ukv_debug_stamp(f.debug_ts, 9);
+  } else if (threadIdx.x == 0 && follower_stamp_seq && s_skip_wire == 0) {
+    if (multi_prod) {
+      int32_t p_pages[UKV_MAX_PRODUCERS] = {0};
+      for (int r = 0; r < num_requests; ++r) {
+        const int p = f.req_producer_slots[r];
+        if (p >= 0 && p < f.num_producers) {
+          p_pages[p] += s_offsets[r + 1] - s_offsets[r];
+        }
+      }
+      for (int p = 0; p < f.num_producers; ++p) {
+        if (p_pages[p] > 0 && f.multi_requests[p] != nullptr) {
+          f.multi_requests[p]->fetch_seq = f.multi_fetch_seqs[p];
+        }
+      }
+    } else if (s_offsets[num_requests] > 0) {
+      f.request->fetch_seq = f.fetch_seq;
+    }
   }
 
   // Selected CSR emission for FUSED_GROUPING + clean selected &
@@ -3276,10 +3308,15 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
   const int words = f.page_stride / 32;
   const bool multi_prod =
       (f.num_producers > 1 && f.req_producer_slots != nullptr);
+  const bool follower_only = (f.follower_only != 0);
   const bool publish =
-      multi_prod
-          ? (f.multi_requests[0] != nullptr && f.multi_controls[0] != nullptr)
-          : (f.request != nullptr && f.control != nullptr);
+      !follower_only &&
+      (multi_prod
+           ? (f.multi_requests[0] != nullptr && f.multi_controls[0] != nullptr)
+           : (f.request != nullptr && f.control != nullptr));
+  const bool follower_stamp_seq =
+      follower_only &&
+      (multi_prod ? (f.multi_requests[0] != nullptr) : (f.request != nullptr));
   FetchControl* const fault_ctl = multi_prod ? f.multi_controls[0] : f.control;
   const bool grouping = f.packed != nullptr && f.selected != nullptr;
 
@@ -3545,6 +3582,16 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
           ukv_release_store_u32(&f.control->request_ready, 1u);
           ukv_debug_stamp(f.debug_ts, 9);
         }
+      } else if (follower_stamp_seq && !page_ovf && !rows_ovf) {
+        if (multi_prod) {
+          for (int p = 0; p < f.num_producers; ++p) {
+            if (s_p_page_off[p] > 0 && f.multi_requests[p] != nullptr) {
+              f.multi_requests[p]->fetch_seq = f.multi_fetch_seqs[p];
+            }
+          }
+        } else if (f.offsets_out[num_requests] > 0) {
+          f.request->fetch_seq = f.fetch_seq;
+        }
       }
       f.sync[0] = 0u;
     }
@@ -3685,10 +3732,15 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
   const int scan_pages = scan_words << 5;
   const bool multi_prod =
       (f.num_producers > 1 && f.req_producer_slots != nullptr);
+  const bool follower_only = (f.follower_only != 0);
   const bool publish =
-      multi_prod
-          ? (f.multi_requests[0] != nullptr && f.multi_controls[0] != nullptr)
-          : (f.request != nullptr && f.control != nullptr);
+      !follower_only &&
+      (multi_prod
+           ? (f.multi_requests[0] != nullptr && f.multi_controls[0] != nullptr)
+           : (f.request != nullptr && f.control != nullptr));
+  const bool follower_stamp_seq =
+      follower_only &&
+      (multi_prod ? (f.multi_requests[0] != nullptr) : (f.request != nullptr));
   FetchControl* const fault_ctl = multi_prod ? f.multi_controls[0] : f.control;
   const bool grouping =
       (!kFastSimple) && (f.packed != nullptr && f.selected != nullptr);
@@ -4408,6 +4460,17 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
         ukv_debug_stamp(f.debug_ts, 9);
       }
     }
+  } else if (request == 0 && follower_stamp_seq && !page_ovf && !rows_ovf) {
+    if (multi_prod) {
+      if (static_cast<int>(threadIdx.x) < f.num_producers) {
+        const int p = static_cast<int>(threadIdx.x);
+        if (s_p_page_off[p] > 0 && f.multi_requests[p] != nullptr) {
+          f.multi_requests[p]->fetch_seq = f.multi_fetch_seqs[p];
+        }
+      }
+    } else if (threadIdx.x == 0 && s_meta[12] > 0) {
+      f.request->fetch_seq = f.fetch_seq;
+    }
   }
 
   // Post-release cleanup & optional admission grouping (overlapped with TMA &
@@ -4489,6 +4552,7 @@ constexpr int kDpmMaxCompactPages = 2048;
 constexpr uint32_t kDpmFlagSkipPlanOut = 1u << 0;
 constexpr uint32_t kDpmFlagSkipTailFill = 1u << 1;
 constexpr uint32_t kDpmFlagSkipTbStats = 1u << 2;
+constexpr uint32_t kDpmFlagFollowerOnly = 1u << 3;
 
 constexpr int kDpmStatRemoteTokens = 0;
 constexpr int kDpmStatHits = 1;
@@ -4605,10 +4669,15 @@ __global__ void __launch_bounds__(kThreads, 1)
   const int active_words = active_pages >> 5;
   const bool multi_prod =
       (a.num_producers > 1 && a.req_producer_slots != nullptr);
+  const bool follower_only = (a.flags & kDpmFlagFollowerOnly) != 0u;
   const bool publish =
-      multi_prod
-          ? (a.multi_requests[0] != nullptr && a.multi_controls[0] != nullptr)
-          : (a.request != nullptr && a.control != nullptr);
+      !follower_only &&
+      (multi_prod
+           ? (a.multi_requests[0] != nullptr && a.multi_controls[0] != nullptr)
+           : (a.request != nullptr && a.control != nullptr));
+  const bool follower_stamp_seq =
+      follower_only &&
+      (multi_prod ? (a.multi_requests[0] != nullptr) : (a.request != nullptr));
   FetchControl* const fault_ctl = multi_prod ? a.multi_controls[0] : a.control;
 
   // Dynamic SMEM layout:
@@ -5454,6 +5523,22 @@ __global__ void __launch_bounds__(kThreads, 1)
   // out). The last CTA for producer `p` writes the 4 header words, executes ONE
   // __threadfence_system(), and fires st.release.sys(request_ready = 1) right
   // away — without waiting for slower CTAs on other producers!
+  if (follower_stamp_seq && s_meta[13] == 0 && request == 0) {
+    // NVLS leader-only follower (TP1..K-1): P reads only TP0's FetchRequest
+    // and broadcasts completion_seq to all K ranks. Stamp only this rank's
+    // local FetchRequest::fetch_seq (target word for FlashMLA extra_kv_wait)
+    // for producers that have miss pages — zero NVLink traffic, zero fence.
+    if (multi_prod) {
+      if (static_cast<int>(threadIdx.x) < a.num_producers) {
+        const int p = static_cast<int>(threadIdx.x);
+        if (s_p_page_off[p] > 0 && a.multi_requests[p] != nullptr) {
+          a.multi_requests[p]->fetch_seq = a.multi_fetch_seqs[p];
+        }
+      }
+    } else if (threadIdx.x == 0 && s_meta[12] > 0) {
+      a.request->fetch_seq = a.fetch_seq;
+    }
+  }
   const bool need_wire_sync = publish && (s_meta[13] == 0);
   if (need_wire_sync) {
     __syncthreads();
@@ -9467,6 +9552,61 @@ __global__ __launch_bounds__(512, 1) void ukv_peer_fetch_nvls_persistent_kernel(
           ukv_release_store_u32(&args.consumer_controls[c]->request_ready, 0u);
           atomicExch(args.snapshot_seq, round);
         }
+      } else if (args.leader_only != 0) {
+        // Leader-only NVLS fast path: only TP0 (consumer 0) publishes
+        // FetchRequest and sets request_ready=1. P snapshots consumer 0
+        // immediately (zero gather wait, zero cmp), executes one multimem.st
+        // multicast into all K Decode staging buffers, and releases all K
+        // completion_seq words with snapshot->fetch_seq.
+        if (threadIdx.x == 0) {
+          s_t_gather_ns = 0ull;
+          s_t_snap_ns = 0ull;
+          s_t_cmp_ns = 0ull;
+          while (true) {
+            if (atomicAdd(args.stop_flag, 0) != 0) {
+              s_state = 1u;
+              break;
+            }
+            if (ukv_acquire_load_u32(
+                    &args.consumer_controls[0]->request_ready) != 0u) {
+              s_state = 2u;
+              break;
+            }
+            __nanosleep(256);
+          }
+        }
+        __syncthreads();
+        if (s_state == 1u) {
+          if (threadIdx.x == 0) {
+            atomicExch(args.snapshot_seq, 0xffffffffu);
+          }
+          return;
+        }
+        uint64_t t_snap0 = 0ull;
+        if (threadIdx.x == 0) {
+          t_snap0 = ukv_globaltimer();
+        }
+        snapshot_from_consumer(0);
+        if (threadIdx.x == 0) {
+          s_t_snap_ns = ukv_globaltimer() - t_snap0;
+          const uint32_t fseq = snapshot->fetch_seq;
+          for (int c = 1; c < K; ++c) {
+            args.round_fetch_seqs[c] = fseq;
+          }
+          if (args.nvls_stats != nullptr) {
+            args.nvls_stats[3] += 1ull;
+            args.nvls_stats[0] += 1ull;
+            args.nvls_stats[15] += s_t_snap_ns;
+            args.nvls_stats[18] += static_cast<uint64_t>(
+                snapshot->request_page_offsets[snapshot->request_count]);
+          }
+          *args.next_page_index = 0u;
+          *args.round_dispatch_mode = 0u;
+          __threadfence_system();
+          s_t_copy_start = ukv_globaltimer();
+          atomicExch(args.snapshot_seq, round);
+          ukv_release_store_u32(&args.consumer_controls[0]->request_ready, 0u);
+        }
       } else {
         if (threadIdx.x == 0) {
           s_t_gather_ns = 0ull;
@@ -11037,7 +11177,7 @@ ukv_build_and_publish_plan(
     const c10::optional<torch::Tensor>& whole_pages_out,
     int64_t max_miss_pages = 0,
     const c10::optional<torch::Tensor>& staging_rows_out = c10::nullopt,
-    int64_t max_staging_rows = 0) {
+    int64_t max_staging_rows = 0, bool follower_only = false) {
   TORCH_CHECK(max_miss_pages >= 0, "max_miss_pages must be non-negative");
   const int page_cap = max_miss_pages == 0
                            ? UKV_MAX_MISS_PAGES
@@ -11180,7 +11320,9 @@ ukv_build_and_publish_plan(
 
   auto* control = reinterpret_cast<FetchControl*>(control_ptr);
   auto* request = reinterpret_cast<FetchRequest*>(request_ptr);
-  const int publish = (control != nullptr && request != nullptr) ? 1 : 0;
+  const int publish =
+      follower_only ? ((request != nullptr) ? 2 : 0)
+                    : ((control != nullptr && request != nullptr) ? 1 : 0);
 
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const int64_t total = static_cast<int64_t>(num_tokens) * topk;
@@ -11772,8 +11914,8 @@ void ukv_publish_and_map(
     const c10::optional<torch::Tensor>& req_producer_slots = c10::nullopt,
     const std::vector<int64_t>& multi_control_ptrs = {},
     const std::vector<int64_t>& multi_request_ptrs = {},
-    const std::vector<int64_t>& multi_fetch_seqs = {},
-    int64_t active_words = 0) {
+    const std::vector<int64_t>& multi_fetch_seqs = {}, int64_t active_words = 0,
+    bool follower_only = false) {
   TORCH_CHECK(num_requests > 0 && num_requests <= UKV_MAX_BATCH_REQUESTS,
               "num_requests must be in (0, ", UKV_MAX_BATCH_REQUESTS, "]");
   const bool token_rows = staging_rows_out.has_value();
@@ -11976,6 +12118,7 @@ void ukv_publish_and_map(
   f.active_words = (active_words > 0 && active_words < stride_words)
                        ? static_cast<int>(active_words)
                        : 0;
+  f.follower_only = follower_only ? 1 : 0;
   if (token_rows) {
     static const bool use_multi_cta = []() {
       const char* v = std::getenv("UNIFIED_KV_TOKEN_ROWS_MULTI_CTA");
@@ -14489,6 +14632,9 @@ void ukv_prefill_start_nvls_worker(
   args.row_page_rows = row_layout.page_rows;
   const char* fast_cmp_env = getenv("UNIFIED_KV_NVLS_FAST_CMP");
   args.fast_cmp = (fast_cmp_env == nullptr || fast_cmp_env[0] != '0') ? 1 : 0;
+  const char* leader_only_env = getenv("UNIFIED_KV_NVLS_LEADER_ONLY");
+  args.leader_only =
+      (leader_only_env != nullptr && leader_only_env[0] != '0') ? 1 : 0;
 
   const char* nvls_thr_env = getenv("UNIFIED_KV_NVLS_THREADS");
   const int nvls_threads =
@@ -15589,7 +15735,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("full_pages_per_request") = 0,
         py::arg("whole_pages_out") = py::none(), py::arg("max_miss_pages") = 0,
         py::arg("staging_rows_out") = py::none(),
-        py::arg("max_staging_rows") = 0);
+        py::arg("max_staging_rows") = 0, py::arg("follower_only") = false);
   m.def("group_pages_on_device", &ukv_group_pages_on_device,
         py::arg("page_ids"), py::arg("remote_pages"), py::arg("is_valid"),
         py::arg("token_to_request"), py::arg("num_requests"));
@@ -15756,7 +15902,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("multi_control_ptrs") = std::vector<int64_t>{},
       py::arg("multi_request_ptrs") = std::vector<int64_t>{},
       py::arg("multi_fetch_seqs") = std::vector<int64_t>{},
-      py::arg("active_words") = 0);
+      py::arg("active_words") = 0, py::arg("follower_only") = false);
   m.def("can_detect_publish_map", &ukv_can_detect_publish_map,
         py::arg("num_requests"), py::arg("active_pages"),
         py::arg("has_tokbuf") = false, py::arg("tokbuf_slots") = 0);
