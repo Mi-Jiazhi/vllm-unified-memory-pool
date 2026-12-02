@@ -1606,7 +1606,11 @@ class SparseMLAUnifiedKVDecoder:
                                 is not None
                             ):
                                 dpm_flags |= _DPM_FLAG_SKIP_TAIL_FILL
-                            if token_buffer_args is not None:
+                            if (
+                                token_buffer_args is not None
+                                and os.environ.get("UNIFIED_KV_LOG_MISS_STATS", "0")
+                                != "1"
+                            ):
                                 dpm_flags |= _DPM_FLAG_SKIP_TB_STATS
                         reservation.detect_publish_map_args = {
                             "block_table": block_table,
