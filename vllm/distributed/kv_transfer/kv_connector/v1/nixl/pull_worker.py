@@ -102,6 +102,7 @@ _WARM_MAX_INFLIGHT_HANDLES = int(
 # pull (bypasses NIXL UCX CPU descriptor assembly & soft protocol stack).
 _IPC_WARM_PULL = os.environ.get("UNIFIED_KV_IPC_WARM_PULL", "0") == "1"
 _IPC_WARM_CTAS = max(1, int(os.environ.get("UNIFIED_KV_IPC_WARM_CTAS", "4")))
+_IPC_WARM_TRACE_DIR = os.environ.get("UNIFIED_KV_IPC_WARM_TRACE_DIR", "").strip()
 # Background NIXL notification poller on producers so UKV_GPU_OWNER_BIND and
 # UKV_WARM_DONE are answered within ~2ms even while the producer DP rank is
 # running execute_dummy_batch or a long prefill chunk.
@@ -617,9 +618,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._main_get_fin_ms: float = 0.0
         # WP-O2b: CUDA IPC static warm pull state
         self._ipc_warm_stream: torch.cuda.Stream | None = None
-        self._ipc_warm_inflight: dict[str, tuple[torch.cuda.Event, float, int, int]] = {}
+        self._ipc_warm_inflight: dict[str, tuple[Any, ...]] = {}
         self._ipc_warm_scratch_ring: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
         self._ipc_warm_ring_idx: int = 0
+        self._ipc_warm_ts_ring: list[list[Any]] = []
+        self._ipc_warm_trace_fh: Any = None
+        self._ipc_warm_trace_last_clock: float = 0.0
+        self._ipc_warm_trace_ext: Any = None
         self._ipc_warm_stats_last_log: float = time.monotonic()
         self._ipc_warm_req_ms: list[float] = []
         self._ipc_warm_cpu_ms: float = 0.0
@@ -1713,6 +1718,70 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             self._ipc_warm_scratch_ring.append(slot)
         return slot
 
+    def _ensure_ipc_warm_trace(self, device: torch.device, ext: Any) -> Any:
+        """Lazily open per-rank IPC handoff trace JSONL and emit clock anchor."""
+        if not _IPC_WARM_TRACE_DIR:
+            return None
+        fh = self._ipc_warm_trace_fh
+        if fh is None:
+            import socket
+
+            os.makedirs(_IPC_WARM_TRACE_DIR, exist_ok=True)
+            host_tag = (
+                os.environ.get("VLLM_HOST_IP", "").strip() or socket.gethostname()
+            )
+            pp_rank = pipeline_stage(self)[0]
+            dev_idx = int(device.index or 0)
+            path = os.path.join(
+                _IPC_WARM_TRACE_DIR,
+                f"ipc_warm_{host_tag}_pp{pp_rank}_tp{self.tp_rank}_gpu{dev_idx}_pid{os.getpid()}.jsonl",
+            )
+            fh = open(path, "w", encoding="utf-8")
+            self._ipc_warm_trace_fh = fh
+            self._ipc_warm_trace_ext = ext
+            self._emit_ipc_warm_clock_anchor(dev_idx, ext)
+        return fh
+
+    def _emit_ipc_warm_clock_anchor(self, dev_idx: int, ext: Any) -> None:
+        fh = self._ipc_warm_trace_fh
+        if fh is None or ext is None or not hasattr(ext, "read_globaltimer"):
+            return
+        try:
+            h_ns, g_ns, unc_ns = ext.read_globaltimer(dev_idx)
+            fh.write(
+                json.dumps(
+                    {
+                        "kind": "clock",
+                        "host_ns": int(h_ns),
+                        "gpu_ns": int(g_ns),
+                        "uncertainty_ns": int(unc_ns),
+                        "decode_gpu": dev_idx,
+                        "tp_rank": int(self.tp_rank),
+                        "pp_rank": int(pipeline_stage(self)[0]),
+                    }
+                )
+                + "\n"
+            )
+            fh.flush()
+            self._ipc_warm_trace_last_clock = time.monotonic()
+        except Exception:
+            logger.debug("IPC warm clock anchor failed", exc_info=True)
+
+    def _acquire_ipc_warm_ts_slot(self, device: torch.device) -> list[Any]:
+        """Acquire a free (ev, h_ts[2], d_ts[2]) slot for GPU %globaltimer."""
+        for slot in self._ipc_warm_ts_ring:
+            ev = slot[0]
+            if ev is None or ev.query():
+                return slot
+        slot = [
+            None,
+            torch.empty(2, dtype=torch.int64, pin_memory=True),
+            torch.empty(2, dtype=torch.int64, device=device),
+        ]
+        if len(self._ipc_warm_ts_ring) < 32:
+            self._ipc_warm_ts_ring.append(slot)
+        return slot
+
     def _try_ipc_warm_pull(
         self,
         req_id: str,
@@ -1736,6 +1805,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             return False
 
         t0 = time.perf_counter()
+        submit_wall_ns = time.time_ns() if _IPC_WARM_TRACE_DIR else 0
         groups = self._build_static_warm_ipc_groups(
             meta, engine_id, remote_rank, remote_regions
         )
@@ -1749,11 +1819,31 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             self._ipc_warm_stream = torch.cuda.Stream(device=device, priority=0)
         stream = self._ipc_warm_stream
 
+        trace_fh = self._ensure_ipc_warm_trace(device, ext)
+        ts_slot = (
+            self._acquire_ipc_warm_ts_slot(device)
+            if (
+                trace_fh is not None
+                and hasattr(ext, "stamp_globaltimer_on_stream")
+            )
+            else None
+        )
+        producer_gpu = -1
+        if trace_fh is not None:
+            sess_entry = getattr(negotiator, "_sessions_by_engine", {}).get(engine_id)
+            if sess_entry is not None:
+                producer_gpu = int(
+                    sess_entry[1].capabilities.get("prefill_device", -1)
+                )
+
         total_bytes = 0
         total_items = 0
+        num_buckets = 0
         used_slots: list[list[Any]] = []
         used_slot_ids: set[int] = set()
         with torch.cuda.stream(stream):
+            if ts_slot is not None:
+                ext.stamp_globaltimer_on_stream(ts_slot[2], 0)
             for nbytes, (s_off, d_off) in groups.items():
                 n = int(s_off.size)
                 if n == 0:
@@ -1774,10 +1864,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 used_slots.append(slot)
                 total_bytes += n * int(nbytes)
                 total_items += n
+                num_buckets += 1
+            if ts_slot is not None:
+                ext.stamp_globaltimer_on_stream(ts_slot[2], 1)
+                ts_slot[1].copy_(ts_slot[2], non_blocking=True)
             ev = torch.cuda.Event()
             ev.record(stream)
         for slot in used_slots:
             slot[0] = ev
+        if ts_slot is not None:
+            ts_slot[0] = ev
 
         self._ipc_warm_cpu_ms += (time.perf_counter() - t0) * 1e3
         if _PAGE_HASH:
@@ -1816,7 +1912,25 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             self._queue_initial_handoff_release(req_id, meta)
             return True
 
-        self._ipc_warm_inflight[req_id] = (ev, t0, total_bytes, total_items)
+        trace_meta = (
+            (
+                engine_id,
+                producer_gpu,
+                int(device.index or 0),
+                num_buckets,
+                submit_wall_ns,
+                ts_slot,
+            )
+            if trace_fh is not None
+            else None
+        )
+        self._ipc_warm_inflight[req_id] = (
+            ev,
+            t0,
+            total_bytes,
+            total_items,
+            trace_meta,
+        )
         self._recving_transfers.setdefault(req_id, [])
         self._queue_initial_handoff_release(req_id, meta)
         return True
@@ -2275,13 +2389,54 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             return done
         if self._ipc_warm_inflight or self._ipc_warm_req_ms:
             now_perf = time.perf_counter()
+            done_wall_ns = time.time_ns() if self._ipc_warm_trace_fh is not None else 0
             ipc_done: list[str] = []
-            for req_id, (ev, t0, nbytes, nitems) in self._ipc_warm_inflight.items():
+            for req_id, entry in self._ipc_warm_inflight.items():
+                ev, t0, nbytes, nitems = entry[0], entry[1], entry[2], entry[3]
                 if ev.query():
                     ipc_done.append(req_id)
                     self._ipc_warm_req_ms.append((now_perf - t0) * 1e3)
                     self._ipc_warm_bytes += nbytes
                     self._ipc_warm_items += nitems
+                    trace_meta = entry[4] if len(entry) > 4 else None
+                    if trace_meta is not None and self._ipc_warm_trace_fh is not None:
+                        (
+                            p_eng,
+                            p_gpu,
+                            d_gpu,
+                            n_buckets,
+                            sub_ns,
+                            ts_slot,
+                        ) = trace_meta
+                        g_start = 0
+                        g_end = 0
+                        if ts_slot is not None:
+                            h_ts = ts_slot[1]
+                            g_start = int(h_ts[0].item()) & 0xFFFFFFFFFFFFFFFF
+                            g_end = int(h_ts[1].item()) & 0xFFFFFFFFFFFFFFFF
+                        self._ipc_warm_trace_fh.write(
+                            json.dumps(
+                                {
+                                    "kind": "ipc_warm",
+                                    "req_id": req_id,
+                                    "producer_engine_id": p_eng,
+                                    "producer_gpu": p_gpu,
+                                    "decode_gpu": d_gpu,
+                                    "tp_rank": int(self.tp_rank),
+                                    "pp_rank": int(pipeline_stage(self)[0]),
+                                    "bytes": int(nbytes),
+                                    "items": int(nitems),
+                                    "buckets": int(n_buckets),
+                                    "ctas": int(_IPC_WARM_CTAS),
+                                    "submit_wall_ns": int(sub_ns),
+                                    "done_wall_ns": int(done_wall_ns),
+                                    "gpu_start_ns": int(g_start),
+                                    "gpu_end_ns": int(g_end),
+                                }
+                            )
+                            + "\n"
+                        )
+                        self._ipc_warm_trace_fh.flush()
             for req_id in ipc_done:
                 self._ipc_warm_inflight.pop(req_id, None)
                 transfers.pop(req_id, None)
@@ -2290,6 +2445,15 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 done.discard(req_id)
                 transfers.setdefault(req_id, [])
             now_m = time.monotonic()
+            if (
+                self._ipc_warm_trace_fh is not None
+                and now_m - self._ipc_warm_trace_last_clock >= 30.0
+                and self._packed_kv_storage is not None
+            ):
+                self._emit_ipc_warm_clock_anchor(
+                    int(self._packed_kv_storage.device.index or 0),
+                    self._ipc_warm_trace_ext,
+                )
             if now_m - self._ipc_warm_stats_last_log >= 10.0:
                 if self._ipc_warm_req_ms:
                     rms = sorted(self._ipc_warm_req_ms)
