@@ -143,9 +143,9 @@ class C4ABundleAllocator:
             slice_blocks = bundle.blocks[start:end]
             if None not in slice_blocks:
                 slice_holders = bundle.holders[start:end]
-                for offset, (block, holders) in enumerate(
-                    zip(slice_blocks, slice_holders)
-                ):
+                for offset in range(count):
+                    block = slice_blocks[offset]
+                    holders = slice_holders[offset]
                     if namespace_id in holders:
                         raise BundleConsistencyError(
                             f"Bundle index {start + offset} of request "
@@ -159,9 +159,8 @@ class C4ABundleAllocator:
                             f"{len(holders)} but the pool reference count is "
                             f"{block.ref_cnt}."  # type: ignore[union-attr]
                         )
-                for holders in slice_holders:
                     holders.add(namespace_id)
-                self.block_pool.touch(slice_blocks)  # type: ignore[arg-type]
+                    block.ref_cnt += 1  # type: ignore[union-attr]
                 return slice_blocks  # type: ignore[return-value]
 
         acquired = []

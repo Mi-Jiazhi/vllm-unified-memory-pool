@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from itertools import compress
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from vllm import envs
 from vllm.logger import init_logger
@@ -24,6 +24,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     CarryWindowManager,
     CrossAttentionManager,
+    FullAttentionManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
     get_manager_for_kv_cache_spec,
@@ -34,6 +35,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.request import Request
 from vllm.v1.unified_kv.bundle_allocator import C4ABundleAllocator
@@ -130,8 +132,16 @@ def _validate_prefix_cache_retention_interval(
     # Retention sparsifies sliding-window and Mamba (linear-attention)
     # checkpoints; full-attention and chunked-local groups cache densely and
     # ignore it (their hit granularity must stay fine).
+    def _has_window_or_mamba(spec) -> bool:
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            return any(
+                isinstance(s, (SlidingWindowSpec, MambaSpec))
+                for s in spec.kv_cache_specs.values()
+            )
+        return isinstance(spec, (SlidingWindowSpec, MambaSpec))
+
     if not any(
-        isinstance(g.kv_cache_spec, (SlidingWindowSpec, MambaSpec))
+        _has_window_or_mamba(g.kv_cache_spec)
         for g in kv_cache_config.kv_cache_groups
     ):
         raise ValueError(
@@ -277,6 +287,8 @@ class KVCacheCoordinator(ABC):
             if bundled_group_ids
             else None
         )
+        if bundled_group_ids:
+            self.block_pool.set_tracked_group_ids(bundled_group_ids)
         if (
             self.bundle_allocator is not None
             and not self.bundle_allocator.external_hits
@@ -1362,7 +1374,36 @@ class KVCacheCoordinator(ABC):
         ]
         if not any(rows):
             raise ValueError("request_released")
-        own = Counter(id(block) for row in rows for block in row if not block.is_null)
+        own: Counter[int] = Counter()
+        # Fast-path identical bundle rows (e.g. 61-63 MLA layers sharing the
+        # same physical block table) so we count blocks once instead of 63x.
+        unique_rows: list[list[Any]] = []
+        for row in rows:
+            if not row:
+                continue
+            matched = False
+            for entry in unique_rows:
+                prev = entry[0]
+                if (
+                    len(row) == len(prev)
+                    and row[0] is prev[0]
+                    and row[-1] is prev[-1]
+                    and row == prev
+                ):
+                    entry[1] += 1
+                    matched = True
+                    break
+            if not matched:
+                unique_rows.append([row, 1])
+        for row, mult in unique_rows:
+            if mult == 1:
+                for block in row:
+                    if not block.is_null:
+                        own[id(block)] += 1
+            else:
+                for block in row:
+                    if not block.is_null:
+                        own[id(block)] += mult
         if co_owner is not None:
             own.update(
                 id(block)
@@ -1392,11 +1433,32 @@ class KVCacheCoordinator(ABC):
         relocated = 0
         # Groups of one block size share their page hashes.
         hashes_by_size: dict[tuple[int, int], list[BlockHash]] = {}
+        bundle_set = getattr(self.block_pool, "_bundle_group_set", frozenset())
+        bundle_complete = getattr(self.block_pool, "_bundle_complete", {})
+        prev_bundle: tuple[int, list[KVCacheBlock], Sequence[bool] | None, list[int]] | None = None
         for group_id, (manager, row, mask) in enumerate(
             zip(self.single_type_managers, rows, page_masks, strict=True)
         ):
             pool = manager.block_pool
             num_pages = num_tokens // manager.block_size
+            in_bundle = bool(bundle_set) and pool is self.block_pool and group_id in bundle_set
+            if (
+                in_bundle
+                and prev_bundle is not None
+                and manager.block_size == prev_bundle[0]
+                and len(row) == len(prev_bundle[1])
+                and (
+                    not row
+                    or (
+                        row[0] is prev_bundle[1][0]
+                        and row[-1] is prev_bundle[1][-1]
+                        and row == prev_bundle[1]
+                    )
+                )
+                and (mask is prev_bundle[2] or mask == prev_bundle[2])
+            ):
+                block_ids.append(prev_bundle[3].copy())
+                continue
             size_key = (manager.block_size, pool.hash_block_size)
             hashes = hashes_by_size.get(size_key)
             if hashes is None:
@@ -1418,14 +1480,17 @@ class KVCacheCoordinator(ABC):
             suffix = make_block_hash_with_group_id(BlockHash(b""), group_id)
             cache = pool.cached_block_hash_to_block
             num_row = len(row)
+            all_bundle_ok = in_bundle
             for page in pages:
-                key = BlockHashWithGroupId(hashes[page] + suffix)
+                bh = hashes[page]
+                key = BlockHashWithGroupId(bh + suffix)
                 block = row[page] if page < num_row else None
                 if not (
                     block is not None
                     and stable(block)
                     and (trust_own_table or cache.contain(key, block.block_id))
                 ):
+                    all_bundle_ok = False
                     block = next(
                         (
                             candidate
@@ -1439,16 +1504,30 @@ class KVCacheCoordinator(ABC):
                             continue
                         raise ValueError(f"unpinnable_page:group={group_id}")
                     relocated += 1
+                elif all_bundle_ok and not trust_own_table:
+                    cur = bundle_complete.get(block.block_id)
+                    if cur != bh and not (isinstance(cur, set) and bh in cur):
+                        all_bundle_ok = False
                 ids[page] = block.block_id
                 if id(block) not in chosen:
                     chosen[id(block)] = (pool, block)
             if mask is not None and len(mask) < num_selectable:
                 raise IndexError(f"page mask of group {group_id} is too short")
             block_ids.append(ids)
+            if all_bundle_ok:
+                prev_bundle = (manager.block_size, row, mask, ids)
         pins = list(chosen.values())
-        for pool, block in pins:
-            pool.touch([block])
-            self._export_pins[id(block)] += 1
+        if pins:
+            by_pool: dict[int, tuple[BlockPool, list[KVCacheBlock]]] = {}
+            for pool, block in pins:
+                self._export_pins[id(block)] += 1
+                entry = by_pool.get(id(pool))
+                if entry is None:
+                    by_pool[id(pool)] = (pool, [block])
+                else:
+                    entry[1].append(block)
+            for pool, pool_blocks in by_pool.values():
+                pool.touch(pool_blocks)
         return tuple(block_ids), pins, relocated
 
     def release_export_blocks(
@@ -1558,6 +1637,15 @@ class KVCacheCoordinator(ABC):
         max_cache_hit_length: int,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         pass
+
+    def find_longest_cache_hit_length(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+    ) -> int:
+        """Return only the longest L1 prefix-cache hit length in tokens."""
+        _, hit_len = self.find_longest_cache_hit(block_hashes, max_cache_hit_length)
+        return hit_len
 
     def new_step_starts(self) -> None:
         """Called when a new step is started."""
@@ -1805,7 +1893,73 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         aligned_num_computed_tokens = (
             num_computed_tokens // self.scheduler_block_size * self.scheduler_block_size
         )
-        for manager in self.single_type_managers:
+        # Fast bulk path for multi-layer FullAttentionManager bundles sharing
+        # the root block_pool (e.g. 61-63 MLA layers after an L3 load).
+        bulk_done: set[int] = set()
+        tracked_ids = getattr(self.block_pool, "_tracked_group_ids", ())
+        if (
+            len(tracked_ids) > 1
+            and not self.block_pool.enable_kv_cache_events
+            and self.block_pool.enable_caching
+        ):
+            rid = request.request_id
+            m0 = self.single_type_managers[tracked_ids[0]]
+            if (
+                type(m0) is FullAttentionManager
+                and m0.block_pool is self.block_pool
+            ):
+                num_tok = (
+                    min(
+                        num_computed_tokens,
+                        aligned_num_computed_tokens + m0.block_size,
+                    )
+                    if m0.use_eagle and aligned_num_computed_tokens > 0
+                    else aligned_num_computed_tokens
+                )
+                num_cached = m0.num_cached_block.get(rid, 0)
+                num_full = num_tok // m0.block_size
+                if num_full - num_cached >= 64:
+                    blks0 = m0.req_to_blocks.get(rid)
+                    if blks0 is not None and len(blks0) >= num_full:
+                        slice0 = blks0[num_cached:num_full]
+                        can_bulk = True
+                        for gid in tracked_ids[1:]:
+                            mg = self.single_type_managers[gid]
+                            if (
+                                type(mg) is not FullAttentionManager
+                                or mg.block_pool is not self.block_pool
+                                or mg.block_size != m0.block_size
+                                or mg.use_eagle != m0.use_eagle
+                                or mg.num_cached_block.get(rid, 0) != num_cached
+                            ):
+                                can_bulk = False
+                                break
+                            blksg = mg.req_to_blocks.get(rid)
+                            if (
+                                blksg is None
+                                or len(blksg) < num_full
+                                or blksg[num_cached:num_full] != slice0
+                            ):
+                                can_bulk = False
+                                break
+                        if can_bulk:
+                            self.block_pool.cache_full_blocks_bundle(
+                                request=request,
+                                blocks=blks0,
+                                num_cached_blocks=num_cached,
+                                num_full_blocks=num_full,
+                                block_size=m0.block_size,
+                                kv_cache_group_ids=tracked_ids,
+                            )
+                            for gid in tracked_ids:
+                                self.single_type_managers[gid].num_cached_block[
+                                    rid
+                                ] = num_full
+                            bulk_done = set(tracked_ids)
+
+        for gid, manager in enumerate(self.single_type_managers):
+            if gid in bulk_done:
+                continue
             num_tokens_to_cache = aligned_num_computed_tokens
             # EAGLE groups match one block past each aligned boundary and drop
             # it, so make that lookahead block eligible to be cached.
@@ -1935,6 +2089,205 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         return tuple(
             blocks if blocks is not None else [] for blocks in hit_blocks_by_group
         ), hit_length
+
+    def find_longest_cache_hit_length(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+    ) -> int:
+        """Fast length-only prefix hit query for SJF priority ranking.
+
+        Avoids building 61-63 per-layer KVCacheBlock lists and uses the
+        O(1)-per-block ``_prefix_counts`` / ``_bundle_complete`` index for
+        tracked per-layer FullAttention groups, while handling hybrid
+        non-full-attention groups (e.g. DSpark SlidingWindow draft layers)
+        with the same fixed-point convergence loop as ``find_longest_cache_hit``.
+        """
+        tracked_set = getattr(self.block_pool, "_tracked_group_set", frozenset())
+        if not tracked_set:
+            _, hit_len = self.find_longest_cache_hit(block_hashes, max_cache_hit_length)
+            return hit_len
+
+        cache_map = self.block_pool.cached_block_hash_to_block
+        cache = cache_map._cache
+        prefix_counts = cache_map._prefix_counts
+        num_tracked = len(tracked_set)
+        bundle_set = getattr(self.block_pool, "_bundle_group_set", frozenset())
+        get_bundle = self.block_pool._get_bundle_block
+        req_free = self.block_pool.require_free_cache_hits
+        readers = self.block_pool.reader_pins
+        pending = self.block_pool.pending_free_refs
+        align = self.scheduler_block_size
+
+        hit_length = max_cache_hit_length
+        is_simple_hybrid = len(self.attention_groups) == 2 and isinstance(
+            self.attention_groups[0].spec, FullAttentionSpec
+        )
+        eagle_verified: set[int] = set()
+        full_computed: set[int] = set()
+
+        while True:
+            curr_hit_length = hit_length
+            for idx, (spec, group_ids, manager_cls, use_eagle) in enumerate(
+                self.attention_groups
+            ):
+                if curr_hit_length <= 0:
+                    return 0
+                if isinstance(spec, FullAttentionSpec) and idx in full_computed:
+                    curr_hit_length = (
+                        curr_hit_length // spec.block_size * spec.block_size
+                    )
+                    continue
+
+                drop_eagle_block = use_eagle and idx not in eagle_verified
+                block_size = spec.block_size
+                bh_list: BlockHashList = (
+                    block_hashes
+                    if block_size == self.hash_block_size
+                    else BlockHashListWithBlockSize(
+                        block_hashes, self.hash_block_size, block_size
+                    )
+                )
+                max_len = (
+                    min(curr_hit_length + block_size, max_cache_hit_length)
+                    if drop_eagle_block
+                    else curr_hit_length
+                )
+
+                if isinstance(spec, FullAttentionSpec):
+                    max_blocks = max_len // block_size
+                    matched = 0
+                    if (
+                        len(group_ids) == num_tracked
+                        and all(gid in tracked_set for gid in group_ids)
+                        and not any(
+                            gid in self.block_pool.namespace_pools
+                            for gid in group_ids
+                        )
+                    ):
+                        is_bundled = (
+                            bool(bundle_set)
+                            and len(group_ids) == len(bundle_set)
+                            and all(gid in bundle_set for gid in group_ids)
+                        )
+                        if is_bundled:
+                            first_suffix = self.block_pool._bundle_first_suffix
+                            complete = self.block_pool._bundle_complete
+                            for i in range(min(max_blocks, len(bh_list))):
+                                bh = bh_list[i]
+                                if prefix_counts.get(bh) != num_tracked:
+                                    break
+                                val = cache.get(bh + first_suffix)
+                                if val is None:
+                                    break
+                                if isinstance(val, KVCacheBlock):
+                                    cur = complete.get(val.block_id)
+                                    if cur != bh and not (
+                                        isinstance(cur, set) and bh in cur
+                                    ):
+                                        break
+                                    if req_free and val.ref_cnt != (
+                                        (readers.get(id(val), 0) if readers else 0)
+                                        + (pending.get(id(val), 0) if pending else 0)
+                                    ):
+                                        break
+                                elif get_bundle(bh) is None:
+                                    break
+                                matched += 1
+                        else:
+                            first_suffix = group_ids[0].to_bytes(
+                                4, "big", signed=False
+                            )
+                            for i in range(min(max_blocks, len(bh_list))):
+                                bh = bh_list[i]
+                                if prefix_counts.get(bh) != num_tracked:
+                                    break
+                                if req_free:
+                                    blk = cache.get(bh + first_suffix)
+                                    if blk is None:
+                                        break
+                                    if isinstance(blk, KVCacheBlock):
+                                        if blk.ref_cnt != (
+                                            (readers.get(id(blk), 0) if readers else 0)
+                                            + (
+                                                pending.get(id(blk), 0)
+                                                if pending
+                                                else 0
+                                            )
+                                        ):
+                                            break
+                                matched += 1
+                    elif len(group_ids) == 1:
+                        gid = group_ids[0]
+                        gpool = self.block_pool.namespace_pools.get(
+                            gid, self.block_pool
+                        )
+                        gcache = gpool.cached_block_hash_to_block._cache
+                        g_req_free = gpool.require_free_cache_hits
+                        suffix = gid.to_bytes(4, "big", signed=False)
+                        for i in range(min(max_blocks, len(bh_list))):
+                            blk = gcache.get(bh_list[i] + suffix)
+                            if blk is None:
+                                break
+                            if g_req_free and isinstance(blk, KVCacheBlock):
+                                if blk.ref_cnt != (
+                                    (readers.get(id(blk), 0) if readers else 0)
+                                    + (pending.get(id(blk), 0) if pending else 0)
+                                ):
+                                    break
+                            matched += 1
+                    else:
+                        hit_blocks = manager_cls.find_longest_cache_hit(
+                            block_hashes=bh_list,
+                            max_length=max_len,
+                            kv_cache_group_ids=group_ids,
+                            block_pool=self.block_pool,
+                            kv_cache_spec=spec,
+                            drop_eagle_block=drop_eagle_block,
+                            alignment_tokens=align,
+                        )
+                        matched = len(hit_blocks[0])
+                        _new_hit_length = matched * block_size
+                        full_computed.add(idx)
+                        if drop_eagle_block:
+                            eagle_verified.add(idx)
+                        elif _new_hit_length < curr_hit_length:
+                            eagle_verified.clear()
+                        curr_hit_length = _new_hit_length
+                        continue
+
+                    if drop_eagle_block and matched > 0:
+                        matched -= 1
+                    tok = matched * block_size
+                    if block_size != align:
+                        tok = (tok // align) * align
+                    _new_hit_length = tok
+                    full_computed.add(idx)
+                else:
+                    hit_blocks = manager_cls.find_longest_cache_hit(
+                        block_hashes=bh_list,
+                        max_length=max_len,
+                        kv_cache_group_ids=group_ids,
+                        block_pool=self.block_pool,
+                        kv_cache_spec=spec,
+                        drop_eagle_block=drop_eagle_block,
+                        alignment_tokens=align,
+                    )
+                    _new_hit_length = len(hit_blocks[0]) * block_size
+
+                if drop_eagle_block:
+                    eagle_verified.add(idx)
+                elif _new_hit_length < curr_hit_length:
+                    eagle_verified.clear()
+                curr_hit_length = _new_hit_length
+
+            if curr_hit_length >= hit_length:
+                break
+            hit_length = curr_hit_length
+            if is_simple_hybrid:
+                break
+
+        return hit_length
 
     def find_longest_cache_hit_per_group(
         self,

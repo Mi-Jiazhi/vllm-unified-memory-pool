@@ -1354,14 +1354,17 @@ class SparseMLAUnifiedKVDecoder:
 
         flush_patches()
 
+        kv_owner_layer = getattr(provider, "remote_layer_name", self.layer_name)
+        is_kv_sharing = kv_owner_layer != self.layer_name
         config = get_unified_kv_config()
         if config.conserve_pool:
-            # This layer's previous writebacks must have landed on the
-            # producer before detect reads the block table: a page whose swap
-            # is still in flight reads as remote, and fetching it names a row
-            # the producer already released to us.
+            # This layer's previous writebacks — or, for a cross-layer
+            # KV-sharing layer, its anchor's — must have landed on both local
+            # tables/cache and the producer before detect reads the block
+            # table: a page whose swap is still in flight reads as remote, and
+            # fetching it names a row the producer already released to us.
             try:
-                provider.drain_pending_remaps(wait=True, layer_name=self.layer_name)
+                provider.drain_pending_remaps(wait=True, layer_name=kv_owner_layer)
             except Exception as error:
                 logger.exception("UKV writeback drain failed on %s", self.layer_name)
                 if context is not None:
@@ -1416,10 +1419,15 @@ class SparseMLAUnifiedKVDecoder:
         step_page_bound, staging_units = _staging_claim(
             arena, ukv, topk_indices.shape[1], page_block
         )
+        # Cross-layer KV-sharing layers own no persistent KV rows and never
+        # submit writebacks/admissions, while still keeping ``plan_pipeline``
+        # live so staging partitions parked by earlier layers are retired
+        # before this layer's fetch claims them.
+        can_admit = not is_kv_sharing
         # With row-masked fetches (copy_mode 9) only the pages admission may
         # install need to be staged whole: the hot planner only ever takes
         # the hot_max_swaps hottest misses, the LRU planner any of them.
-        if plan_pipeline is None and admission_pipeline is None:
+        if (not can_admit) or (plan_pipeline is None and admission_pipeline is None):
             full_pages_per_request = 0
         elif config.eviction_policy == "hot" and config.hot_max_swaps > 0:
             full_pages_per_request = config.hot_max_swaps
@@ -1434,7 +1442,8 @@ class SparseMLAUnifiedKVDecoder:
         grouping = None
         pages_cap = min(_MAX_GROUPING_PAGES, topk_indices.numel())
         if (
-            FUSED_GROUPING
+            can_admit
+            and FUSED_GROUPING
             and plan_pipeline is not None
             and ukv.worker_lru is not None
             and topk_indices.shape[0] == ukv.token_to_req.numel()
@@ -1489,7 +1498,8 @@ class SparseMLAUnifiedKVDecoder:
             or self._stats_enabled
             or _ASSERT_DISJOINT_COVER
             or (
-                ukv.worker_lru is not None
+                can_admit
+                and ukv.worker_lru is not None
                 and (plan_pipeline is not None or admission_pipeline is not None)
                 and grouping is None
             )
@@ -1513,10 +1523,17 @@ class SparseMLAUnifiedKVDecoder:
                 )
                 # Route A: single-kernel cooperative detect + publish + O(1) map.
                 # Eligible when page_block == 16, bitmask_only (no grouping,
-                # no selected_counts/widening), 1 row per request with
-                # row == request ordinal, token-addressed staging, no page_out
-                # consumers, and cooperative launch occupancy allows num_requests.
+                # no selected_counts/widening), uniform rows_per_req in {1,2,3}
+                # with request r owning rows [r*k, (r+1)*k), token-addressed
+                # staging, no page_out consumers, and cooperative launch
+                # occupancy allows num_requests.
                 use_dpm = False
+                dpm_rows_per_req = (
+                    num_tokens // reservation.num_requests
+                    if reservation.num_requests > 0
+                    and num_tokens % reservation.num_requests == 0
+                    else 0
+                )
                 if (
                     DETECT_PUBLISH_MAP
                     and page_block == 16
@@ -1525,10 +1542,12 @@ class SparseMLAUnifiedKVDecoder:
                     and not reservation.counts
                     and reservation.grouping_pages_cap == 0
                     and reservation.full_pages_per_request <= 0
-                    and num_tokens == reservation.num_requests
+                    and dpm_rows_per_req in (1, 2, 3, 4)
                     and getattr(reservation.session, "token_rows", False)
                     and hasattr(reservation.session._ext, "can_detect_publish_map")
-                    and provider._rows_are_ordinals(reservation.identity)
+                    and provider._rows_are_uniform_ordinals(
+                        reservation.identity, dpm_rows_per_req
+                    )
                 ):
                     raw_active_pages = (
                         reservation.active_words * 32
@@ -1547,12 +1566,23 @@ class SparseMLAUnifiedKVDecoder:
                         if token_buffer_args is not None
                         else 0
                     )
-                    if reservation.session._ext.can_detect_publish_map(
-                        reservation.num_requests,
-                        dpm_active_pages,
-                        token_buffer_args is not None,
-                        tb_slots,
-                    ):
+                    can_dpm = (
+                        reservation.session._ext.can_detect_publish_map(
+                            reservation.num_requests,
+                            dpm_active_pages,
+                            token_buffer_args is not None,
+                            tb_slots,
+                            dpm_rows_per_req,
+                        )
+                        if dpm_rows_per_req > 1
+                        else reservation.session._ext.can_detect_publish_map(
+                            reservation.num_requests,
+                            dpm_active_pages,
+                            token_buffer_args is not None,
+                            tb_slots,
+                        )
+                    )
+                    if can_dpm:
                         dpm_flags = 0
                         if (
                             _DPM_DEAD_STORE_PRUNE
@@ -1561,7 +1591,9 @@ class SparseMLAUnifiedKVDecoder:
                             and _SINGLE_PASS_CHECK_EVERY == 0
                             and _MISS_RECORDER is None
                         ):
-                            if plan_pipeline is None and admission_pipeline is None:
+                            if (not can_admit) or (
+                                plan_pipeline is None and admission_pipeline is None
+                            ):
                                 dpm_flags |= _DPM_FLAG_SKIP_PLAN_OUT
                             if (
                                 _SINGLE_PASS
@@ -1688,8 +1720,10 @@ class SparseMLAUnifiedKVDecoder:
                 logger.info(
                     "UKV split fetch path on %s: %s", self.layer_name, ticket_kind
                 )
-        admits = ukv.worker_lru is not None and getattr(
-            prepared, "compact_slots", False
+        admits = (
+            can_admit
+            and ukv.worker_lru is not None
+            and getattr(prepared, "compact_slots", False)
         )
         async_pipeline = admission_pipeline if admits else None
         admission_plan = None

@@ -179,6 +179,7 @@ class _StackedFamily:
         tables: tuple["BlockTable", ...],
         block_ids: tuple[list[int], ...],
         row_idx: int,
+        block_ids_np: tuple[np.ndarray, ...] | None = None,
     ) -> None:
         assert self.block_buffer is not None
         g_indices = self.group_indices
@@ -187,8 +188,15 @@ class _StackedFamily:
             len(block_ids[g]) == first_len for g in g_indices[1:]
         ):
             if first_len > 0:
-                rows_2d = np.asarray([block_ids[g] for g in g_indices], dtype=np.int32)
-                self.block_buffer.np[:, row_idx, :first_len] = rows_2d
+                if block_ids_np is not None:
+                    buf = self.block_buffer.np
+                    for idx, g in enumerate(g_indices):
+                        buf[idx, row_idx, :first_len] = block_ids_np[g]
+                else:
+                    rows_2d = np.asarray(
+                        [block_ids[g] for g in g_indices], dtype=np.int32
+                    )
+                    self.block_buffer.np[:, row_idx, :first_len] = rows_2d
                 for t in tables:
                     t.num_blocks_per_row[row_idx] = first_len
                     t.mark_dirty(row_idx, row_idx + 1)
@@ -1134,11 +1142,16 @@ class MultiGroupBlockTable:
         for family, tables in self._stacked_commit_tables:
             family.append_stacked_row(tables, block_ids, row_idx)
 
-    def add_row(self, block_ids: tuple[list[int], ...], row_idx: int) -> None:
+    def add_row(
+        self,
+        block_ids: tuple[list[int], ...],
+        row_idx: int,
+        block_ids_np: tuple[np.ndarray, ...] | None = None,
+    ) -> None:
         for i, block_table in self._standalone_active_pairs:
             block_table.add_row(block_ids[i], row_idx)
         for family, tables in self._stacked_commit_tables:
-            family.add_stacked_row(tables, block_ids, row_idx)
+            family.add_stacked_row(tables, block_ids, row_idx, block_ids_np=block_ids_np)
 
     def park_rows(self, rows: Sequence[int]) -> "ParkedRows":
         index = np.asarray(rows, dtype=np.int64)

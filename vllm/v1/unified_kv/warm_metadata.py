@@ -330,6 +330,54 @@ class UnifiedKVWarmRelease:
             if not set(page_ids) <= set(self.pages_by_group[group_id]):
                 raise ValueError("decode-owned pages must be a subset of released pages")
 
+    @classmethod
+    def from_validated(
+        cls,
+        *,
+        request_id: str,
+        prefill_request_id: int,
+        request_generation: int,
+        handoff_epoch: int,
+        consumer_engine_id: str,
+        consumer_tp_rank: int,
+        expected_tp_size: int,
+        pages_by_group: dict[int, tuple[int, ...]],
+        decode_owned_pages_by_group: dict[int, tuple[int, ...]] | None = None,
+        expected_world_size: int = 0,
+    ) -> "UnifiedKVWarmRelease":
+        """Construct a release whose page tuples were already normalized and validated."""
+        if expected_world_size == 0:
+            expected_world_size = expected_tp_size
+        if expected_world_size < expected_tp_size:
+            raise ValueError("expected_world_size must cover every TP rank")
+        if not request_id:
+            raise ValueError("request_id must be non-empty")
+        if prefill_request_id <= 0:
+            raise ValueError("prefill_request_id must be positive")
+        if request_generation < 0 or handoff_epoch < 0:
+            raise ValueError("generation and epoch must be non-negative")
+        if not consumer_engine_id:
+            raise ValueError("consumer_engine_id must be non-empty")
+        if consumer_tp_rank < -1 or expected_tp_size <= 0:
+            raise ValueError("invalid consumer TP identity")
+        owned = (
+            pages_by_group
+            if decode_owned_pages_by_group is None
+            else decode_owned_pages_by_group
+        )
+        obj = object.__new__(cls)
+        object.__setattr__(obj, "request_id", request_id)
+        object.__setattr__(obj, "prefill_request_id", prefill_request_id)
+        object.__setattr__(obj, "request_generation", request_generation)
+        object.__setattr__(obj, "handoff_epoch", handoff_epoch)
+        object.__setattr__(obj, "consumer_engine_id", consumer_engine_id)
+        object.__setattr__(obj, "consumer_tp_rank", consumer_tp_rank)
+        object.__setattr__(obj, "expected_tp_size", expected_tp_size)
+        object.__setattr__(obj, "pages_by_group", pages_by_group)
+        object.__setattr__(obj, "decode_owned_pages_by_group", owned)
+        object.__setattr__(obj, "expected_world_size", expected_world_size)
+        return obj
+
     @property
     def identity(self) -> tuple[str, int, int, int]:
         return (

@@ -15,11 +15,21 @@ from transformers import BatchFeature, PixtralVisionConfig
 from transformers.models.pixtral.image_processing_pixtral import (
     _num_image_tokens as _get_pixtral_hf_num_image_tokens,
 )
-from transformers.models.pixtral.modeling_pixtral import (
-    PixtralRotaryEmbedding,
-    apply_rotary_pos_emb,
-    position_ids_in_meshgrid,
-)
+from transformers.models.pixtral.modeling_pixtral import apply_rotary_pos_emb
+
+try:  # Transformers < v5
+    from transformers.models.pixtral.modeling_pixtral import (
+        PixtralRotaryEmbedding,
+        position_ids_in_meshgrid,
+    )
+except ImportError:
+    # v5 renamed the class and dropped the helper. Only the HF-config vision
+    # path below uses them, which Mistral-format checkpoints never take.
+    from transformers.models.pixtral.modeling_pixtral import (
+        PixtralVisionRotaryEmbedding as PixtralRotaryEmbedding,
+    )
+
+    position_ids_in_meshgrid = None
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import BaseDummyOptions
@@ -365,8 +375,11 @@ class PixtralForConditionalGeneration(
                 self.vision_args, dim=config.text_config.hidden_size
             )
 
-        self.make_empty_intermediate_tensors = (
-            self.language_model.make_empty_intermediate_tensors
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        return self.language_model.make_empty_intermediate_tensors(
+            batch_size, dtype, device
         )
 
     def _parse_and_validate_image_input(

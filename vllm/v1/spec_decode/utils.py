@@ -480,9 +480,10 @@ def copy_and_expand_dflash_inputs_kernel(
     total_input_tokens,  # tl.int32
     BLOCK_SIZE: tl.constexpr,
     HAS_NUM_REJECTED: tl.constexpr = False,
+    SAMPLE_FROM_ANCHOR: tl.constexpr = False,
 ):
     """
-    Fused kernel for DFlash first-pass input setup.
+    Fused kernel for DFlash/DSpark first-pass input setup.
 
     Per request, this kernel:
       1. Copies context positions from target_positions to
@@ -491,9 +492,11 @@ def copy_and_expand_dflash_inputs_kernel(
          them to out_query_positions.
       3. Writes input_ids for query tokens: [next_token, mask, mask, ...].
       4. Computes slot_mapping for context and query positions into separate
-         buffers via block_table lookup.
-      5. Writes token_indices_to_sample for the mask (speculative) tokens.
+         buffers via block_table lookup (writing PAD_SLOT_ID=-1 for rejected
+         context rows or evicted null_block entries).
+      5. Writes token_indices_to_sample for the sampled query positions.
     """
+    PAD_SLOT_ID: tl.constexpr = -1
     req_idx = tl.program_id(axis=0)
     block_idx = tl.program_id(axis=1)
 
@@ -522,6 +525,8 @@ def copy_and_expand_dflash_inputs_kernel(
         valid_ctx_end = ctx_end - num_rejected
     else:
         valid_ctx_end = ctx_end
+    num_valid_ctx = valid_ctx_end - ctx_start
+    is_valid_ctx = j < num_valid_ctx
     last_pos = tl.load(target_positions_ptr + valid_ctx_end - 1)
     query_pos = last_pos + 1 + query_off
 
@@ -535,7 +540,7 @@ def copy_and_expand_dflash_inputs_kernel(
 
     # --- Slot mapping (block_table lookup for all positions) ---
     block_num = positions // block_size
-    # # Clamp block_number to avoid OOB when position is at max
+    # Clamp block_number to avoid OOB when position is at max
     block_num = tl.minimum(block_num, block_table_stride - 1)
     block_id = tl.load(
         block_table_ptr + req_idx * block_table_stride + block_num,
@@ -543,8 +548,12 @@ def copy_and_expand_dflash_inputs_kernel(
         other=0,
     ).to(tl.int64)
     slot = block_id * block_size + (positions % block_size)
-    tl.store(out_context_slot_mapping_ptr + ctx_pos_out, slot, mask=is_ctx)
-    tl.store(out_query_slot_mapping_ptr + query_out, slot, mask=is_query)
+    # Block 0 is the null block (evicted sliding-window or padding blocks).
+    # Rejected context suffix rows and null blocks must not write KV.
+    ctx_slot = tl.where(is_valid_ctx & (block_id != 0), slot, PAD_SLOT_ID)
+    q_slot = tl.where(block_id != 0, slot, PAD_SLOT_ID)
+    tl.store(out_context_slot_mapping_ptr + ctx_pos_out, ctx_slot, mask=is_ctx)
+    tl.store(out_query_slot_mapping_ptr + query_out, q_slot, mask=is_query)
 
     # --- Input IDs (query tokens only) ---
     bonus_token = tl.load(next_token_ids_ptr + req_idx)
@@ -552,9 +561,12 @@ def copy_and_expand_dflash_inputs_kernel(
     input_id = tl.where(is_bonus, bonus_token, parallel_drafting_token_id)
     tl.store(out_input_ids_ptr + query_out, input_id, mask=is_query)
 
-    # --- Token indices to sample (mask tokens, skip the bonus token) ---
-    is_sample = is_query & (query_off > 0)
-    sample_out_idx = req_idx * num_speculative_tokens + (query_off - 1)
+    # --- Token indices to sample ---
+    # When SAMPLE_FROM_ANCHOR=True (DSpark), every query position [0..K-1]
+    # predicts a draft token. Otherwise (DFlash), skip offset 0 (bonus token).
+    sample_off = 0 if SAMPLE_FROM_ANCHOR else 1
+    is_sample = is_query & (query_off >= sample_off)
+    sample_out_idx = req_idx * num_speculative_tokens + (query_off - sample_off)
     tl.store(
         out_token_indices_ptr + sample_out_idx,
         query_out,

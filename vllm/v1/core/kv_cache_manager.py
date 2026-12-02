@@ -90,7 +90,30 @@ class KVCacheBlocks:
         """
         if allow_none and all(len(group) == 0 for group in self.blocks):
             return None
-        return tuple([blk.block_id for blk in group] for group in self.blocks)
+        out: list[list[int]] = []
+        prev_grp: list[KVCacheBlock] | None = None
+        prev_ids: list[int] | None = None
+        for group in self.blocks:
+            if (
+                prev_grp is not None
+                and prev_ids is not None
+                and len(group) == len(prev_grp)
+                and (
+                    not group
+                    or (
+                        group[0] is prev_grp[0]
+                        and group[-1] is prev_grp[-1]
+                        and group == prev_grp
+                    )
+                )
+            ):
+                out.append(prev_ids.copy())
+            else:
+                ids = [blk.block_id for blk in group]
+                out.append(ids)
+                prev_grp = group
+                prev_ids = ids
+        return tuple(out)
 
     def get_unhashed_block_ids(self) -> list[int]:
         """Get block_ids of unhashed blocks from KVCacheBlocks instance."""

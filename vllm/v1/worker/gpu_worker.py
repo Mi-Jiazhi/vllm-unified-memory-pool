@@ -1259,6 +1259,9 @@ class Worker(WorkerBase):
                 )
                 if shutdown_pk is not None:
                     shutdown_pk()
+            flush_ring = getattr(self.model_runner, "flush_pp_token_ring", None)
+            if flush_ring is not None:
+                flush_ring()
             self.profiler.stop()
             self._eager_profile_started = False
 

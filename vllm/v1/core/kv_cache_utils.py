@@ -1443,6 +1443,10 @@ def packed_block_regions(
     config = get_unified_kv_config()
     if use_packed_region_split(config):
         return partition_packed_regions(kv_cache_groups)
+    has_window = any(_is_bounded_window_group(g) for g in kv_cache_groups)
+    has_full = any(not _is_bounded_window_group(g) for g in kv_cache_groups)
+    if has_window and has_full:
+        return partition_packed_regions(kv_cache_groups)
     return [_bucket_layers_by_page_size(kv_cache_groups)]
 
 
@@ -1537,9 +1541,6 @@ def partition_packed_regions(
     groups so each sub-group owns a block table, not merely repacking bytes.
     """
     partial_groups = [g for g in kv_cache_groups if is_partial_csa_group(g)]
-    if not partial_groups:
-        return [_bucket_layers_by_page_size(kv_cache_groups)]
-
     window_groups: list[KVCacheGroupSpec] = []
     full_groups: list[KVCacheGroupSpec] = []
     for group in kv_cache_groups:
@@ -1549,6 +1550,16 @@ def partition_packed_regions(
             window_groups.append(group)
         else:
             full_groups.append(group)
+
+    if not partial_groups:
+        if full_groups and window_groups and private_window_regions:
+            regions = [_bucket_layers_by_page_size(full_groups)]
+            regions.extend(
+                _bucket_layers_by_page_size([group]) for group in window_groups
+            )
+            _assert_regions_respect_block_tables(regions, kv_cache_groups)
+            return regions
+        return [_bucket_layers_by_page_size(kv_cache_groups)]
 
     regions: list[dict[int, list[list[str]]]] = []
     # Diagnostic overrides for the producer-side region split investigation.

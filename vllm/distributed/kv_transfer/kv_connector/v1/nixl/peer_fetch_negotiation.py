@@ -182,6 +182,15 @@ class PeerFetchNegotiator:
         # for one consumer engine is present, then start one multicast worker.
         self._nvls_pending: dict[str, dict[int, dict[str, Any]]] = {}
         self._nvls_agents: dict[str, dict[int, str]] = {}
+        # WP-O2b: opened CUDA IPC pointers to co-located producers' packed KV
+        # storage: engine_id -> (remote_ptr, base_ptr_for_close, nbytes, ext).
+        self._remote_packed_ipc: dict[str, tuple[int, int, int, Any]] = {}
+
+    def get_remote_packed_ipc(self, engine_id: str) -> tuple[int, int, Any] | None:
+        entry = self._remote_packed_ipc.get(engine_id)
+        if entry is None:
+            return None
+        return entry[0], entry[2], entry[3]
 
     # --- consumer role -------------------------------------------------- #
 
@@ -796,6 +805,42 @@ class PeerFetchNegotiator:
             capabilities=payload.get("capabilities") or {},
             layer_index_by_name=layer_index_by_name,
         )
+        packed_ipc = payload.get("packed_ipc")
+        if (
+            isinstance(packed_ipc, dict)
+            and engine_id not in self._remote_packed_ipc
+            and os.environ.get("UNIFIED_KV_IPC_WARM_PULL", "0") == "1"
+            and hasattr(session._ext, "ipc_warm_pull_uniform")
+        ):
+            try:
+                ipc_handle = packed_ipc["handle"]
+                ipc_offset = int(packed_ipc["offset"])
+                ipc_bytes = int(packed_ipc["bytes"])
+                dev_idx = int(session.staging_device.index or 0)
+                remote_ptr = int(
+                    session._ext.open_region(ipc_handle, ipc_offset, dev_idx)
+                )
+                self._remote_packed_ipc[engine_id] = (
+                    remote_ptr,
+                    remote_ptr - ipc_offset,
+                    ipc_bytes,
+                    session._ext,
+                )
+                logger.info(
+                    "WP-O2b: opened CUDA IPC handle to producer %s packed KV "
+                    "pool (device=%d, bytes=%d, ptr=0x%x)",
+                    engine_id,
+                    dev_idx,
+                    ipc_bytes,
+                    remote_ptr,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "WP-O2b: failed to open CUDA IPC handle to producer %s "
+                    "packed KV pool (%r); static warm pull stays on NIXL",
+                    engine_id,
+                    exc,
+                )
 
     def _handle_reject(self, notif: bytes) -> None:
         payload = _decode(UKV_GPU_REJECT, notif)
@@ -1094,6 +1139,18 @@ class PeerFetchNegotiator:
                 "use_tma": bool(ready.get("use_tma", False)),
                 "nvls": True,
             }
+            try:
+                p_handle, p_offset, _ = host._ext.export_region(int(layout.pointer))
+                ready_payload["packed_ipc"] = {
+                    "handle": p_handle,
+                    "offset": int(p_offset),
+                    "bytes": int(layout.total_bytes),
+                }
+            except Exception:
+                logger.debug(
+                    "WP-O2b: failed to export packed KV IPC handle (NVLS)",
+                    exc_info=True,
+                )
             with self._hosts_lock:
                 for prefill_request_id, block_ids in self._page_table.items():
                     owner = self._request_owners.get(prefill_request_id)
@@ -1206,6 +1263,18 @@ class PeerFetchNegotiator:
             "persistent_ctas": int(ready.get("persistent_ctas", 0)),
             "use_tma": bool(ready.get("use_tma", False)),
         }
+        try:
+            p_handle, p_offset, _ = host._ext.export_region(int(layout.pointer))
+            ready_payload["packed_ipc"] = {
+                "handle": p_handle,
+                "offset": int(p_offset),
+                "bytes": int(layout.total_bytes),
+            }
+        except Exception:
+            logger.debug(
+                "WP-O2b: failed to export packed KV IPC handle",
+                exc_info=True,
+            )
         with self._hosts_lock:
             for prefill_request_id, block_ids in self._page_table.items():
                 owner = self._request_owners.get(prefill_request_id)
@@ -1652,74 +1721,16 @@ class PeerFetchNegotiator:
                     ):
                         self._install_rows(host, prefill_request_id, rows, generation)
             if identity not in self._warm_done_seen:
-                pages_by_group = {
-                    int(group_id): tuple(sorted(set(int(page) for page in pages)))
-                    for group_id, pages in (payload.get("pages_by_group") or {}).items()
-                }
-                raw_decode_owned = payload.get("decode_owned_pages_by_group")
-                legacy_ownership = raw_decode_owned is None
-                decode_owned_pages_by_group = {
-                    int(group_id): tuple(sorted(set(int(page) for page in pages)))
-                    for group_id, pages in (
-                        pages_by_group if raw_decode_owned is None else raw_decode_owned
-                    ).items()
-                }
-                if any(
-                    group_id not in pages_by_group
-                    or not set(pages) <= set(pages_by_group[group_id])
-                    for group_id, pages in decode_owned_pages_by_group.items()
-                ):
-                    self._send(
-                        agent_name,
-                        UKV_WARM_REJECT,
-                        {
-                            "producer_engine_id": self._worker.engine_id,
-                            "reason": (
-                                "decode-owned pages are not a subset of initial "
-                                "handoff pages"
-                            ),
-                        },
-                    )
-                    return
                 host = self._lookup_host(consumer_engine_id, consumer_tp_rank)
-                if not self._conserve_pool:
-                    if legacy_ownership:
-                        if host is None or not host.ready:
-                            self._send(
-                                agent_name,
-                                UKV_WARM_REJECT,
-                                {
-                                    "producer_engine_id": self._worker.engine_id,
-                                    "reason": (
-                                        "warm completion owner host is not READY"
-                                    ),
-                                },
-                            )
-                            return
-                        namespace_id = host._namespace_id
-                        if set(decode_owned_pages_by_group) != {namespace_id}:
-                            self._send(
-                                agent_name,
-                                UKV_WARM_REJECT,
-                                {
-                                    "producer_engine_id": self._worker.engine_id,
-                                    "reason": (
-                                        "warm completion spans multiple "
-                                        "namespaces, but this peer-fetch host "
-                                        "owns one namespace"
-                                    ),
-                                },
-                            )
-                            return
-                        marks = (
-                            (
-                                -1,
-                                decode_owned_pages_by_group.get(namespace_id, ()),
-                            ),
-                        )
-                    else:
-                        marks = ()
-                else:
+                is_shared_nvls_host = is_dp_tp1 and host is self._hosts.get(
+                    f"{consumer_engine_id}:nvls"
+                )
+                # Fast path for Route 2 NVLS shared host: all K consumer TP
+                # ranks send identical WARM_DONE page tables. Wait until the
+                # final TP rank arrives before parsing ~68K page IDs so the
+                # first K-1 notifications do not burn Python GIL time.
+                ready_to_record = True
+                if is_dp_tp1 and expected_tp_size > 1 and is_shared_nvls_host:
                     if host is None or not host.ready:
                         self._send(
                             agent_name,
@@ -1730,35 +1741,6 @@ class PeerFetchNegotiator:
                             },
                         )
                         return
-                    marks_or_reason = self._layer_marks(decode_owned_pages_by_group)
-                    if isinstance(marks_or_reason, str):
-                        self._send(
-                            agent_name,
-                            UKV_WARM_REJECT,
-                            {
-                                "producer_engine_id": self._worker.engine_id,
-                                "reason": marks_or_reason,
-                            },
-                        )
-                        return
-                    marks = marks_or_reason
-                from vllm.v1.unified_kv.config import get_unified_kv_config
-
-                timeout = get_unified_kv_config().warm_release_timeout_ms / 1000.0
-                import os as _os
-
-                if _os.environ.get("UNIFIED_KV_MARK_TRACE"):
-                    logger.info(
-                        "UKV warm mark: req=%s id=%s marks=%s",
-                        request_id,
-                        prefill_request_id,
-                        [(layer, tuple(pages)) for layer, pages in marks],
-                    )
-                # In TP=1 DP producer mode, wait until ALL expected_tp_size
-                # consumer TP ranks have reported WARM_DONE before releasing
-                # the producer's block references on this PP stage.
-                ready_to_record = True
-                if is_dp_tp1 and expected_tp_size > 1:
                     seen_ranks = self._warm_done_consumer_ranks.setdefault(
                         identity, set()
                     )
@@ -1767,68 +1749,176 @@ class PeerFetchNegotiator:
                         ready_to_record = False
                     else:
                         self._warm_done_consumer_ranks.pop(identity, None)
-                # Under Route 2 NVLS, all K consumer TP ranks share ONE host
-                # table; mark decode-owned pages ONCE after all K ranks report
-                # WARM_DONE instead of K times on the same host.
-                is_shared_nvls_host = is_dp_tp1 and host is self._hosts.get(
-                    f"{consumer_engine_id}:nvls"
-                )
-                if not is_shared_nvls_host or ready_to_record:
-                    if self._conserve_pool:
-                        host.mark_layers_decode(
-                            prefill_request_id, marks, timeout=timeout
-                        )
-                        if _os.environ.get("UNIFIED_KV_WARM_TIMING") == "1":
-                            logger.info(
-                                "ukvwarmp %s",
-                                json.dumps(
+                if not (is_shared_nvls_host and not ready_to_record):
+                    raw_pages_by_group = payload.get("pages_by_group") or {}
+                    pages_by_group = {
+                        int(group_id): tuple(sorted(set(pages)))
+                        for group_id, pages in raw_pages_by_group.items()
+                    }
+                    raw_decode_owned = payload.get("decode_owned_pages_by_group")
+                    legacy_ownership = raw_decode_owned is None
+                    if legacy_ownership or raw_decode_owned == raw_pages_by_group:
+                        decode_owned_pages_by_group = pages_by_group
+                    else:
+                        decode_owned_pages_by_group = {
+                            int(group_id): tuple(sorted(set(pages)))
+                            for group_id, pages in raw_decode_owned.items()
+                        }
+                        if any(
+                            group_id not in pages_by_group
+                            or not set(pages).issubset(pages_by_group[group_id])
+                            for group_id, pages in decode_owned_pages_by_group.items()
+                        ):
+                            self._send(
+                                agent_name,
+                                UKV_WARM_REJECT,
+                                {
+                                    "producer_engine_id": self._worker.engine_id,
+                                    "reason": (
+                                        "decode-owned pages are not a subset of initial "
+                                        "handoff pages"
+                                    ),
+                                },
+                            )
+                            return
+                    if not self._conserve_pool:
+                        if legacy_ownership:
+                            if host is None or not host.ready:
+                                self._send(
+                                    agent_name,
+                                    UKV_WARM_REJECT,
                                     {
-                                        "id": request_id,
-                                        "rank": unified_kv_worker_rank(self._worker),
-                                        "received": received,
-                                        "marked": time.time(),
-                                        "rows": sum(len(pages) for _, pages in marks),
-                                    }
+                                        "producer_engine_id": self._worker.engine_id,
+                                        "reason": (
+                                            "warm completion owner host is not READY"
+                                        ),
+                                    },
+                                )
+                                return
+                            namespace_id = host._namespace_id
+                            if set(decode_owned_pages_by_group) != {namespace_id}:
+                                self._send(
+                                    agent_name,
+                                    UKV_WARM_REJECT,
+                                    {
+                                        "producer_engine_id": self._worker.engine_id,
+                                        "reason": (
+                                            "warm completion spans multiple "
+                                            "namespaces, but this peer-fetch host "
+                                            "owns one namespace"
+                                        ),
+                                    },
+                                )
+                                return
+                            marks = (
+                                (
+                                    -1,
+                                    decode_owned_pages_by_group.get(namespace_id, ()),
                                 ),
                             )
+                        else:
+                            marks = ()
                     else:
-                        for layer_index, pages in marks:
-                            if pages:
-                                host.mark_pages_decode(
-                                    prefill_request_id,
-                                    pages,
-                                    layer_index=layer_index,
-                                    timeout=timeout,
-                                )
-                if ready_to_record:
-                    self._warm_done_seen.add(identity)
-                    record = getattr(
-                        self._worker, "record_unified_kv_warm_release", None
-                    )
-                    if record is None:
-                        raise RuntimeError(
-                            "producer worker cannot record Unified KV warm release"
+                        if host is None or not host.ready:
+                            self._send(
+                                agent_name,
+                                UKV_WARM_REJECT,
+                                {
+                                    "producer_engine_id": self._worker.engine_id,
+                                    "reason": "warm completion owner host is not READY",
+                                },
+                            )
+                            return
+                        marks_or_reason = self._layer_marks(decode_owned_pages_by_group)
+                        if isinstance(marks_or_reason, str):
+                            self._send(
+                                agent_name,
+                                UKV_WARM_REJECT,
+                                {
+                                    "producer_engine_id": self._worker.engine_id,
+                                    "reason": marks_or_reason,
+                                },
+                            )
+                            return
+                        marks = marks_or_reason
+                    from vllm.v1.unified_kv.config import get_unified_kv_config
+
+                    timeout = get_unified_kv_config().warm_release_timeout_ms / 1000.0
+                    import os as _os
+
+                    if _os.environ.get("UNIFIED_KV_MARK_TRACE"):
+                        logger.info(
+                            "UKV warm mark: req=%s id=%s marks=%s",
+                            request_id,
+                            prefill_request_id,
+                            [(layer, tuple(pages)) for layer, pages in marks],
                         )
-                    rec_expected_tp = (
-                        self._worker.world_size if is_dp_tp1 else expected_tp_size
-                    )
-                    rec_expected_world = (
-                        self._worker_stage()[1] * self._worker.world_size
-                        if is_dp_tp1
-                        else expected_world_size
-                    )
-                    record(
-                        request_id=request_id,
-                        prefill_request_id=prefill_request_id,
-                        request_generation=generation,
-                        handoff_epoch=epoch,
-                        consumer_engine_id=consumer_engine_id,
-                        consumer_tp_rank=-1 if is_dp_tp1 else consumer_tp_rank,
-                        expected_tp_size=rec_expected_tp,
-                        pages_by_group=pages_by_group,
-                        decode_owned_pages_by_group=decode_owned_pages_by_group,
-                        expected_world_size=rec_expected_world,
-                    )
+                    if is_dp_tp1 and expected_tp_size > 1 and not is_shared_nvls_host:
+                        seen_ranks = self._warm_done_consumer_ranks.setdefault(
+                            identity, set()
+                        )
+                        seen_ranks.add(consumer_tp_rank)
+                        if len(seen_ranks) < expected_tp_size:
+                            ready_to_record = False
+                        else:
+                            self._warm_done_consumer_ranks.pop(identity, None)
+                    if not is_shared_nvls_host or ready_to_record:
+                        if self._conserve_pool:
+                            host.mark_layers_decode(
+                                prefill_request_id, marks, timeout=timeout
+                            )
+                            if _os.environ.get("UNIFIED_KV_WARM_TIMING") == "1":
+                                logger.info(
+                                    "ukvwarmp %s",
+                                    json.dumps(
+                                        {
+                                            "id": request_id,
+                                            "rank": unified_kv_worker_rank(self._worker),
+                                            "received": received,
+                                            "marked": time.time(),
+                                            "rows": sum(len(pages) for _, pages in marks),
+                                        }
+                                    ),
+                                )
+                        else:
+                            for layer_index, pages in marks:
+                                if pages:
+                                    host.mark_pages_decode(
+                                        prefill_request_id,
+                                        pages,
+                                        layer_index=layer_index,
+                                        timeout=timeout,
+                                    )
+                    if ready_to_record:
+                        self._warm_done_seen.add(identity)
+                        record = getattr(
+                            self._worker, "record_unified_kv_warm_release", None
+                        )
+                        if record is None:
+                            raise RuntimeError(
+                                "producer worker cannot record Unified KV warm release"
+                            )
+                        rec_expected_tp = (
+                            self._worker.world_size if is_dp_tp1 else expected_tp_size
+                        )
+                        rec_expected_world = (
+                            self._worker_stage()[1] * self._worker.world_size
+                            if is_dp_tp1
+                            else expected_world_size
+                        )
+                        record(
+                            request_id=request_id,
+                            prefill_request_id=prefill_request_id,
+                            request_generation=generation,
+                            handoff_epoch=epoch,
+                            consumer_engine_id=consumer_engine_id,
+                            consumer_tp_rank=-1 if is_dp_tp1 else consumer_tp_rank,
+                            expected_tp_size=rec_expected_tp,
+                            pages_by_group=pages_by_group,
+                            decode_owned_pages_by_group=decode_owned_pages_by_group,
+                            expected_world_size=rec_expected_world,
+                            _already_validated=True,
+                        )
         self._send(
             agent_name,
             UKV_WARM_ACK,
@@ -2149,6 +2239,12 @@ class PeerFetchNegotiator:
             self._owner_bound.clear()
             self._warm_done_seen.clear()
             self._warm_done_consumer_ranks.clear()
+        for _, base_ptr, _, ext in list(self._remote_packed_ipc.values()):
+            try:
+                ext.close_region(base_ptr)
+            except Exception:
+                logger.debug("WP-O2b: close_region failed", exc_info=True)
+        self._remote_packed_ipc.clear()
         for host in hosts:
             try:
                 host.close()

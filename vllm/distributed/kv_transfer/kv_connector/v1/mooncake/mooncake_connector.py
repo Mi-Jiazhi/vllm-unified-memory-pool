@@ -53,7 +53,11 @@ from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.utils import get_kv_cache_layout
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.request import RequestStatus
 from vllm.v1.worker.utils import select_common_block_size
 
@@ -592,12 +596,19 @@ class MooncakeConnectorScheduler:
         self._reqs_not_processed: set[TransferId] = set()
 
         # Compute sliding window block counts per KV cache group.
-        sw_sizes_tokens: list[tuple[int, int]] = [
-            (g.kv_cache_spec.sliding_window, g.kv_cache_spec.block_size)
-            if isinstance(g.kv_cache_spec, SlidingWindowSpec)
-            else (0, self.block_size)
-            for g in kv_cache_config.kv_cache_groups
-        ]
+        sw_sizes_tokens: list[tuple[int, int]] = []
+        for g in kv_cache_config.kv_cache_groups:
+            spec = g.kv_cache_spec
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                inner_specs = list(spec.kv_cache_specs.values())
+                if inner_specs and all(
+                    isinstance(s, SlidingWindowSpec) for s in inner_specs
+                ):
+                    spec = inner_specs[0]
+            if isinstance(spec, SlidingWindowSpec):
+                sw_sizes_tokens.append((spec.sliding_window, spec.block_size))
+            else:
+                sw_sizes_tokens.append((0, self.block_size))
         # cdiv(n_tokens, block_size) gives blocks/window; add 1 to
         # conservatively account for boundary overlap.
         self.blocks_per_sw = [
@@ -1483,6 +1494,7 @@ class MooncakeConnectorWorker:
         kv_data_ptrs = []
         kv_data_lens = []
         seen_base_addresses = []
+        seen_storage_ptrs: set[int] = set()
         self.block_len_per_layer = []
         self.registered_layer_names = []
         self.registered_layer_indices = []
@@ -1500,9 +1512,27 @@ class MooncakeConnectorWorker:
 
             for cache in cache_list:
                 self._log_debug_cache_registration(layer_name, cache)
-                base_addr = cache.data_ptr()
-                if base_addr in seen_base_addresses:
-                    continue
+                storage = cache.untyped_storage()
+                storage_addr = storage.data_ptr()
+                storage_nbytes = storage.nbytes()
+                block_len = cache.stride(0) * cache.element_size()
+                is_packed_backing = (
+                    cache.ndim > 1
+                    and cache.shape[0] > 0
+                    and cache.shape[0] * block_len == storage_nbytes
+                    and block_len > cache[0].nbytes
+                )
+                if is_packed_backing:
+                    if storage_addr in seen_storage_ptrs:
+                        continue
+                    seen_storage_ptrs.add(storage_addr)
+                    base_addr = storage_addr
+                    reg_len = storage_nbytes
+                else:
+                    base_addr = cache.data_ptr()
+                    if base_addr in seen_base_addresses:
+                        continue
+                    reg_len = cache.shape[0] * block_len
 
                 seen_base_addresses.append(base_addr)
 
@@ -1513,18 +1543,11 @@ class MooncakeConnectorWorker:
                     "All kv cache tensors must have the same number of blocks"
                 )
 
-                # Use stride-based block length so RDMA reaches the last
-                # block's padding (e.g. DeepseekV4 MLA alignment). stride(0)
-                # reflects the actual byte distance between consecutive
-                # blocks in GPU memory, which matches or exceeds the
-                # shape-based size.
-                block_len = cache.stride(0) * cache.element_size()
-
                 self.block_len_per_layer.append(block_len)
                 self.registered_layer_names.append(layer_name)
                 self.registered_layer_indices.append(layer_index)
                 kv_data_ptrs.append(base_addr)
-                kv_data_lens.append(self.num_blocks * block_len)
+                kv_data_lens.append(reg_len)
 
         self.kv_caches_base_addr = seen_base_addresses
         self.seen_base_addresses = seen_base_addresses

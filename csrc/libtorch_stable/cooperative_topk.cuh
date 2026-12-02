@@ -348,15 +348,6 @@ __device__ void large_topk(const float* __restrict__ row_input,
   find_threshold<TopK>(smem->histogram, smem->warp_sum, &smem->counter_gt,
                        &smem->counter_eq, &smem->match);
 
-  // SM90 PDL: trigger dependent launch after histogram reduction so a
-  // downstream kernel (e.g. ukv_detect_publish_map_p16_kernel) can overlap its
-  // topk-independent prologue (SMEM zero + tokbuf hash build) with our scatter,
-  // global output collection, and tie refinement before calling
-  // cudaGridDependencySynchronize().
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  cudaTriggerProgrammaticLaunchCompletion();
-#endif
-
   const auto thr = smem->match.bin;
 
   if constexpr (kFused) {

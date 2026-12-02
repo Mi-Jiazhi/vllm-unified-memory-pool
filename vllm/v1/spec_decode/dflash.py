@@ -28,7 +28,7 @@ class DFlashProposer(SpecDecodeBaseProposer):
         runner=None,
     ):
         assert vllm_config.speculative_config is not None
-        assert vllm_config.speculative_config.method == "dflash"
+        assert vllm_config.speculative_config.method in ("dflash", "dspark")
         super().__init__(
             vllm_config=vllm_config,
             device=device,
@@ -37,7 +37,11 @@ class DFlashProposer(SpecDecodeBaseProposer):
         )
 
         # Only next_token_ids and mask tokens are query tokens, all other context is K/V
-        self.max_query_tokens = self.max_batch_size * (1 + self.num_speculative_tokens)
+        self.sample_from_anchor = vllm_config.speculative_config.sample_from_anchor
+        self.num_query_per_req = self.num_speculative_tokens + (
+            0 if self.sample_from_anchor else 1
+        )
+        self.max_query_tokens = self.max_batch_size * self.num_query_per_req
         # Positions covers both context states + query states
         self.max_positions = self.max_num_tokens + self.max_query_tokens
 
@@ -108,7 +112,7 @@ class DFlashProposer(SpecDecodeBaseProposer):
         # Q from query embeddings (bonus + mask tokens).
         batch_size = cad.batch_size()
         num_context = target_token_ids.shape[0]
-        num_query_per_req = 1 + self.num_speculative_tokens
+        num_query_per_req = self.num_query_per_req
         num_query_total = batch_size * num_query_per_req
 
         # Store for build_model_inputs_first_pass to use
@@ -160,6 +164,7 @@ class DFlashProposer(SpecDecodeBaseProposer):
             total_input_tokens=num_context,
             BLOCK_SIZE=BLOCK_SIZE,
             HAS_NUM_REJECTED=has_num_rejected,
+            SAMPLE_FROM_ANCHOR=self.sample_from_anchor,
         )
 
         query_slot_mapping = self._slot_mapping_buffer[:num_query_total]

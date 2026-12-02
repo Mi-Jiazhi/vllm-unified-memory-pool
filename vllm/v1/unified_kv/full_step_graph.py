@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import os
 import threading
-from collections import OrderedDict
+import time
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -35,7 +36,7 @@ _MAX_FULL_STEP_GRAPHS = max(
     16, int(os.environ.get("UNIFIED_KV_MAX_FULL_STEP_GRAPHS", "128"))
 )
 # Maximum active_pages supported by ukv_detect_publish_map_p16_kernel on-chip SMEM.
-_DPM_MAX_SMEM_PAGES = 16384
+_DPM_MAX_SMEM_PAGES = 49152
 _DPM_ACTIVE_PAGES_BUCKET = int(
     os.environ.get("UNIFIED_KV_DPM_ACTIVE_PAGES_BUCKET", "0")
 )
@@ -181,6 +182,8 @@ class FullStepGraphEntry:
         layers: tuple[FullStepLayerRecord, ...],
         first_layer_name: str,
         num_requests: int,
+        num_tokens: int,
+        rows_per_req: int,
         dpm_active_pages: int,
         topk_width: int,
         device: torch.device,
@@ -192,6 +195,8 @@ class FullStepGraphEntry:
         self.layers = layers
         self.first_layer_name = first_layer_name
         self.num_requests = num_requests
+        self.num_tokens = num_tokens
+        self.rows_per_req = rows_per_req
         self.dpm_active_pages = dpm_active_pages
         self.topk_width = topk_width
         self.device = device
@@ -217,7 +222,7 @@ class FullStepGraphEntry:
         self._rows_caps = [0] * n
         self._multi_seqs_flat = [0] * (n * self.num_producers)
 
-    def prepare_replay(self, forward_context: Any) -> bool:
+    def prepare_replay(self, forward_context: Any) -> tuple[bool, str]:
         from vllm.v1.unified_kv.config import get_unified_kv_config
         from vllm.v1.unified_kv.patch_worker import flush_patches
         from vllm.v1.unified_kv.sparse_mla_split import (
@@ -227,63 +232,68 @@ class FullStepGraphEntry:
 
         attn_metadata = forward_context.attn_metadata
         if not isinstance(attn_metadata, dict):
-            return False
+            return False, "prepare_no_meta"
         meta0 = attn_metadata.get(self.first_layer_name)
         if meta0 is None or getattr(meta0, "unified_kv", None) is None:
-            return False
+            return False, "prepare_no_meta"
         ukv0 = meta0.unified_kv
         if (
             ukv0.num_decodes != self.num_requests
-            or ukv0.num_decode_tokens != self.num_requests
+            or ukv0.num_decode_tokens != self.num_tokens
         ):
-            return False
+            return False, "prepare_shape_mismatch"
 
         flush_patches()
         if get_unified_kv_config().conserve_pool:
             for rec in self.layers:
-                rec.provider.drain_pending_remaps(wait=True, layer_name=rec.layer_name)
+                rec.provider.drain_pending_remaps(
+                    wait=True,
+                    layer_name=getattr(
+                        rec.provider, "remote_layer_name", rec.layer_name
+                    ),
+                )
 
         provider = self.primary_provider
         arena = self.arena
         # Refuse if any staging partition is still held by an active owner.
         if any(o is not None for o in arena._active_owners):
-            return False
+            return False, "prepare_active_owners"
 
-        req_id_per_token = meta0.req_id_per_token[: self.num_requests]
+        req_id_per_token = meta0.req_id_per_token[: self.num_tokens]
         identity = provider._resolve_token_identity(
             req_ids=req_id_per_token,
-            n_tokens=self.num_requests,
+            n_tokens=self.num_tokens,
             request_ids=ukv0.request_ids,
             request_generations=ukv0.request_generations,
             token_request_ids=ukv0.token_request_ids,
             token_request_generations=ukv0.token_request_generations,
         )
         if (
-            not provider._rows_are_ordinals(identity)
+            not provider._rows_are_uniform_ordinals(identity, self.rows_per_req)
             or len(identity.ordinal_to_request) != self.num_requests
         ):
-            return False
+            return False, "prepare_non_uniform_ordinals"
 
         step_page_bound, staging_units = _staging_claim(
             arena, ukv0, self.topk_width, meta0.block_size
         )
         if staging_units != 1:
-            return False
+            return False, "prepare_staging_units"
         step_row_bound = _step_row_bound(
             arena, ukv0, self.topk_width, meta0.block_size, 0
         )
         preamble = provider._peer_fetch_preamble(
             identity=identity,
-            topk_shape=(self.num_requests, self.topk_width),
+            topk_shape=(self.num_tokens, self.topk_width),
             step_page_bound=step_page_bound,
             staging_units=staging_units,
             step_row_bound=step_row_bound,
         )
         if preamble is None:
-            return False
+            return False, "prepare_preamble_none"
         num_requests, _, prefill_request_ids = preamble
         if num_requests != self.num_requests:
-            return False
+            return False, "prepare_req_count_mismatch"
 
         # Refresh step-invariant device buffers in-place (memoized per identity).
         provider._peer_fetch_token_to_request(identity, self.device)
@@ -298,7 +308,7 @@ class FullStepGraphEntry:
                 else None
             )
             if raw_slots is None:
-                return False
+                return False, "prepare_producer_slots_none"
             provider._peer_fetch_stage_producer_slots(self.device, raw_slots, identity)
 
         # If any previous fallback step left pending fence events, order behind
@@ -361,7 +371,7 @@ class FullStepGraphEntry:
             multi_flat,
             n_prod,
         )
-        return True
+        return True, ""
 
 
 class FullStepUKVGraphManager:
@@ -372,6 +382,45 @@ class FullStepUKVGraphManager:
         self._capture_streams: dict[int, torch.cuda.Stream] = {}
         self._pool: Any = None
         self._retired: list[torch.cuda.CUDAGraph] = []
+        self._stats_hits: int = 0
+        self._stats_misses: Counter[str] = Counter()
+        self._stats_miss_shapes: Counter[tuple[int, int]] = Counter()
+        self._stats_last_log: float = time.monotonic()
+
+    def _record_stat(
+        self,
+        hit: bool,
+        reason: str = "",
+        shape: tuple[int, int] | None = None,
+    ) -> None:
+        if hit:
+            self._stats_hits += 1
+        else:
+            self._stats_misses[reason] += 1
+            if shape is not None:
+                self._stats_miss_shapes[shape] += 1
+        now = time.monotonic()
+        if now - self._stats_last_log >= 10.0:
+            total_misses = sum(self._stats_misses.values())
+            total = self._stats_hits + total_misses
+            if total > 0:
+                hit_pct = 100.0 * self._stats_hits / total
+                reasons = dict(self._stats_misses.most_common(8))
+                shapes = dict(self._stats_miss_shapes.most_common(6))
+                logger.info(
+                    "ukv-fsg-stats: hits=%d misses=%d hit_rate=%.1f%% "
+                    "entries=%d reasons=%s top_miss_shapes=%s",
+                    self._stats_hits,
+                    total_misses,
+                    hit_pct,
+                    len(self._entries),
+                    reasons,
+                    shapes,
+                )
+            self._stats_hits = 0
+            self._stats_misses.clear()
+            self._stats_miss_shapes.clear()
+            self._stats_last_log = now
 
     def clear(self) -> None:
         for entry in self._entries.values():
@@ -384,12 +433,12 @@ class FullStepUKVGraphManager:
         forward_context: Any,
         batch_descriptor: Any,
         input_addresses: tuple[int, ...],
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any] | None, str, tuple[int, int] | None]:
         if not is_full_step_graph_enabled():
-            return None
+            return None, "disabled", None
         attn_metadata = forward_context.attn_metadata
         if not isinstance(attn_metadata, dict) or not attn_metadata:
-            return None
+            return None, "no_meta", None
 
         from vllm.v1.unified_kv.config import get_unified_kv_config
         from vllm.v1.unified_kv.fused_publish import (
@@ -422,11 +471,11 @@ class FullStepUKVGraphManager:
             or _MISS_RECORDER is not None
             or not _single_pass_available()
         ):
-            return None
+            return None, "env_gated", None
 
         config = get_unified_kv_config()
         if not config.split_attention_enabled or not config.peer_fetch_enabled:
-            return None
+            return None, "config_disabled", None
 
         csa_layers: list[tuple[str, Any, Any]] = []
         first_meta = None
@@ -436,7 +485,7 @@ class FullStepUKVGraphManager:
             if ukv is None:
                 continue
             if not has_staging_provider(layer_name):
-                return None
+                return None, "no_provider", None
             provider = get_staging_provider(layer_name)
             session = getattr(provider, "_peer_fetch", None)
             if (
@@ -447,7 +496,7 @@ class FullStepUKVGraphManager:
                 or not getattr(session, "supports_fused_publish", False)
                 or not hasattr(session._ext, "DpmBatchUpdater")
             ):
-                return None
+                return None, "session_not_ready", None
             # Single-producer conserve_pool runs admission/writeback per layer;
             # multi-producer (DP>1) skips plan_pipeline just like
             # sparse_mla_split._begin() (lines 1378-1384).
@@ -457,37 +506,46 @@ class FullStepUKVGraphManager:
                 and config.conserve_pool
                 and not getattr(session, "is_multi_producer", False)
             ):
-                return None
-            if (
-                ukv.num_decodes <= 0
-                or ukv.num_decode_tokens != ukv.num_decodes
-                or getattr(meta, "num_actual_tokens", -1) != ukv.num_decode_tokens
-                or getattr(meta, "block_size", 0) != 16
-            ):
-                return None
+                return None, "single_prod_conserve", None
+            shape = (int(ukv.num_decodes), int(ukv.num_decode_tokens))
+            if getattr(meta, "num_actual_tokens", -1) != ukv.num_decode_tokens:
+                return None, "mixed_prefill", shape
+            if getattr(meta, "block_size", 0) != 16:
+                return None, "block_size_ne_16", shape
+            rows_per_req = (
+                ukv.num_decode_tokens // ukv.num_decodes
+                if ukv.num_decodes > 0
+                and ukv.num_decode_tokens % ukv.num_decodes == 0
+                else 0
+            )
+            if rows_per_req not in (1, 2, 3, 4):
+                return None, "non_uniform_rows_per_req", shape
             arena = getattr(provider, "arena", None)
             if not isinstance(arena, WorkerStagingWorkspace):
-                return None
+                return None, "no_arena", shape
             if first_meta is None:
                 first_meta = meta
                 first_provider = provider
             csa_layers.append((layer_name, meta, provider))
 
         if not csa_layers or first_meta is None or first_provider is None:
-            return None
+            return None, "no_csa_layers", None
 
         session0 = getattr(first_provider, "_peer_fetch", None)
         if session0 is None:
-            return None
+            return None, "session_not_ready", None
         wait_words = session0.completion_wait_words()
         if wait_words is None:
-            return None
+            return None, "no_wait_words", None
 
         ukv0 = first_meta.unified_kv
         num_decodes = ukv0.num_decodes
+        num_tokens = ukv0.num_decode_tokens
+        shape0 = (int(num_decodes), int(num_tokens))
+        rows_per_req = num_tokens // num_decodes
         page_stride = page_stride_for(first_meta.block_table.shape[1])
         if page_stride is None:
-            return None
+            return None, "page_stride_none", shape0
         dpm_active_pages = _compute_step_dpm_active_pages(first_meta, page_stride)
 
         token_buffer = get_token_buffer()
@@ -501,12 +559,19 @@ class FullStepUKVGraphManager:
             else "none"
         )
         if tb_fill_mode == "merged":
-            return None
+            return None, "tokbuf_merged", shape0
 
-        if not session0._ext.can_detect_publish_map(
-            num_decodes, dpm_active_pages, has_tokbuf, tb_slots
-        ):
-            return None
+        can_dpm = (
+            session0._ext.can_detect_publish_map(
+                num_decodes, dpm_active_pages, has_tokbuf, tb_slots, rows_per_req
+            )
+            if rows_per_req > 1
+            else session0._ext.can_detect_publish_map(
+                num_decodes, dpm_active_pages, has_tokbuf, tb_slots
+            )
+        )
+        if not can_dpm:
+            return None, "bs_out_of_range", shape0
 
         if getattr(session0, "is_multi_producer", False):
             topo_key = tuple(
@@ -526,6 +591,8 @@ class FullStepUKVGraphManager:
         )
         key = (
             batch_descriptor,
+            num_decodes,
+            rows_per_req,
             len(csa_layers),
             dpm_active_pages,
             topo_key,
@@ -534,18 +601,24 @@ class FullStepUKVGraphManager:
             input_addresses,
             meta_ptrs,
         )
-        return {
-            "key": key,
-            "csa_layers": csa_layers,
-            "first_layer_name": csa_layers[0][0],
-            "first_meta": first_meta,
-            "first_provider": first_provider,
-            "first_session": session0,
-            "num_decodes": num_decodes,
-            "dpm_active_pages": dpm_active_pages,
-            "has_tokbuf": has_tokbuf,
-            "token_buffer": token_buffer,
-        }
+        return (
+            {
+                "key": key,
+                "csa_layers": csa_layers,
+                "first_layer_name": csa_layers[0][0],
+                "first_meta": first_meta,
+                "first_provider": first_provider,
+                "first_session": session0,
+                "num_decodes": num_decodes,
+                "num_tokens": num_tokens,
+                "rows_per_req": rows_per_req,
+                "dpm_active_pages": dpm_active_pages,
+                "has_tokbuf": has_tokbuf,
+                "token_buffer": token_buffer,
+            },
+            "",
+            shape0,
+        )
 
     def try_run(
         self,
@@ -556,13 +629,17 @@ class FullStepUKVGraphManager:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> tuple[bool, Any]:
-        probe = self._probe_step(forward_context, batch_descriptor, input_addresses)
+        probe, miss_reason, shape = self._probe_step(
+            forward_context, batch_descriptor, input_addresses
+        )
         if probe is None:
+            self._record_stat(False, miss_reason, shape)
             return False, None
 
         key = probe["key"]
         entry = self._entries.get(key)
         if entry is _FAILED:
+            self._record_stat(False, "entry_failed", shape)
             return False, None
 
         if entry is None:
@@ -574,24 +651,30 @@ class FullStepUKVGraphManager:
                 _, evicted = self._entries.popitem(last=False)
                 if isinstance(evicted, FullStepGraphEntry):
                     self._retired.append(evicted.graph)
+            self._record_stat(False, "warming", shape)
             return False, None
 
         if entry is _WARMING:
             captured = self._capture_and_replay(runnable, probe, args, kwargs)
             if captured is None:
                 self._entries[key] = _FAILED
+                self._record_stat(False, "capture_failed", shape)
                 return False, None
             self._entries[key] = captured
+            self._record_stat(True)
             return True, captured.output
 
         assert isinstance(entry, FullStepGraphEntry)
         self._entries.move_to_end(key)
-        if not entry.prepare_replay(forward_context):
+        ok, prep_reason = entry.prepare_replay(forward_context)
+        if not ok:
+            self._record_stat(False, prep_reason, shape)
             return False, None
 
         get_offloader().sync_prev_onload()
         entry.graph.replay()
         self._post_replay_fault_check(entry.primary_session)
+        self._record_stat(True)
         return True, entry.output
 
     @staticmethod
@@ -621,6 +704,8 @@ class FullStepUKVGraphManager:
         first_session = probe["first_session"]
         ukv0 = first_meta.unified_kv
         num_decodes = probe["num_decodes"]
+        num_tokens = probe["num_tokens"]
+        rows_per_req = probe["rows_per_req"]
         device = first_meta.block_table.device
         dev_idx = device.index or 0
         arena = first_provider.arena
@@ -649,17 +734,17 @@ class FullStepUKVGraphManager:
         # Pre-stage step-invariant H2D buffers (token_to_request, prefill ids,
         # producer slots) on current stream BEFORE capture so zero H2D copies
         # get recorded inside the CUDA graph.
-        req_id_per_token = first_meta.req_id_per_token[:num_decodes]
+        req_id_per_token = first_meta.req_id_per_token[:num_tokens]
         identity = first_provider._resolve_token_identity(
             req_ids=req_id_per_token,
-            n_tokens=num_decodes,
+            n_tokens=num_tokens,
             request_ids=ukv0.request_ids,
             request_generations=ukv0.request_generations,
             token_request_ids=ukv0.token_request_ids,
             token_request_generations=ukv0.token_request_generations,
         )
         if (
-            not first_provider._rows_are_ordinals(identity)
+            not first_provider._rows_are_uniform_ordinals(identity, rows_per_req)
             or len(identity.ordinal_to_request) != num_decodes
         ):
             return None
@@ -680,7 +765,7 @@ class FullStepUKVGraphManager:
         )
         preamble = first_provider._peer_fetch_preamble(
             identity=identity,
-            topk_shape=(num_decodes, topk_width),
+            topk_shape=(num_tokens, topk_width),
             step_page_bound=step_page_bound,
             staging_units=staging_units,
             step_row_bound=step_row_bound,
@@ -796,6 +881,8 @@ class FullStepUKVGraphManager:
             layers=tuple(ctx.layers),
             first_layer_name=probe["first_layer_name"],
             num_requests=num_decodes,
+            num_tokens=num_tokens,
+            rows_per_req=rows_per_req,
             dpm_active_pages=probe["dpm_active_pages"],
             topk_width=topk_width,
             device=device,
@@ -809,9 +896,10 @@ class FullStepUKVGraphManager:
         self._post_replay_fault_check(entry.primary_session)
         logger.info(
             "Captured monolithic full-step UKV CUDA graph: layers=%d, "
-            "bs=%d, active_pages=%d, tokbuf=%s (%s)",
+            "bs=%d, next_n=%d, active_pages=%d, tokbuf=%s (%s)",
             len(ctx.layers),
             num_decodes,
+            rows_per_req,
             probe["dpm_active_pages"],
             has_tokbuf,
             token_buffer.fill_mode if has_tokbuf else "none",

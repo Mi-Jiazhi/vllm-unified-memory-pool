@@ -722,20 +722,25 @@ class EngineCore:
         assert batch_queue is not None
         assert len(batch_queue) < self.batch_queue_size
 
+        _ec_trace = os.environ.get("VLLM_EC_PHASE_TRACE", "0") == "1"
+        _t0 = time.perf_counter() if _ec_trace else 0.0
         # Phase A: ALWAYS dispatch exactly ONE non-blocking microbatch.
         if self.scheduler.has_requests():
             # Never skip dispatch via should_drain_before_schedule() here;
             # every DP rank must advance batch_queue in 1-to-1 lockstep.
             _, deferred_sched, _ = self._dispatch_next_batch()
+            _t1 = time.perf_counter() if _ec_trace else 0.0
             assert deferred_sched is None, (
                 "DP+PP synchronized batch queue does not yet support "
                 "deferred structured-output sampling"
             )
             self.scheduler.run_post_dispatch_work()
+            _t2 = time.perf_counter() if _ec_trace else 0.0
             engine_step_trace.mark("postdisp")
         else:
             dummy_fut = self.model_executor.execute_dummy_batch(non_block=True)
             batch_queue.appendleft((dummy_fut, None, dummy_fut))
+            _t1 = _t2 = time.perf_counter() if _ec_trace else 0.0
 
         # Phase B: During wave ramp-up (first Q - 1 steps), fill without popping.
         if len(batch_queue) < self.batch_queue_size:
@@ -755,6 +760,7 @@ class EngineCore:
             self.log_iteration_details(scheduler_output),
         ):
             model_output = future.result()
+            _t3 = time.perf_counter() if _ec_trace else 0.0
             engine_step_trace.mark("wait")
             if model_output is None:
                 # None from sample_tokens() implies execute_model() failed.
@@ -765,9 +771,23 @@ class EngineCore:
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        _t4 = time.perf_counter() if _ec_trace else 0.0
         engine_step_trace.mark("update")
         self._flush_pending_peer_fetch_installs()
+        _t5 = time.perf_counter() if _ec_trace else 0.0
         engine_step_trace.mark("flush")
+        if _ec_trace:
+            host_ms = ((_t2 - _t0) + (_t5 - _t3)) * 1000.0
+            if host_ms >= 80.0:
+                logger.info(
+                    "ec-phase disp=%.1f postdisp=%.1f wait=%.1f update=%.1f flush=%.1f host=%.1fms",
+                    (_t1 - _t0) * 1000.0,
+                    (_t2 - _t1) * 1000.0,
+                    (_t3 - _t2) * 1000.0,
+                    (_t4 - _t3) * 1000.0,
+                    (_t5 - _t4) * 1000.0,
+                    host_ms,
+                )
         return engine_core_outputs, True
 
     def step_with_batch_queue(

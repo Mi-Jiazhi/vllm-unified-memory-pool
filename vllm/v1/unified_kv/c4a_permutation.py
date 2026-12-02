@@ -104,8 +104,8 @@ def _drafter_conflict(
     of the scheduler's, so it never refuses what its scheduler accepts.
     """
     method = vllm_config.speculative_config.method
-    if method != "mtp":
-        return f"speculative method {method!r} is not MTP"
+    if method not in ("mtp", "dspark"):
+        return f"speculative method {method!r} is not MTP/DSpark"
     if kv_cache_config is None:
         return "speculative decoding is enabled"
     num_target_layers = vllm_config.model_config.hf_text_config.num_hidden_layers

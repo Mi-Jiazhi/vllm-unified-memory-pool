@@ -3679,7 +3679,12 @@ class NixlBaseConnectorWorker:
         from vllm.v1.unified_kv import ctrl_channel
         from vllm.v1.unified_kv.warm_metadata import UnifiedKVWarmRelease
 
-        release = UnifiedKVWarmRelease(**kwargs)
+        already_validated = kwargs.pop("_already_validated", False)
+        release = (
+            UnifiedKVWarmRelease.from_validated(**kwargs)
+            if already_validated
+            else UnifiedKVWarmRelease(**kwargs)
+        )
         if ctrl_channel.ENABLED:
             ctrl_channel.init_sender(self.vllm_config)
             ctrl_channel.send_warm_release(

@@ -1860,6 +1860,11 @@ void ukv_cooperative_topk_pdl(const torch::Tensor& logits,
   TORCH_CHECK(logits.is_cuda() && lengths.is_cuda() && output.is_cuda() &&
                   workspace.is_cuda(),
               "cooperative_topk_pdl inputs must be CUDA tensors");
+  TORCH_CHECK(lengths.is_contiguous() && lengths.scalar_type() == torch::kInt32 &&
+                  (lengths.dim() == 1 || lengths.dim() == 2) &&
+                  lengths.numel() == logits.size(0),
+              "cooperative_topk_pdl requires contiguous int32 1D/2D lengths "
+              "matching logits.size(0)");
   TORCH_CHECK(k == 512 || k == 1024 || k == 2048,
               "cooperative_topk_pdl supports k in {512, 1024, 2048}");
   if (k == 512) {

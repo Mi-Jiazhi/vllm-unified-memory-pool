@@ -101,13 +101,36 @@ def register_token_buffer_layer(layer_name: str) -> int:
     return _LAYER_ORDINALS.setdefault(layer_name, len(_LAYER_ORDINALS))
 
 
+def alias_token_buffer_layer(layer_name: str, anchor_layer_name: str) -> int:
+    """Point a cross-layer KV-sharing layer at its anchor's directory ordinal.
+
+    The two layers read the same physical KV rows, so one directory serves
+    both and a fill for either warms the other.
+    """
+    ordinal = _LAYER_ORDINALS.get(anchor_layer_name)
+    if ordinal is None:
+        raise KeyError(
+            f"anchor layer {anchor_layer_name!r} must register before "
+            f"{layer_name!r} can alias its token buffer directory"
+        )
+    existing = _LAYER_ORDINALS.get(layer_name)
+    if existing is not None and existing != ordinal:
+        raise ValueError(
+            f"layer {layer_name!r} already owns token buffer ordinal "
+            f"{existing}, cannot alias to {ordinal}"
+        )
+    _LAYER_ORDINALS[layer_name] = ordinal
+    return ordinal
+
+
 def token_buffer_layer_ordinal(layer_name: str) -> int:
     """Directory ordinal of a registered layer, or -1."""
     return _LAYER_ORDINALS.get(layer_name, -1)
 
 
 def num_token_buffer_layers() -> int:
-    return len(_LAYER_ORDINALS)
+    """Number of distinct directories, so aliased layers do not inflate it."""
+    return len(set(_LAYER_ORDINALS.values()))
 
 
 def row_layout_for_spec(spec) -> tuple[int, int] | None:

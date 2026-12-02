@@ -279,6 +279,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
     MLAAttentionSpec,
+    SlidingWindowMLASpec,
 )
 
 logger = init_logger(__name__)
@@ -385,9 +386,17 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         use_sparse: bool = False,
         indexer: object | None = None,
         topk_indices_buffer: torch.Tensor | None = None,
+        kv_sharing_target_layer_name: str | None = None,
+        non_causal_multi_token_decode: bool = False,
+        sliding_window: int | None = None,
         **extra_impl_args,
     ):
         super().__init__()
+        # Cross-layer KV sharing: this layer attends to the latent cache of
+        # `kv_sharing_target_layer_name` and writes none of its own.
+        self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
+        self.non_causal_multi_token_decode = non_causal_multi_token_decode
+        self.sliding_window = sliding_window
         self.num_heads = num_heads
         self.scale = scale
         self.qk_nope_head_dim = qk_nope_head_dim
@@ -411,6 +420,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             calculate_kv_scales = False
         self.quant_config = quant_config
 
+        if sliding_window is not None and kv_cache_dtype == "fp8_ds_mla":
+            raise ValueError(
+                f"Sliding-window MLA does not support kv_cache_dtype={kv_cache_dtype}."
+            )
+
         dtype = torch.get_default_dtype()
         if attn_backend is not None:
             assert attn_backend.is_mla(), (
@@ -426,6 +440,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 use_mla=True,
                 use_sparse=use_sparse,
                 num_heads=self.num_heads,
+                has_sliding_window=sliding_window is not None,
             )
 
         normalized_kv_cache_dtype = _canonicalize_sparse_mla_kv_cache_dtype(
@@ -483,7 +498,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             scale=self.scale,
             num_kv_heads=1,
             alibi_slopes=None,
-            sliding_window=None,
+            sliding_window=sliding_window,
             kv_cache_dtype=self.kv_cache_dtype,
             logits_soft_cap=None,
             attn_type=AttentionType.DECODER,
@@ -604,17 +619,18 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 f"Expected slot_mapping to be a dict, got {type(slot_mapping)}. "
             )
             layer_slot_mapping = slot_mapping.get(self.layer_name)
-            _run_or_defer_kv_cache_update(
-                self.layer_name,
-                lambda: self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
-                    kv_c_normed,
-                    k_pe,
-                    self_kv_cache,
-                    layer_slot_mapping,
-                    self.kv_cache_dtype,
-                    self._k_scale,
-                ),
-            )
+            if self.kv_sharing_target_layer_name is None:
+                _run_or_defer_kv_cache_update(
+                    self.layer_name,
+                    lambda: self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
+                        kv_c_normed,
+                        k_pe,
+                        self_kv_cache,
+                        layer_slot_mapping,
+                        self.kv_cache_dtype,
+                        self._k_scale,
+                    ),
+                )
             output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
             self.forward_impl(
                 q,
@@ -627,13 +643,15 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             return output
         else:
             encoded = _encode_layer_name(self.layer_name)
-            kv_cache_dummy_dep = torch.ops.vllm.unified_mla_kv_cache_update(
-                kv_c_normed,
-                k_pe,
-                encoded,
-                self.kv_cache_dtype,
-                self._k_scale,
-            )
+            kv_cache_dummy_dep = None
+            if self.kv_sharing_target_layer_name is None:
+                kv_cache_dummy_dep = torch.ops.vllm.unified_mla_kv_cache_update(
+                    kv_c_normed,
+                    k_pe,
+                    encoded,
+                    self.kv_cache_dtype,
+                    self._k_scale,
+                )
             output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
             torch.ops.vllm.unified_mla_attention_with_output(
                 q,
@@ -685,7 +703,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # Skipping on runtime DP-idle dummy runs (is_profile=False) avoids
             # a 3.5 GiB allocation spike that can OOM under tight p_util with
             # resident peer-fetch / MPS contexts.
-            if get_forward_context().is_profile:
+            if (
+                get_forward_context().is_profile
+                and not self.use_sparse
+                and self.sliding_window is None
+            ):
                 _ = torch.empty(
                     (
                         self.chunked_prefill_workspace_size,
@@ -1001,6 +1023,16 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             ukv_cfg = get_unified_kv_config()
             if ukv_cfg.enabled and ukv_cfg.csa_storage_page_size != 64:
                 block_size = ukv_cfg.csa_storage_page_size
+        if self.sliding_window is not None:
+            return SlidingWindowMLASpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=self.head_size,
+                dtype=kv_cache_dtype,
+                sliding_window=self.sliding_window,
+                cache_dtype_str=self.kv_cache_dtype,
+                is_draft_layer=is_draft,
+            )
         return MLAAttentionSpec(
             block_size=block_size,
             num_kv_heads=1,
@@ -1506,6 +1538,7 @@ class MLACommonMetadata(AttentionMetadata, Generic[D]):
 
     prefill: MLACommonPrefillMetadata | None = None
     decode: D | None = None
+    causal: bool = True
 
     def __post_init__(self):
         if self.head_dim is not None and not MLACommonBackend.supports_head_size(
@@ -1595,6 +1628,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
     # If set to UNIFORM or VARLEN, this will increase `reorder_batch_threshold` when
     # speculative decoding is enabled.
     query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.SINGLE_ONLY
+    supports_non_causal_multi_token_decode: ClassVar[bool] = False
 
     # The threshold for reordering the batch into decode and prefill requests.
     # If > 1, the batch will be reordered such that requests with
@@ -1695,6 +1729,11 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         self.compilation_config = vllm_config.compilation_config
         self.vllm_config = vllm_config
         self.device = device
+        ctx = self.compilation_config.static_forward_context
+        self.non_causal_multi_token_decode = any(
+            getattr(ctx[name], "non_causal_multi_token_decode", False)
+            for name in layer_names
+        )
 
         self.num_heads = self.model_config.get_num_attention_heads(parallel_config)
         self.mla_dims = get_mla_dims(self.model_config)
@@ -1818,13 +1857,42 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         seq_lens = common_attn_metadata.seq_lens
         dcp_local_seq_lens = common_attn_metadata.dcp_local_seq_lens
 
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(
-                common_attn_metadata,
-                decode_threshold=self.reorder_batch_threshold,
-                require_uniform=(self.query_len_support != QueryLenSupport.VARLEN),
+        non_causal_decode = common_attn_metadata.causal is False
+        if non_causal_decode:
+            if not (
+                self.supports_non_causal_multi_token_decode
+                and self.non_causal_multi_token_decode
+            ):
+                raise ValueError(
+                    "Non-causal multi-token MLA requires an explicitly supported "
+                    "attention group."
+                )
+            qsl = query_start_loc_cpu.tolist()
+            query_lens = [qsl[i + 1] - qsl[i] for i in range(len(qsl) - 1)]
+            num_active_reqs = sum(1 for qlen in query_lens if qlen > 0)
+            uniform_active_queries = num_active_reqs > 0 and all(
+                qlen == query_lens[0] for qlen in query_lens[:num_active_reqs]
             )
-        )
+            trailing_graph_padding = all(
+                qlen == 0 for qlen in query_lens[num_active_reqs:]
+            )
+            if not (uniform_active_queries and trailing_graph_padding):
+                raise ValueError(
+                    "Non-causal MLA requires a uniform query block; got query "
+                    f"lengths {query_lens}."
+                )
+            num_decodes = num_reqs
+            num_prefills = 0
+            num_decode_tokens = num_tokens
+            num_prefill_tokens = 0
+        else:
+            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+                split_decodes_and_prefills(
+                    common_attn_metadata,
+                    decode_threshold=self.reorder_batch_threshold,
+                    require_uniform=(self.query_len_support != QueryLenSupport.VARLEN),
+                )
+            )
 
         assert num_decodes + num_prefills == num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_tokens
@@ -2088,6 +2156,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             num_prefills=num_prefills,
             prefill=prefill_metadata,
             decode=decode_metadata,
+            causal=not non_causal_decode,
         )
 
         return attn_metadata  # type: ignore[return-value]
