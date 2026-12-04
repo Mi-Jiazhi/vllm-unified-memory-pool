@@ -74,6 +74,18 @@ class BlockHashToBlockMap:
         self._cache: dict[
             BlockHashWithGroupId, KVCacheBlock | dict[int, KVCacheBlock]
         ] = {}
+        self._tracked_suffixes: frozenset[bytes] = frozenset()
+        self._prefix_counts: dict[bytes, int] = {}
+
+    def set_tracked_suffixes(self, suffixes: frozenset[bytes]) -> None:
+        self._tracked_suffixes = suffixes
+        self._prefix_counts.clear()
+        if suffixes:
+            counts = self._prefix_counts
+            for key in self._cache:
+                if key[-4:] in suffixes:
+                    prefix = key[:-4]
+                    counts[prefix] = counts.get(prefix, 0) + 1
 
     def get_one_block(
         self,
@@ -145,6 +157,9 @@ class BlockHashToBlockMap:
         if blocks is None:
             # When key is not found, attach a single block to the key
             self._cache[key] = block
+            if self._tracked_suffixes and key[-4:] in self._tracked_suffixes:
+                prefix = key[:-4]
+                self._prefix_counts[prefix] = self._prefix_counts.get(prefix, 0) + 1
         elif isinstance(blocks, KVCacheBlock):
             # If there's a block with the same key, merge the original block
             # and the new block into a dict
@@ -170,6 +185,13 @@ class BlockHashToBlockMap:
         # use del blocks[block_id] instead as followup.
         if isinstance(blocks, KVCacheBlock):
             if blocks.block_id == block_id:
+                if self._tracked_suffixes and key[-4:] in self._tracked_suffixes:
+                    prefix = key[:-4]
+                    cnt = self._prefix_counts.get(prefix, 0)
+                    if cnt <= 1:
+                        self._prefix_counts.pop(prefix, None)
+                    else:
+                        self._prefix_counts[prefix] = cnt - 1
                 return blocks
             # If the single block ID doesn't match, we should put the
             # block back (it should happen rarely)
@@ -181,6 +203,13 @@ class BlockHashToBlockMap:
             block = blocks.pop(block_id, None)
             if len(blocks) > 0:
                 self._cache[key] = blocks
+            elif self._tracked_suffixes and key[-4:] in self._tracked_suffixes:
+                prefix = key[:-4]
+                cnt = self._prefix_counts.get(prefix, 0)
+                if cnt <= 1:
+                    self._prefix_counts.pop(prefix, None)
+                else:
+                    self._prefix_counts[prefix] = cnt - 1
             return block
         self._unexpected_blocks_type(blocks)
         return None
@@ -308,6 +337,26 @@ class BlockPool:
         # hit must resolve all of them to that block (see set_bundle_group_ids).
         self.bundle_group_ids: tuple[int, ...] = ()
         self._bundle_group_set: frozenset[int] = frozenset()
+        self._bundle_group_suffixes: frozenset[bytes] = frozenset()
+        self._bundle_first_suffix: bytes = b""
+        self._bundle_counts_by_block: dict[int, dict[bytes, int]] = {}
+        self._bundle_complete: dict[int, bytes | set[bytes]] = {}
+        # Groups tracked for O(1) all-group prefix-hit checks (works for both
+        # bundled and external-hit per-layer C4A layouts).
+        self._tracked_group_ids: tuple[int, ...] = ()
+        self._tracked_group_set: frozenset[int] = frozenset()
+        self._tracked_group_suffixes: frozenset[bytes] = frozenset()
+
+    def set_tracked_group_ids(self, group_ids: Iterable[int]) -> None:
+        """Track per-prefix live group counts in ``cached_block_hash_to_block``."""
+        self._tracked_group_ids = tuple(sorted(group_ids))
+        self._tracked_group_set = frozenset(self._tracked_group_ids)
+        self._tracked_group_suffixes = frozenset(
+            gid.to_bytes(4, "big", signed=False) for gid in self._tracked_group_ids
+        )
+        self.cached_block_hash_to_block.set_tracked_suffixes(
+            self._tracked_group_suffixes
+        )
 
     def set_bundle_group_ids(self, group_ids: Iterable[int]) -> None:
         """Make prefix hits resolve these groups to one shared block.
@@ -320,6 +369,77 @@ class BlockPool:
         """
         self.bundle_group_ids = tuple(sorted(group_ids))
         self._bundle_group_set = frozenset(self.bundle_group_ids)
+        self._bundle_group_suffixes = frozenset(
+            gid.to_bytes(4, "big", signed=False) for gid in self.bundle_group_ids
+        )
+        self._bundle_first_suffix = (
+            self.bundle_group_ids[0].to_bytes(4, "big", signed=False)
+            if self.bundle_group_ids
+            else b""
+        )
+        self._bundle_counts_by_block.clear()
+        self._bundle_complete.clear()
+        if self._bundle_group_suffixes:
+            for block_id, groups in self.key_groups_by_block.items():
+                for suffix, held in groups.items():
+                    if suffix not in self._bundle_group_suffixes:
+                        continue
+                    if isinstance(held, set):
+                        for key in held:
+                            self._bundle_add_key(block_id, key)
+                    else:
+                        self._bundle_add_key(block_id, held)
+
+    def _bundle_add_key(self, block_id: int, key: BlockHashWithGroupId) -> None:
+        if (
+            not self._bundle_group_suffixes
+            or key[-4:] not in self._bundle_group_suffixes
+        ):
+            return
+        prefix = key[:-4]
+        counts = self._bundle_counts_by_block.get(block_id)
+        if counts is None:
+            self._bundle_counts_by_block[block_id] = {prefix: 1}
+            cnt = 1
+        else:
+            cnt = counts.get(prefix, 0) + 1
+            counts[prefix] = cnt
+        if cnt == len(self.bundle_group_ids):
+            cur = self._bundle_complete.get(block_id)
+            if cur is None:
+                self._bundle_complete[block_id] = prefix
+            elif isinstance(cur, set):
+                cur.add(prefix)
+            elif cur != prefix:
+                self._bundle_complete[block_id] = {cur, prefix}
+
+    def _bundle_remove_key(self, block_id: int, key: BlockHashWithGroupId) -> None:
+        if (
+            not self._bundle_group_suffixes
+            or key[-4:] not in self._bundle_group_suffixes
+        ):
+            return
+        counts = self._bundle_counts_by_block.get(block_id)
+        if counts is None:
+            return
+        prefix = key[:-4]
+        cnt = counts.get(prefix, 0)
+        if cnt <= 1:
+            counts.pop(prefix, None)
+            if not counts:
+                self._bundle_counts_by_block.pop(block_id, None)
+        else:
+            counts[prefix] = cnt - 1
+        if cnt == len(self.bundle_group_ids):
+            cur = self._bundle_complete.get(block_id)
+            if cur == prefix:
+                del self._bundle_complete[block_id]
+            elif isinstance(cur, set):
+                cur.discard(prefix)
+                if not cur:
+                    del self._bundle_complete[block_id]
+                elif len(cur) == 1:
+                    self._bundle_complete[block_id] = next(iter(cur))
 
     def get_or_create_namespace(
         self,
@@ -405,17 +525,21 @@ class BlockPool:
     def _get_bundle_block(self, block_hash: BlockHash) -> KVCacheBlock | None:
         """Return the first eligible block keyed for every bundle group."""
         cache = self.cached_block_hash_to_block
-        keys = [
-            make_block_hash_with_group_id(block_hash, group_id)
-            for group_id in self.bundle_group_ids
-        ]
-        for block in cache.get_all_blocks(keys[0]):
-            if self.require_free_cache_hits and not _held_only_by(
+        first_key = BlockHashWithGroupId(block_hash + self._bundle_first_suffix)
+        complete = self._bundle_complete
+        req_free = self.require_free_cache_hits
+        for block in cache.get_all_blocks(first_key):
+            cur = complete.get(block.block_id)
+            if cur is None or (
+                cur != block_hash
+                and not (isinstance(cur, set) and block_hash in cur)
+            ):
+                continue
+            if req_free and not _held_only_by(
                 block, self.reader_pins, self.pending_free_refs
             ):
                 continue
-            if all(cache.contain(key, block.block_id) for key in keys[1:]):
-                return block
+            return block
         return None
 
     def cache_full_blocks(
@@ -510,13 +634,22 @@ class BlockPool:
                     # make the block permanently un-hittable for them.
                     pass
                 else:
-                    # Same group: the only valid case where a "new full
-                    # block" already has a hash is partial->full promotion of
-                    # the same cache block.
-                    assert (
+                    # Same group: normally only partial->full promotion of the
+                    # same cache block has a prior hash, but under C4A swap +
+                    # high KV pressure a stale full-block hash can remain on a
+                    # reused block. Evict the stale entry cleanly instead of
+                    # crashing the engine.
+                    if not (
                         blk.block_hash_num_tokens is not None
                         and blk.block_hash_num_tokens < num_hash_tokens
-                    )
+                    ):
+                        logger.warning(
+                            "cache_full_blocks: replacing stale same-group hash "
+                            "on block_id=%d (prev_num_tokens=%s, new=%d)",
+                            blk.block_id,
+                            blk.block_hash_num_tokens,
+                            num_hash_tokens,
+                        )
                     removed_hashes = self._remove_cached_block_hashes(blk)
                     self._emit_block_removed_events(removed_hashes)
             self._insert_block_hash(
@@ -574,6 +707,108 @@ class BlockPool:
                     group_idx=kv_cache_group_id,
                 )
             )
+
+    def cache_full_blocks_bundle(
+        self,
+        request: Request,
+        blocks: list[KVCacheBlock],
+        num_cached_blocks: int,
+        num_full_blocks: int,
+        block_size: int,
+        kv_cache_group_ids: Sequence[int],
+    ) -> None:
+        """Bulk-register ``kv_cache_group_ids`` on shared physical blocks."""
+        if num_cached_blocks >= num_full_blocks or not kv_cache_group_ids:
+            return
+        new_full_blocks = blocks[num_cached_blocks:num_full_blocks]
+        if (self._quota_root or self)._prefix_cache_ratio > 0.0:
+            self._enforce_cache_quota(
+                len(
+                    {
+                        id(blk)
+                        for blk in new_full_blocks
+                        if not blk.is_null and blk.block_hash is None
+                    }
+                )
+            )
+        if block_size == self.hash_block_size:
+            block_hashes: BlockHashList = request.block_hashes
+        else:
+            assert block_size % self.hash_block_size == 0
+            block_hashes = BlockHashListWithBlockSize(
+                request.block_hashes, self.hash_block_size, block_size
+            )
+        assert len(block_hashes) >= num_full_blocks
+        new_block_hashes = block_hashes[num_cached_blocks:num_full_blocks]
+
+        suffixes = tuple(
+            gid.to_bytes(4, "big", signed=False) for gid in kv_cache_group_ids
+        )
+        cache_map = self.cached_block_hash_to_block
+        cache = cache_map._cache
+        tracked = cache_map._tracked_suffixes
+        prefix_counts = cache_map._prefix_counts
+        all_tracked = bool(tracked) and all(s in tracked for s in suffixes)
+        extras_by_block = self.cached_block_hashes_by_block
+        key_groups = self.key_groups_by_block
+        bundle_suffixes = self._bundle_group_suffixes
+        all_bundle = (
+            bool(bundle_suffixes)
+            and len(suffixes) == len(bundle_suffixes)
+            and all(s in bundle_suffixes for s in suffixes)
+        )
+        bundle_counts = self._bundle_counts_by_block
+        bundle_complete = self._bundle_complete
+        num_groups = len(suffixes)
+        num_cached_added = 0
+
+        for i, blk in enumerate(new_full_blocks):
+            if blk.is_null:
+                continue
+            bh = new_block_hashes[i]
+            num_hash_tokens = (num_cached_blocks + i + 1) * block_size
+            if blk.block_hash is None:
+                keys = [BlockHashWithGroupId(bh + s) for s in suffixes]
+                blk.set_block_hash(keys[0], num_tokens=num_hash_tokens)
+                bid = blk.block_id
+                num_cached_added += 1
+                if num_groups > 1:
+                    extras_by_block[bid] = set(keys[1:])
+                key_groups[bid] = dict(zip(suffixes, keys))
+                added_new = 0
+                for k in keys:
+                    existing = cache.get(k)
+                    if existing is None:
+                        cache[k] = blk
+                        added_new += 1
+                    elif isinstance(existing, KVCacheBlock):
+                        cache[k] = {existing.block_id: existing, bid: blk}
+                    else:
+                        existing[bid] = blk
+                if all_tracked:
+                    if added_new:
+                        prefix_counts[bh] = prefix_counts.get(bh, 0) + added_new
+                elif tracked and added_new:
+                    for s, k in zip(suffixes, keys):
+                        if s in tracked and cache.get(k) is blk:
+                            prefix_counts[bh] = prefix_counts.get(bh, 0) + 1
+                if all_bundle:
+                    bundle_counts[bid] = {bh: num_groups}
+                    bundle_complete[bid] = bh
+                elif bundle_suffixes:
+                    for k in keys:
+                        self._bundle_add_key(bid, k)
+            else:
+                for s in suffixes:
+                    key = BlockHashWithGroupId(bh + s)
+                    if blk.block_hash is not None:
+                        if blk.block_hash == key:
+                            continue
+                        if blk.block_hash[-4:] == s:
+                            removed = self._remove_cached_block_hashes(blk)
+                            self._emit_block_removed_events(removed)
+                    self._insert_block_hash(key, blk, num_tokens=num_hash_tokens)
+        self.cached_block_count += num_cached_added
 
     def cache_partial_block(
         self,
@@ -708,28 +943,94 @@ class BlockPool:
         self,
         block: KVCacheBlock,
     ) -> list[BlockHashWithGroupId]:
-        block_hashes: list[BlockHashWithGroupId] = []
-        if block.block_hash is not None:
-            block_hashes.append(block.block_hash)
-        block_hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
-        if not block_hashes:
+        bid = block.block_id
+        primary = block.block_hash
+        extras = self.cached_block_hashes_by_block.pop(bid, None)
+        if primary is None and not extras:
             return []
-        self.key_groups_by_block.pop(block.block_id, None)
+        self.key_groups_by_block.pop(bid, None)
+        if self._bundle_group_suffixes:
+            self._bundle_counts_by_block.pop(bid, None)
+            self._bundle_complete.pop(bid, None)
 
+        if not self.enable_kv_cache_events:
+            cache_map = self.cached_block_hash_to_block
+            cache = cache_map._cache
+            tracked = cache_map._tracked_suffixes
+            prefix_counts = cache_map._prefix_counts
+            p0 = primary[:-4] if primary is not None else None
+            p0_dec = 0
+            if primary is not None:
+                val = cache.pop(primary, None)
+                if val is block:
+                    if tracked and primary[-4:] in tracked:
+                        p0_dec += 1
+                elif val is not None:
+                    if isinstance(val, KVCacheBlock):
+                        cache[primary] = val
+                    else:
+                        val.pop(bid, None)
+                        if val:
+                            cache[primary] = val
+                        elif tracked and primary[-4:] in tracked:
+                            p0_dec += 1
+            if extras:
+                for k in extras:
+                    val = cache.pop(k, None)
+                    if val is block:
+                        if tracked and k[-4:] in tracked:
+                            p = k[:-4]
+                            if p == p0:
+                                p0_dec += 1
+                            else:
+                                cnt = prefix_counts.get(p, 0)
+                                if cnt <= 1:
+                                    prefix_counts.pop(p, None)
+                                else:
+                                    prefix_counts[p] = cnt - 1
+                    elif val is not None:
+                        if isinstance(val, KVCacheBlock):
+                            cache[k] = val
+                        else:
+                            val.pop(bid, None)
+                            if val:
+                                cache[k] = val
+                            elif tracked and k[-4:] in tracked:
+                                p = k[:-4]
+                                if p == p0:
+                                    p0_dec += 1
+                                else:
+                                    cnt = prefix_counts.get(p, 0)
+                                    if cnt <= 1:
+                                        prefix_counts.pop(p, None)
+                                    else:
+                                        prefix_counts[p] = cnt - 1
+            if p0_dec and p0 is not None:
+                cnt = prefix_counts.get(p0, 0)
+                if cnt <= p0_dec:
+                    prefix_counts.pop(p0, None)
+                else:
+                    prefix_counts[p0] = cnt - p0_dec
+            block.reset_hash()
+            self.cached_block_count -= 1
+            self.eviction_epoch += 1
+            return []
+
+        block_hashes: list[BlockHashWithGroupId] = []
+        if primary is not None:
+            block_hashes.append(primary)
+        if extras:
+            block_hashes.extend(extras)
         removed_hashes: list[BlockHashWithGroupId] = []
         for block_hash in block_hashes:
             if (
-                self.cached_block_hash_to_block.pop(block_hash, block.block_id)
+                self.cached_block_hash_to_block.pop(block_hash, bid)
                 is not None
             ):
                 removed_hashes.append(block_hash)
         block.reset_hash()
-        if block_hashes:
-            # Every recorded key for this block was dropped above (pop only
-            # fails to count a key another block now owns), so the block no
-            # longer occupies cache residency.
-            self.cached_block_count -= 1
-            self.eviction_epoch += 1
+        self.cached_block_count -= 1
+        self.eviction_epoch += 1
         return removed_hashes
 
     def _emit_block_removed_events(
@@ -782,6 +1083,8 @@ class BlockPool:
                 groups[suffix] = block_hash_with_group_id
             else:
                 self._index_block_key(block.block_id, block_hash_with_group_id)
+            if suffix in self._bundle_group_suffixes:
+                self._bundle_add_key(block.block_id, block_hash_with_group_id)
 
     def _index_block_key(self, block_id: int, key: BlockHashWithGroupId) -> None:
         suffix = key[-4:]
@@ -892,12 +1195,14 @@ class BlockPool:
             if key in extras:
                 extras.remove(key)
                 self._unindex_block_key(block.block_id, key)
+                self._bundle_remove_key(block.block_id, key)
             if not extras:
                 del self.cached_block_hashes_by_block[block.block_id]
             return None
         num_tokens = block.block_hash_num_tokens
         block.reset_hash()
         self._unindex_block_key(block.block_id, key)
+        self._bundle_remove_key(block.block_id, key)
         extras = self.cached_block_hashes_by_block.get(block.block_id)
         if extras:
             promoted = extras.pop()
@@ -973,6 +1278,10 @@ class BlockPool:
                 return 0
         if groups is not None and not groups:
             del self.key_groups_by_block[block_id]
+        if self._bundle_group_suffixes:
+            for key in doomed:
+                if key[-4:] in self._bundle_group_suffixes:
+                    self._bundle_remove_key(block_id, key)
         self.eviction_epoch += 1
         drop_primary = primary is not None and primary[-4:] in suffixes
         cache = self.cached_block_hash_to_block
@@ -1062,6 +1371,11 @@ class BlockPool:
                     else:
                         self._reindex_block_key(a.block_id, key_a, key_b)
                         self._reindex_block_key(b.block_id, key_b, key_a)
+                    if self._bundle_group_suffixes:
+                        self._bundle_remove_key(a.block_id, key_a)
+                        self._bundle_add_key(a.block_id, key_b)
+                        self._bundle_remove_key(b.block_id, key_b)
+                        self._bundle_add_key(b.block_id, key_a)
                     moved += 2
                     continue
             if key_a is not None:
@@ -1368,8 +1682,14 @@ class BlockPool:
 
         for pool in pools:
             pool.cached_block_hash_to_block = BlockHashToBlockMap()
+            if pool._tracked_group_suffixes:
+                pool.cached_block_hash_to_block.set_tracked_suffixes(
+                    pool._tracked_group_suffixes
+                )
             pool.cached_block_hashes_by_block.clear()
             pool.key_groups_by_block.clear()
+            pool._bundle_counts_by_block.clear()
+            pool._bundle_complete.clear()
             pool.cached_block_count = 0
             for block in pool.blocks:
                 block.reset_hash()

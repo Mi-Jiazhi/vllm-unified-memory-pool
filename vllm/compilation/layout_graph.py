@@ -132,7 +132,9 @@ class LayoutGraphCache:
             with torch.cuda.stream(stream):
                 if cls._pool is None:
                     cls._pool = torch.cuda.graph_pool_handle()
-                graph.capture_begin(pool=cls._pool, capture_error_mode="thread_local")
+                graph.capture_begin(
+                    pool=cls._pool, capture_error_mode="thread_local"
+                )
                 begun = True
                 try:
                     fn()

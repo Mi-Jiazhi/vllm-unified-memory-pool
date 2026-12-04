@@ -25,7 +25,9 @@ Rows = tuple[tuple[int, ...], ...]
 
 
 def as_rows(block_ids: Sequence[Sequence[int]]) -> Rows:
-    return tuple(tuple(int(block) for block in group) for group in block_ids)
+    return tuple(
+        group if isinstance(group, tuple) else tuple(group) for group in block_ids
+    )
 
 
 def permute_rows(

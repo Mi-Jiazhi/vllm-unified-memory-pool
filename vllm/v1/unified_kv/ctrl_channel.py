@@ -117,7 +117,18 @@ def send_warm_release(
             "kind": WARM_RELEASE,
             "rank": rank,
             "world": world,
-            "release": dataclasses.asdict(release),
+            "release": {
+                "request_id": release.request_id,
+                "prefill_request_id": release.prefill_request_id,
+                "request_generation": release.request_generation,
+                "handoff_epoch": release.handoff_epoch,
+                "consumer_engine_id": release.consumer_engine_id,
+                "consumer_tp_rank": release.consumer_tp_rank,
+                "expected_tp_size": release.expected_tp_size,
+                "pages_by_group": release.pages_by_group,
+                "decode_owned_pages_by_group": release.decode_owned_pages_by_group,
+                "expected_world_size": release.expected_world_size,
+            },
         }
     )
 
@@ -128,16 +139,24 @@ def decode_warm_release(fields: dict[str, Any]) -> "UnifiedKVWarmRelease":
     def pages(by_group: dict[Any, Any] | None) -> dict[int, tuple[int, ...]] | None:
         if by_group is None:
             return None
-        return {int(group): tuple(page_ids) for group, page_ids in by_group.items()}
-
-    return UnifiedKVWarmRelease(
-        **{
-            **fields,
-            "pages_by_group": pages(fields["pages_by_group"]),
-            "decode_owned_pages_by_group": pages(
-                fields.get("decode_owned_pages_by_group")
-            ),
+        return {
+            int(group): page_ids if isinstance(page_ids, tuple) else tuple(page_ids)
+            for group, page_ids in by_group.items()
         }
+
+    p_by_g = pages(fields["pages_by_group"])
+    d_by_g = pages(fields.get("decode_owned_pages_by_group"))
+    return UnifiedKVWarmRelease.from_validated(
+        request_id=fields["request_id"],
+        prefill_request_id=fields["prefill_request_id"],
+        request_generation=fields["request_generation"],
+        handoff_epoch=fields["handoff_epoch"],
+        consumer_engine_id=fields["consumer_engine_id"],
+        consumer_tp_rank=fields["consumer_tp_rank"],
+        expected_tp_size=fields["expected_tp_size"],
+        pages_by_group=p_by_g or {},
+        decode_owned_pages_by_group=d_by_g,
+        expected_world_size=fields.get("expected_world_size", 0),
     )
 
 

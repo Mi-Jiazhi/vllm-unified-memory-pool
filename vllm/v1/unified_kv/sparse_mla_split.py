@@ -1513,10 +1513,17 @@ class SparseMLAUnifiedKVDecoder:
                 )
                 # Route A: single-kernel cooperative detect + publish + O(1) map.
                 # Eligible when page_block == 16, bitmask_only (no grouping,
-                # no selected_counts/widening), 1 row per request with
-                # row == request ordinal, token-addressed staging, no page_out
-                # consumers, and cooperative launch occupancy allows num_requests.
+                # no selected_counts/widening), uniform rows_per_req in {1,2,3}
+                # with request r owning rows [r*k, (r+1)*k), token-addressed
+                # staging, no page_out consumers, and cooperative launch
+                # occupancy allows num_requests.
                 use_dpm = False
+                dpm_rows_per_req = (
+                    num_tokens // reservation.num_requests
+                    if reservation.num_requests > 0
+                    and num_tokens % reservation.num_requests == 0
+                    else 0
+                )
                 if (
                     DETECT_PUBLISH_MAP
                     and page_block == 16
@@ -1525,10 +1532,12 @@ class SparseMLAUnifiedKVDecoder:
                     and not reservation.counts
                     and reservation.grouping_pages_cap == 0
                     and reservation.full_pages_per_request <= 0
-                    and num_tokens == reservation.num_requests
+                    and dpm_rows_per_req in (1, 2, 3)
                     and getattr(reservation.session, "token_rows", False)
                     and hasattr(reservation.session._ext, "can_detect_publish_map")
-                    and provider._rows_are_ordinals(reservation.identity)
+                    and provider._rows_are_uniform_ordinals(
+                        reservation.identity, dpm_rows_per_req
+                    )
                 ):
                     raw_active_pages = (
                         reservation.active_words * 32
@@ -1547,12 +1556,23 @@ class SparseMLAUnifiedKVDecoder:
                         if token_buffer_args is not None
                         else 0
                     )
-                    if reservation.session._ext.can_detect_publish_map(
-                        reservation.num_requests,
-                        dpm_active_pages,
-                        token_buffer_args is not None,
-                        tb_slots,
-                    ):
+                    can_dpm = (
+                        reservation.session._ext.can_detect_publish_map(
+                            reservation.num_requests,
+                            dpm_active_pages,
+                            token_buffer_args is not None,
+                            tb_slots,
+                            dpm_rows_per_req,
+                        )
+                        if dpm_rows_per_req > 1
+                        else reservation.session._ext.can_detect_publish_map(
+                            reservation.num_requests,
+                            dpm_active_pages,
+                            token_buffer_args is not None,
+                            tb_slots,
+                        )
+                    )
+                    if can_dpm:
                         dpm_flags = 0
                         if (
                             _DPM_DEAD_STORE_PRUNE
@@ -2026,8 +2046,76 @@ class SparseMLAUnifiedKVDecoder:
                 # block) orders the remote pass behind the bytes, and the merge
                 # lands in a persistent buffer. The caller's Q absorption and
                 # V up-projection, and an inline fill, ride along.
-                q_padded = self._padded_q(q, copy=io is None)
-                merged, result = self._out_views(q_padded, num_heads)
+                cfg = get_unified_kv_config()
+                mla_bs_chan = None
+                mla_bs_starts: list[int] | None = None
+                mla_bs_tok_start = 0
+                mla_bs_tok_end = int(q.shape[0])
+                mla_bs_h_group = num_heads
+                if (
+                    cfg.mla_batch_split
+                    and q.dim() == 3
+                    and q.dtype == torch.bfloat16
+                    and q.shape[0] >= cfg.mla_batch_split_min_tokens
+                    and (q.shape[1] * q.shape[2]) % 8 == 0
+                ):
+                    from vllm.v1.unified_kv.mla_batch_split import (
+                        batch_to_head_a2a,
+                        compute_mla_shard_starts,
+                        ensure_mla_a2a_channel_from_config,
+                        head_to_batch_a2a,
+                    )
+
+                    cand_chan = ensure_mla_a2a_channel_from_config(cfg)
+                    if cand_chan is not None:
+                        T_tot = int(q.shape[0])
+                        h_group = num_heads * cand_chan.world_size
+                        if h_group in (64, 128) and cand_chan.can_fit(
+                            T_tot, num_heads, int(q.shape[2])
+                        ):
+                            mla_bs_chan = cand_chan
+                            (
+                                mla_bs_starts,
+                                mla_bs_tok_start,
+                                mla_bs_tok_end,
+                            ) = compute_mla_shard_starts(
+                                T_tot, cand_chan.world_size, cand_chan.rank
+                            )
+                            mla_bs_h_group = h_group
+
+                if mla_bs_chan is not None:
+                    mla_bs_t_r = mla_bs_tok_end - mla_bs_tok_start
+                    T_tot = int(q.shape[0])
+                    q_padded = mla_bs_chan.q_view(
+                        mla_bs_t_r, mla_bs_h_group, int(q.shape[2])
+                    )
+                    merged = mla_bs_chan.out_view(mla_bs_t_r, mla_bs_h_group, 512)
+                    result = mla_bs_chan.res_view(T_tot, num_heads, 512)
+                    att_local_indices = local_indices.view(T_tot, -1)[
+                        mla_bs_tok_start:mla_bs_tok_end
+                    ]
+                    att_local_lengths = (
+                        local_lengths[mla_bs_tok_start:mla_bs_tok_end]
+                        if local_lengths is not None
+                        else None
+                    )
+                    att_remote_indices = prepared.remote_indices.view(T_tot, -1)[
+                        mla_bs_tok_start:mla_bs_tok_end
+                    ]
+                    att_remote_lengths = (
+                        remote_lengths[mla_bs_tok_start:mla_bs_tok_end]
+                        if remote_lengths is not None
+                        else None
+                    )
+                else:
+                    mla_bs_t_r = int(q.shape[0])
+                    q_padded = self._padded_q(q, copy=io is None)
+                    merged, result = self._out_views(q_padded, num_heads)
+                    att_local_indices = local_indices
+                    att_local_lengths = local_lengths
+                    att_remote_indices = prepared.remote_indices
+                    att_remote_lengths = remote_lengths
+
                 if (
                     _SEGMENT_FILL
                     and token_buffer_args is not None
@@ -2057,7 +2145,7 @@ class SparseMLAUnifiedKVDecoder:
                     and staging.stride(1) == 656
                 ):
                     single_wait = session.completion_wait_words()
-                    if single_wait is not None:
+                    if single_wait is not None and mla_bs_t_r > 0:
                         # Pre-initialize the shared FlashMLA full-width schedule
                         # BEFORE segment graph capture begins (so no metadata
                         # allocation happens inside capture and the captured
@@ -2065,16 +2153,31 @@ class SparseMLAUnifiedKVDecoder:
                         meta = _shared_sched_meta(
                             q_padded.shape[0],
                             q_padded.shape[2],
-                            local_indices.shape[-1],
+                            att_local_indices.shape[-1],
                             q_padded.device,
-                            prepared.remote_indices.shape[-1],
+                            att_remote_indices.shape[-1],
                         )
                         if not meta.have_initialized:
                             dummy_idx = torch.full(
-                                (q_padded.shape[0], 1, local_indices.shape[-1]),
+                                (q_padded.shape[0], 1, att_local_indices.shape[-1]),
                                 -1,
                                 dtype=torch.int32,
                                 device=q_padded.device,
+                            )
+                            dummy_extra_idx = (
+                                dummy_idx
+                                if att_remote_indices.shape[-1]
+                                == att_local_indices.shape[-1]
+                                else torch.full(
+                                    (
+                                        q_padded.shape[0],
+                                        1,
+                                        att_remote_indices.shape[-1],
+                                    ),
+                                    -1,
+                                    dtype=torch.int32,
+                                    device=q_padded.device,
+                                )
                             )
                             dummy_zero = torch.zeros(
                                 q_padded.shape[0],
@@ -2093,7 +2196,7 @@ class SparseMLAUnifiedKVDecoder:
                                 softmax_scale=self.softmax_scale,
                                 topk_length=None,
                                 extra_k_cache=staging.unsqueeze(-2),
-                                extra_indices_in_kvcache=dummy_idx,
+                                extra_indices_in_kvcache=dummy_extra_idx,
                                 extra_topk_length=dummy_zero,
                                 out=merged,
                                 extra_kv_wait=None,
@@ -2103,7 +2206,8 @@ class SparseMLAUnifiedKVDecoder:
                 # every layer of this shape.
                 remote_scratch = None
                 if (
-                    single_wait is None
+                    mla_bs_chan is None
+                    and single_wait is None
                     and REMOTE_ATTN_TRITON
                     and remote_attn_supports(num_heads, prepared.staging_cache)
                 ):
@@ -2150,7 +2254,8 @@ class SparseMLAUnifiedKVDecoder:
                             if kv_fn is not None:
                                 kv_fn()
                             io.pre()
-                            self._padded_q(q)
+                            if mla_bs_chan is None:
+                                self._padded_q(q)
                             join_ev.record(side_stream)
                         main_stream.wait_event(join_ev)
                     else:
@@ -2163,46 +2268,63 @@ class SparseMLAUnifiedKVDecoder:
                                 kv_fn()
                         if io is not None:
                             io.pre()
-                            self._padded_q(q)
+                            if mla_bs_chan is None:
+                                self._padded_q(q)
                     from vllm.v1.unified_kv.nvls_p2p_bcast import join_nvls_p2p_bcast
 
                     join_nvls_p2p_bcast(q.device.index)
-                    if single_wait is not None:
-                        self._attend_single(
-                            q_padded,
-                            local_cache,
-                            local_indices,
-                            local_lengths,
-                            staging,
-                            prepared.remote_indices,
-                            remote_lengths,
-                            single_wait,
-                            merged,
-                        )
-                    else:
-                        local = self._attend(
-                            q_padded, local_cache, local_indices, local_lengths
-                        )
-                        session.wait_completion_in_stream()
-                        if remote_scratch is not None:
-                            remote_attn_merge(
+                    if mla_bs_chan is not None:
+                        assert mla_bs_starts is not None
+                        head_to_batch_a2a(mla_bs_chan, q, mla_bs_starts)
+                    if mla_bs_t_r > 0:
+                        if single_wait is not None:
+                            self._attend_single(
                                 q_padded,
-                                prepared.staging_cache,
-                                prepared.remote_indices,
-                                prepared.remote_lens,
-                                *local,
+                                local_cache,
+                                att_local_indices,
+                                att_local_lengths,
+                                staging,
+                                att_remote_indices,
+                                att_remote_lengths,
+                                single_wait,
                                 merged,
-                                self.softmax_scale,
-                                num_heads,
                             )
                         else:
-                            remote = self._attend(
+                            local = self._attend(
                                 q_padded,
-                                prepared.staging_cache,
-                                prepared.remote_indices,
-                                remote_lengths,
+                                local_cache,
+                                att_local_indices,
+                                att_local_lengths,
                             )
-                            fused_merge_and_sink(*local, *remote, None, out=merged)
+                            session.wait_completion_in_stream()
+                            if remote_scratch is not None:
+                                remote_attn_merge(
+                                    q_padded,
+                                    prepared.staging_cache,
+                                    prepared.remote_indices,
+                                    prepared.remote_lens,
+                                    *local,
+                                    merged,
+                                    self.softmax_scale,
+                                    num_heads,
+                                )
+                            else:
+                                remote = self._attend(
+                                    q_padded,
+                                    prepared.staging_cache,
+                                    att_remote_indices,
+                                    att_remote_lengths,
+                                )
+                                fused_merge_and_sink(
+                                    *local, *remote, None, out=merged
+                                )
+                    else:
+                        session.wait_completion_in_stream()
+                    if mla_bs_chan is not None:
+                        assert mla_bs_starts is not None
+                        batch_to_head_a2a(
+                            mla_bs_chan, merged, num_heads, 512, mla_bs_starts
+                        )
                     if fill is not None:
                         detect_kernel_module().tokbuf_fill(*fill[0], **fill[1])
                     if io is not None:
@@ -2226,11 +2348,17 @@ class SparseMLAUnifiedKVDecoder:
                     io is not None,
                     remote_scratch is not None,
                     single_wait,
+                    mla_bs_chan is not None,
+                    mla_bs_tok_start,
+                    mla_bs_tok_end,
+                    mla_bs_h_group,
                 )
                 if fill is not None:
                     scalars += self._fill_layout(*fill)
                 if io is not None:
                     tensors += (q, *io.tensors)
+                elif mla_bs_chan is not None:
+                    tensors += (q, result)
                 if remote_scratch is not None:
                     tensors += remote_scratch
                 before_replay = None
@@ -2279,7 +2407,11 @@ class SparseMLAUnifiedKVDecoder:
                     fused_launch.check()
                 prepared.ticket.mark_ordered_in_graph()
                 post_done = io is not None
-                if single_wait is not None and _SINGLE_PASS_CHECK_EVERY:
+                if (
+                    single_wait is not None
+                    and _SINGLE_PASS_CHECK_EVERY
+                    and mla_bs_chan is None
+                ):
                     self._check_single_pass(
                         q_padded,
                         local_cache,

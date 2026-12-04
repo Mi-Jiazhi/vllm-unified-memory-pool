@@ -1965,7 +1965,9 @@ class NixlBaseConnectorWorker:
                     descs = self.nixl_wrapper.get_xfer_descs(
                         handle_data, self.nixl_memory_type
                     )
-                    handle = self.nixl_wrapper.prep_xfer_dlist("NIXL_INIT_AGENT", descs)
+                    handle = self.nixl_wrapper.prep_xfer_dlist(
+                        "NIXL_INIT_AGENT", descs
+                    )
                 self.src_xfer_handles_by_tp_ratio[tp_ratio].append(handle)
 
         ### Register remote agent memory regions
@@ -2036,7 +2038,9 @@ class NixlBaseConnectorWorker:
                     "Unified KV NIXL packed layer descriptors require exactly "
                     "one packed remote memory region."
                 )
-            remote_bundles = getattr(nixl_agent_meta, "packed_bundle_regions", ())
+            remote_bundles = getattr(
+                nixl_agent_meta, "packed_bundle_regions", ()
+            )
             remote_layer_blocks = self._build_packed_layer_blocks(
                 nixl_agent_meta.kv_caches_base_addr[0],
                 nixl_agent_meta.device_id,
@@ -3679,7 +3683,12 @@ class NixlBaseConnectorWorker:
         from vllm.v1.unified_kv import ctrl_channel
         from vllm.v1.unified_kv.warm_metadata import UnifiedKVWarmRelease
 
-        release = UnifiedKVWarmRelease(**kwargs)
+        already_validated = kwargs.pop("_already_validated", False)
+        release = (
+            UnifiedKVWarmRelease.from_validated(**kwargs)
+            if already_validated
+            else UnifiedKVWarmRelease(**kwargs)
+        )
         if ctrl_channel.ENABLED:
             ctrl_channel.init_sender(self.vllm_config)
             ctrl_channel.send_warm_release(

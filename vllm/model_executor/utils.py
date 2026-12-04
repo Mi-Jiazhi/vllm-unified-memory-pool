@@ -240,7 +240,6 @@ def replace_parameter(
                 from vllm.model_executor.model_loader.reload.direct import (
                     direct_reload_enabled,
                 )
-
                 whole_storage = direct_reload_enabled()
             except ImportError:
                 whole_storage = False

@@ -516,6 +516,20 @@ class GroupCoordinator:
         assert sibling is not None
         return sibling
 
+    def make_sibling_cpu_group(self, group_desc: str | None = None) -> ProcessGroup:
+        """Create a new CPU (gloo) ProcessGroup with the same per-rank membership
+        as this coordinator's `cpu_group`, backed by a distinct communicator.
+        """
+        sibling: ProcessGroup | None = None
+        for ranks in self.group_ranks:
+            pg = torch.distributed.new_group(
+                ranks, backend="gloo", group_desc=group_desc
+            )
+            if self.rank in ranks:
+                sibling = pg
+        assert sibling is not None
+        return sibling
+
     def create_mq_broadcaster(
         self, writer_rank=0, external_writer_handle=None, blocking=True
     ):

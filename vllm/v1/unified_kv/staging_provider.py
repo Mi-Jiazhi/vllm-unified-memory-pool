@@ -935,6 +935,8 @@ class UnifiedKVStagingProvider:
     _fused_check_stats = [0, 0]
     # (identity, verdict) of the last _rows_are_ordinals check.
     _rows_are_ordinals_memo: tuple | None = None
+    # (identity, rows_per_req, verdict) of the last _rows_are_uniform_ordinals check.
+    _rows_are_uniform_ordinals_memo: tuple | None = None
     # copy_mode 9 per-page plan outputs (row masks, whole flags; staging rows
     # when token-addressed), laid out by arena partition and shared by every
     # layer over the arena: a partition is reused only once its admission
@@ -2507,6 +2509,37 @@ class UnifiedKVStagingProvider:
             memo = (identity, ok)
             UnifiedKVStagingProvider._rows_are_ordinals_memo = memo
         return memo[1]
+
+    def _rows_are_uniform_ordinals(
+        self, identity: _TokenIdentity, rows_per_req: int
+    ) -> bool:
+        """Whether request r owns exactly rows [r * k, (r + 1) * k) for k = rows_per_req.
+
+        Memoized with the step's identity so every layer pays O(1).
+        """
+        if rows_per_req <= 0:
+            return False
+        if rows_per_req == 1:
+            return (
+                identity.token_request_ordinals.numel()
+                == len(identity.ordinal_to_request)
+                and self._rows_are_ordinals(identity)
+            )
+        memo = UnifiedKVStagingProvider._rows_are_uniform_ordinals_memo
+        if memo is None or memo[0] is not identity or memo[1] != rows_per_req:
+            ordinals = identity.token_request_ordinals
+            n = len(identity.ordinal_to_request)
+            m = ordinals.numel()
+            if n > 0 and m == n * rows_per_req:
+                expected = torch.arange(n, dtype=ordinals.dtype).repeat_interleave(
+                    rows_per_req
+                )
+                ok = bool(torch.equal(ordinals, expected))
+            else:
+                ok = False
+            memo = (identity, rows_per_req, ok)
+            UnifiedKVStagingProvider._rows_are_uniform_ordinals_memo = memo
+        return memo[2]
 
     def _fused_grouping_buffer(self, device: torch.device, words: int) -> torch.Tensor:
         """This layer's admission grouping block for the fused publish; the

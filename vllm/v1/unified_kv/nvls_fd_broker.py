@@ -17,7 +17,6 @@ Wire protocol (length-prefixed JSON + optional trailing SCM_RIGHTS FD):
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
@@ -52,14 +51,12 @@ def decode_nvls_socket_path(
     # so the path stays ~45 bytes regardless of engine_id / host_identity length.
     directory = nvls_socket_dir(host_identity)
     directory.mkdir(parents=True, exist_ok=True)
-    key = f"{consumer_engine_id}:{producer_engine_id}".encode()
+    key = f"{consumer_engine_id}:{producer_engine_id}".encode("utf-8")
     tag = hashlib.sha256(key).hexdigest()[:16]
     return directory / f"{tag}_tp{int(tp_rank)}.sock"
 
 
-def _send_msg(
-    conn: socket.socket, payload: dict[str, Any], fd: int | None = None
-) -> None:
+def _send_msg(conn: socket.socket, payload: dict[str, Any], fd: int | None = None) -> None:
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     header = _HDR.pack(len(body))
     conn.sendall(header + body)
@@ -98,9 +95,7 @@ def _recv_fd(conn: socket.socket) -> int:
     raise RuntimeError("NVLS FD message missing SCM_RIGHTS file descriptor")
 
 
-def _recv_msg(
-    conn: socket.socket, *, expect_fd: bool = False
-) -> tuple[dict[str, Any], int | None]:
+def _recv_msg(conn: socket.socket, *, expect_fd: bool = False) -> tuple[dict[str, Any], int | None]:
     header = _recv_exact(conn, _HDR.size)
     (length,) = _HDR.unpack(header)
     if length <= 0 or length > 1 << 20:
@@ -169,12 +164,16 @@ class NvlsDecodeListener:
 
     def close(self) -> None:
         if self._sock is not None:
-            with contextlib.suppress(OSError):
+            try:
                 self._sock.close()
+            except OSError:
+                pass
             self._sock = None
         if self.path.exists():
-            with contextlib.suppress(OSError):
+            try:
                 self.path.unlink()
+            except OSError:
+                pass
 
     def _serve_one(self) -> None:
         assert self._sock is not None
@@ -195,8 +194,10 @@ class NvlsDecodeListener:
             mc_obj_id = int(
                 self.ext.nvls_import_multicast(mc_fd, alloc_bytes, self.device)
             )
-            with contextlib.suppress(OSError):
+            try:
                 os.close(mc_fd)
+            except OSError:
+                pass
             # Export Decode's VMM staging physical handle so Prefill's MPS child
             # can map unicast fallback staging (cudaIpcGetMemHandle rejects VMM).
             phys_fd = int(self.ext.export_vmm_fd(int(self.staging_ptr)))
@@ -207,8 +208,10 @@ class NvlsDecodeListener:
                     fd=phys_fd,
                 )
             finally:
-                with contextlib.suppress(OSError):
+                try:
                     os.close(phys_fd)
+                except OSError:
+                    pass
             go, _ = _recv_msg(conn, expect_fd=False)
             if go.get("op") != "bind_go":
                 raise RuntimeError(f"expected bind_go, got {go!r}")
@@ -221,12 +224,16 @@ class NvlsDecodeListener:
                 "Unified KV NVLS Decode FD listener tp%s failed", self.tp_rank
             )
             if conn is not None:
-                with contextlib.suppress(OSError):
+                try:
                     _send_msg(conn, {"op": "error", "reason": str(exc)})
+                except OSError:
+                    pass
         finally:
             if conn is not None:
-                with contextlib.suppress(OSError):
+                try:
                     conn.close()
+                except OSError:
+                    pass
             self._done.set()
 
 
@@ -289,9 +296,13 @@ def prefill_distribute_mc_fd(
         return phys_fds
     finally:
         for _tp_rank, conn in conns:
-            with contextlib.suppress(OSError):
+            try:
                 conn.close()
+            except OSError:
+                pass
         if not ok:
             for fd in phys_fds.values():
-                with contextlib.suppress(OSError):
+                try:
                     os.close(fd)
+                except OSError:
+                    pass

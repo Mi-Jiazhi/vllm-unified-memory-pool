@@ -11,7 +11,6 @@ and MooncakeDistributedStore integration.
 """
 
 import collections
-import ctypes
 import dataclasses
 import json
 import os
@@ -26,6 +25,7 @@ from dataclasses import dataclass
 from itertools import compress
 from typing import Any, Literal, TypeVar
 
+import ctypes
 import regex as re
 import torch
 import zmq
@@ -105,9 +105,10 @@ DEFAULT_MOONCAKE_DISK_STAGING_BUFFER_BYTES = 1280 * 1024 * 1024
 _DIRECT_IO_ALIGNMENT = 4096
 _DIRECT_IO_PADDING_BYTES = 2 * _DIRECT_IO_ALIGNMENT
 
-_STORE_COALESCE_PACKED_BLOCK = os.environ.get(
-    "UNIFIED_KV_STORE_COALESCE_PACKED_BLOCK", "0"
-).strip().lower() in {"1", "true", "yes", "on"}
+_STORE_COALESCE_PACKED_BLOCK = (
+    os.environ.get("UNIFIED_KV_STORE_COALESCE_PACKED_BLOCK", "0").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
 _STORE_COALESCE_PACK_BOUNCE_BYTES = int(
     os.environ.get("UNIFIED_KV_STORE_COALESCE_PACK_BOUNCE_BYTES", str(32 * 1024 * 1024))
 )
@@ -874,13 +875,10 @@ class KVCacheStoreSendingThread(KVTransferThread):
                     rep_local = bundle.local_member_groups[0]
                     ref_mask = store_masks[rep_local]
                     if all(
-                        store_masks[m] == ref_mask
-                        for m in bundle.local_member_groups[1:]
+                        store_masks[m] == ref_mask for m in bundle.local_member_groups[1:]
                     ):
                         rep_db = self.token_databases[rep_local]
-                        put_step_rank = (
-                            self.tp_rank + bundle.bundle_id
-                        ) % self.put_step
+                        put_step_rank = (self.tp_rank + bundle.bundle_id) % self.put_step
                         for start, end, block_hash in rep_db.process_tokens(
                             token_len,
                             req_meta.block_hashes,
@@ -1179,7 +1177,9 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 packed_a, packed_s = _cuda_d2h_pack_segments(
                     bounce_base, to_pack_addrs, to_pack_sizes, self._pack_stream
                 )
-                for pos, pa, ps in zip(to_pack_pos, packed_a, packed_s, strict=True):
+                for pos, pa, ps in zip(
+                    to_pack_pos, packed_a, packed_s, strict=True
+                ):
                     sub_addrs[pos] = pa
                     sub_sizes[pos] = ps
 
@@ -1499,7 +1499,9 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 e,
             )
 
-        self.set_finished_request(req_id, invalid_blocks=tuple(req_invalid_blocks))
+        self.set_finished_request(
+            req_id, invalid_blocks=tuple(req_invalid_blocks)
+        )
         self.request_queue.task_done()
 
 
@@ -1856,9 +1858,9 @@ class MooncakeStoreWorker:
 
     def _init_coalesced_bundles(self) -> None:
         """Initialize coalesced packed-block bundles once ``holds_layers`` is set."""
-        if os.environ.get(
+        if not os.environ.get(
             "UNIFIED_KV_STORE_COALESCE_PACKED_BLOCK", "0"
-        ).strip().lower() not in {"1", "true", "yes", "on"}:
+        ).strip().lower() in {"1", "true", "yes", "on"}:
             return
         bundles, group_to_bundle = _build_coalesced_bundles(self.coord, self.token_dbs)
         if not bundles:
@@ -2033,7 +2035,9 @@ class MooncakeStoreWorker:
                 )
 
                 if use_producer_c4a_permutation(get_unified_kv_config()):
-                    buf = torch.empty(bounce_bytes, dtype=torch.uint8, pin_memory=True)
+                    buf = torch.empty(
+                        bounce_bytes, dtype=torch.uint8, pin_memory=True
+                    )
                     ret = self.store.register_buffer(
                         int(buf.data_ptr()), int(buf.numel())
                     )
@@ -2304,10 +2308,8 @@ class MooncakeStoreWorker:
         that finished the prefill has completed on the device by now, so the
         copy needs no event.
         """
-        if (
-            isinstance(requests, tuple)
-            and requests
-            and not isinstance(requests[0], ReqMeta)
+        if isinstance(requests, tuple) and requests and not isinstance(
+            requests[0], ReqMeta
         ):
             # Unwrap MultiConnector tuple (one entry per child connector).
             flat: list[ReqMeta] = []
@@ -2329,10 +2331,8 @@ class MooncakeStoreWorker:
 
     def submit_store_loads_now(self, requests: Sequence[ReqMeta]) -> None:
         """Queue async store loads directly to the worker's recv threads."""
-        if (
-            isinstance(requests, tuple)
-            and requests
-            and not isinstance(requests[0], ReqMeta)
+        if isinstance(requests, tuple) and requests and not isinstance(
+            requests[0], ReqMeta
         ):
             flat: list[ReqMeta] = []
             for child in requests:
@@ -2506,9 +2506,9 @@ class MooncakeStoreWorker:
         """
         masks = self.coord.lookup_mask_range(start, end, group_ids)
         keys: list[str] = []
-        selected: list[
-            tuple[tuple[int, ...], int, Sequence[int], list[bytes], int]
-        ] = []
+        selected: list[tuple[tuple[int, ...], int, Sequence[int], list[bytes], int]] = (
+            []
+        )
         group_set = set(group_ids)
         seen_bundles: set[int] = set()
         for g_idx in group_ids:

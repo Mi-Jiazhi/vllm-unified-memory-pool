@@ -690,7 +690,9 @@ class SpecDecodeBaseProposer:
         common_attn_metadata.query_start_loc = self.arange[: batch_size + 1]
         qsl_cpu = self._qsl_cpu_cache.get(batch_size)
         if qsl_cpu is None:
-            qsl_cpu = torch.from_numpy(self.token_arange_np[: batch_size + 1]).clone()
+            qsl_cpu = torch.from_numpy(
+                self.token_arange_np[: batch_size + 1]
+            ).clone()
             self._qsl_cpu_cache[batch_size] = qsl_cpu
         common_attn_metadata.query_start_loc_cpu = qsl_cpu
 

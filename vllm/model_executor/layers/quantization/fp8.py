@@ -774,8 +774,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         if self.fp8_backend == Fp8MoeBackend.HUMMING:
             return make_fp8_moe_quant_config(
                 fp8_backend=self.fp8_backend,
-                w1_scale=layer.w13_weight_scale,
-                w2_scale=layer.w2_weight_scale,
+                w1_scale=getattr(layer, "w13_weight_scale"),
+                w2_scale=getattr(layer, "w2_weight_scale"),
                 a1_scale=layer.w13_input_scale,
                 a2_scale=layer.w2_input_scale,
                 block_shape=self.weight_block_size,

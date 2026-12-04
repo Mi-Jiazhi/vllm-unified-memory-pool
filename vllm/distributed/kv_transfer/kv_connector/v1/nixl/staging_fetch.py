@@ -282,7 +282,9 @@ class NixlUnifiedKVStagingFetchBackend:
                     f"TP or P TP=1, got P={remote_info.remote_tp_size}, "
                     f"D={self._worker.world_size}."
                 )
-            remote_rank = 0 if remote_info.remote_tp_size == 1 else self._worker.tp_rank
+            remote_rank = (
+                0 if remote_info.remote_tp_size == 1 else self._worker.tp_rank
+            )
             regions = self._worker.remote_packed_layer_regions.get(engine_id, {}).get(
                 remote_rank
             )

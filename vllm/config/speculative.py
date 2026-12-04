@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import os
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from pydantic import Field, SkipValidation, field_validator, model_validator
@@ -596,9 +597,10 @@ class SpeculativeConfig:
             if self.method == "mtp":
                 if self.target_model_config is None:
                     raise ValueError("target_model_config must be present for mtp")
-                if self.target_model_config.hf_text_config.model_type == "deepseek_v32":
-                    # FIXME(luccafong): cudagraph with v32 MTP is not supported,
-                    # remove this when the issue is fixed.
+                if (
+                    self.target_model_config.hf_text_config.model_type == "deepseek_v32"
+                    and os.environ.get("VLLM_DSV32_MTP_ENFORCE_EAGER", "0") == "1"
+                ):
                     self.enforce_eager = True
                 # use the draft model from the same model:
                 self.model = self.target_model_config.model

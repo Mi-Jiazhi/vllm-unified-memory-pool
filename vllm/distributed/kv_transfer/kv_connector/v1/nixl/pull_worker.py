@@ -98,6 +98,49 @@ _BG_WARM_FRAME_CHUNK = int(os.environ.get("UNIFIED_KV_WARM_FRAME_CHUNK", "256"))
 _WARM_MAX_INFLIGHT_HANDLES = int(
     os.environ.get("UNIFIED_KV_WARM_MAX_INFLIGHT_HANDLES", "4")
 )
+# WP-O2b: Direct NVLink CUDA IPC batched gather-copy for co-located static warm
+# pull (bypasses NIXL UCX CPU descriptor assembly & soft protocol stack).
+_IPC_WARM_PULL = os.environ.get("UNIFIED_KV_IPC_WARM_PULL", "0") == "1"
+_IPC_WARM_CTAS = max(1, int(os.environ.get("UNIFIED_KV_IPC_WARM_CTAS", "4")))
+# Background NIXL notification poller on producers so UKV_GPU_OWNER_BIND and
+# UKV_WARM_DONE are answered within ~2ms even while the producer DP rank is
+# running execute_dummy_batch or a long prefill chunk.
+_PRODUCER_BG_NOTIF_POLL = (
+    os.environ.get("UNIFIED_KV_PRODUCER_BG_NOTIF_POLL", "1") == "1"
+)
+_PRODUCER_BG_NOTIF_POLL_MS = float(
+    os.environ.get("UNIFIED_KV_PRODUCER_BG_NOTIF_POLL_MS", "2.0")
+)
+
+
+class _ProducerNotifPollThread:
+    """Lightweight daemon thread polling producer NIXL control notifications."""
+
+    def __init__(self, worker: "NixlPullConnectorWorker") -> None:
+        self._worker = worker
+        self._stop = threading.Event()
+        self._interval_s = max(0.0005, _PRODUCER_BG_NOTIF_POLL_MS / 1e3)
+        self._thread = threading.Thread(
+            target=self._run,
+            name="vllm-nixl-prod-notif",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        w = self._worker
+        while not self._stop.wait(self._interval_s):
+            if w.transfer_topo is None:
+                continue
+            try:
+                w._stash_new_notifs_if_registered()
+            except Exception:
+                logger.debug("Producer bg notif poll failed", exc_info=True)
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
 
 
 class _NixlWarmPullThread:
@@ -118,6 +161,17 @@ class _NixlWarmPullThread:
         self._wake = threading.Event()
         self._stop = False
         self._started_cuda = False
+        self._stats_last_log = time.monotonic()
+        self._req_submit_ts: dict[str, float] = {}
+        self._stat_req_ms: list[float] = []
+        self._stat_pieces = 0
+        self._stat_descs = 0
+        self._stat_build_ms = 0.0
+        self._stat_lock_wait_ms = 0.0
+        self._stat_make_ms = 0.0
+        self._stat_post_ms = 0.0
+        self._stat_poll_ms = 0.0
+        self._stat_poll_calls = 0
         self._thread = threading.Thread(
             target=self._run,
             name="vllm-nixl-warm-pull",
@@ -132,6 +186,7 @@ class _NixlWarmPullThread:
     ) -> None:
         with self._cancel_lock:
             self._cancelled.discard(req_id)
+        self._req_submit_ts[req_id] = time.perf_counter()
         self._queue.put(("pieces", req_id, pieces))
         self._wake.set()
 
@@ -147,6 +202,7 @@ class _NixlWarmPullThread:
     ) -> None:
         with self._cancel_lock:
             self._cancelled.discard(req_id)
+        self._req_submit_ts[req_id] = time.perf_counter()
         self._queue.put(
             (
                 "build",
@@ -271,6 +327,7 @@ class _NixlWarmPullThread:
                         remote_regions,
                     ) = item
                     try:
+                        t_b0 = time.perf_counter()
                         pieces = worker._build_static_warm_pieces(
                             req_id,
                             meta,
@@ -280,6 +337,7 @@ class _NixlWarmPullThread:
                             remote_h,
                             remote_regions,
                         )
+                        self._stat_build_ms += (time.perf_counter() - t_b0) * 1e3
                     except Exception as exc:
                         worker._log_failure(
                             failure_type="transfer_setup_failed",
@@ -317,8 +375,13 @@ class _NixlWarmPullThread:
                 for handle in handles:
                     try:
                         if lock is not None:
+                            t_lw0 = time.perf_counter()
                             with lock:
+                                t_p0 = time.perf_counter()
+                                self._stat_lock_wait_ms += (t_p0 - t_lw0) * 1e3
                                 state = worker.nixl_wrapper.check_xfer_state(handle)
+                                self._stat_poll_ms += (time.perf_counter() - t_p0) * 1e3
+                                self._stat_poll_calls += 1
                                 if state == "DONE":
                                     res = worker.nixl_wrapper.get_xfer_telemetry(handle)
                                     worker.xfer_stats.record_transfer(res)
@@ -326,7 +389,10 @@ class _NixlWarmPullThread:
                                     total_inflight = max(0, total_inflight - 1)
                                     continue
                         else:
+                            t_p0 = time.perf_counter()
                             state = worker.nixl_wrapper.check_xfer_state(handle)
+                            self._stat_poll_ms += (time.perf_counter() - t_p0) * 1e3
+                            self._stat_poll_calls += 1
                             if state == "DONE":
                                 res = worker.nixl_wrapper.get_xfer_telemetry(handle)
                                 worker.xfer_stats.record_transfer(res)
@@ -359,6 +425,7 @@ class _NixlWarmPullThread:
                 if failed:
                     pending_pieces.pop(req_id, None)
                     active_handles.pop(req_id, None)
+                    self._req_submit_ts.pop(req_id, None)
                     total_inflight = max(0, total_inflight - len(still_proc))
                     self._release_handles(still_proc)
                     continue
@@ -367,6 +434,9 @@ class _NixlWarmPullThread:
                     active_handles[req_id] = still_proc
                 elif req_id not in pending_pieces:
                     del active_handles[req_id]
+                    t_sub = self._req_submit_ts.pop(req_id, None)
+                    if t_sub is not None:
+                        self._stat_req_ms.append((time.perf_counter() - t_sub) * 1e3)
                     self._done.put(req_id)
                 else:
                     active_handles[req_id] = []
@@ -378,6 +448,7 @@ class _NixlWarmPullThread:
                 if self._is_cancelled(req_id):
                     pending_pieces.pop(req_id, None)
                     handles = active_handles.pop(req_id, [])
+                    self._req_submit_ts.pop(req_id, None)
                     total_inflight = max(0, total_inflight - len(handles))
                     self._release_handles(handles)
                     self._clear_cancelled(req_id)
@@ -388,7 +459,10 @@ class _NixlWarmPullThread:
                     del pending_pieces[req_id]
                 try:
                     if lock is not None:
+                        t_lw0 = time.perf_counter()
                         with lock:
+                            t_m0 = time.perf_counter()
+                            self._stat_lock_wait_ms += (t_m0 - t_lw0) * 1e3
                             handle = worker.nixl_wrapper.make_prepped_xfer(
                                 "READ",
                                 local_h,
@@ -397,8 +471,12 @@ class _NixlWarmPullThread:
                                 r_ids,
                                 notif_msg="",
                             )
+                            t_x0 = time.perf_counter()
+                            self._stat_make_ms += (t_x0 - t_m0) * 1e3
                             worker.nixl_wrapper.transfer(handle)
+                            self._stat_post_ms += (time.perf_counter() - t_x0) * 1e3
                     else:
+                        t_m0 = time.perf_counter()
                         handle = worker.nixl_wrapper.make_prepped_xfer(
                             "READ",
                             local_h,
@@ -407,7 +485,10 @@ class _NixlWarmPullThread:
                             r_ids,
                             notif_msg="",
                         )
+                        t_x0 = time.perf_counter()
+                        self._stat_make_ms += (t_x0 - t_m0) * 1e3
                         worker.nixl_wrapper.transfer(handle)
+                        self._stat_post_ms += (time.perf_counter() - t_x0) * 1e3
                 except Exception as exc:
                     worker._log_failure(
                         failure_type="transfer_exception",
@@ -417,12 +498,62 @@ class _NixlWarmPullThread:
                     )
                     pending_pieces.pop(req_id, None)
                     prev = active_handles.pop(req_id, [])
+                    self._req_submit_ts.pop(req_id, None)
                     total_inflight = max(0, total_inflight - len(prev))
                     self._release_handles(prev)
                     worker._handle_failed_transfer(req_id, None)
                     continue
+                self._stat_pieces += 1
+                self._stat_descs += len(l_ids)
                 active_handles.setdefault(req_id, []).append(handle)
                 total_inflight += 1
+
+            now_s = time.monotonic()
+            if now_s - self._stats_last_log >= 10.0:
+                if self._stat_req_ms or self._stat_pieces:
+                    rms = sorted(self._stat_req_ms)
+                    n_req = len(rms)
+                    r_mean = sum(rms) / n_req if n_req else 0.0
+                    r_p90 = rms[int(n_req * 0.9)] if n_req else 0.0
+                    r_max = rms[-1] if n_req else 0.0
+                    b_stats = getattr(worker, "_warm_desc_stats", None)
+                    b_str = ""
+                    if b_stats is not None:
+                        b_str = (
+                            f" desc_breakdown(grp_b={b_stats[0]},"
+                            f"part_b={b_stats[1]},part_fb={b_stats[2]},"
+                            f"other={b_stats[3]})"
+                        )
+                        b_stats[:] = [0, 0, 0, 0]
+                    logger.info(
+                        "ukv-warm-pull-stats: reqs=%d req_ms(mean/p90/max)="
+                        "%.1f/%.1f/%.1f pieces=%d descs=%d build_ms=%.1f "
+                        "lock_wait_ms=%.1f make_ms=%.1f post_ms=%.1f "
+                        "poll_ms=%.1f poll_calls=%d%s",
+                        n_req,
+                        r_mean,
+                        r_p90,
+                        r_max,
+                        self._stat_pieces,
+                        self._stat_descs,
+                        self._stat_build_ms,
+                        self._stat_lock_wait_ms,
+                        self._stat_make_ms,
+                        self._stat_post_ms,
+                        self._stat_poll_ms,
+                        self._stat_poll_calls,
+                        b_str,
+                    )
+                    self._stat_req_ms.clear()
+                    self._stat_pieces = 0
+                    self._stat_descs = 0
+                    self._stat_build_ms = 0.0
+                    self._stat_lock_wait_ms = 0.0
+                    self._stat_make_ms = 0.0
+                    self._stat_post_ms = 0.0
+                    self._stat_poll_ms = 0.0
+                    self._stat_poll_calls = 0
+                self._stats_last_log = now_s
 
             # 5. Wait cleanly when idle or briefly yield while transfers progress
             if not pending_pieces and not active_handles:
@@ -477,6 +608,23 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         )
         # READs can retire before their peer-fetch owner binding is acknowledged.
         self._pending_owner_recvs: dict[str, float] = {}
+        # WP-O1 lightweight diagnostics: [grp_b, part_b, part_fb, other_layer]
+        self._warm_desc_stats: list[int] = [0, 0, 0, 0]
+        self._main_stats_last_log: float = time.monotonic()
+        self._main_start_load_calls: int = 0
+        self._main_start_load_ms: float = 0.0
+        self._main_get_fin_calls: int = 0
+        self._main_get_fin_ms: float = 0.0
+        # WP-O2b: CUDA IPC static warm pull state
+        self._ipc_warm_stream: torch.cuda.Stream | None = None
+        self._ipc_warm_inflight: dict[str, tuple[torch.cuda.Event, float, int, int]] = {}
+        self._ipc_warm_scratch_ring: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        self._ipc_warm_ring_idx: int = 0
+        self._ipc_warm_stats_last_log: float = time.monotonic()
+        self._ipc_warm_req_ms: list[float] = []
+        self._ipc_warm_cpu_ms: float = 0.0
+        self._ipc_warm_bytes: int = 0
+        self._ipc_warm_items: int = 0
         self._pending_warm_releases: dict[str, dict[str, object]] = {}
         self._warm_release_sent: set[str] = set()
         # UNIFIED_KV_WARM_TIMING: request -> [READ posted, READ done] wall times.
@@ -489,10 +637,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         unified_kv_config = get_unified_kv_config()
         self._unified_kv_demand_enabled = unified_kv_config.split_attention_enabled
         self._unified_kv_conserve_pool = unified_kv_config.conserve_pool
+        self._notif_poll_lock = threading.Lock()
+        self._prod_notif_poller: _ProducerNotifPollThread | None = None
         if _POLL_NOTIFS_WHILE_BUSY and unified_kv_config.role == "producer":
             # A later pipeline stage also handles them before it launches the
             # step, not only once it waits for the device.
             register_host_slack_task(self._stash_new_notifs_if_registered)
+        if _PRODUCER_BG_NOTIF_POLL and unified_kv_config.role == "producer":
+            self._prod_notif_poller = _ProducerNotifPollThread(self)
         self._active_demand_fetch_handles: set[int] = set()
         # §9: the GPU-driven miss-page path needs a negotiation before it can be
         # used at all, and this worker may play either side of it. Hosting a copy
@@ -854,6 +1006,14 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         Start loading by triggering non-blocking nixl_xfer.
         We check for these trnxs to complete in each step().
         """
+        _t_sl0 = time.perf_counter()
+        try:
+            self._start_load_kv_inner(metadata)
+        finally:
+            self._main_start_load_calls += 1
+            self._main_start_load_ms += (time.perf_counter() - _t_sl0) * 1e3
+
+    def _start_load_kv_inner(self, metadata: NixlConnectorMetadata):
         # Without a pipeline wait to hide behind (or when none came up since
         # the last step), still advance pending warm READs by one piece.
         if self._pending_warm_posts and not self._warm_posted_since_load:
@@ -1236,6 +1396,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         )
                     local_desc_ids.extend((l_base + d_arr).tolist())
                     remote_desc_ids.extend((r_base + s_arr).tolist())
+                    self._warm_desc_stats[0] += len(src_b)
                 else:
                     for source_block, target_block in zip(
                         src_b,
@@ -1254,6 +1415,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                             )
                         local_desc_ids.append(l_base + target_block)
                         remote_desc_ids.append(r_base + source_block)
+                    self._warm_desc_stats[0] += len(src_b)
             else:
                 for layer_name in group.layer_names:
                     _append_layer_transfer(
@@ -1261,6 +1423,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         transfer.source_block_ids,
                         transfer.target_block_ids,
                     )
+                    self._warm_desc_stats[3] += len(transfer.source_block_ids)
 
         if partial_bundle_pair is not None and partial_transfers:
             lb, rb = partial_bundle_pair
@@ -1296,6 +1459,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         )
                     local_desc_ids.extend((l_base + d_eq).tolist())
                     remote_desc_ids.extend((r_base + s_eq).tolist())
+                    self._warm_desc_stats[1] += int(len(d_eq))
                 if not eq_mask.all():
                     fb_mask = ~eq_mask
                     s_fb = s_mat[:, fb_mask]
@@ -1338,8 +1502,320 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         r_bases[idx_l, 0] = rem_reg.region_ordinal * rem_reg.num_blocks
                     local_desc_ids.extend((l_bases + d_fb).reshape(-1).tolist())
                     remote_desc_ids.extend((r_bases + s_fb).reshape(-1).tolist())
+                    self._warm_desc_stats[2] += int(d_fb.size)
 
         return local_desc_ids, remote_desc_ids
+
+    def _build_static_warm_ipc_groups(
+        self,
+        meta: ReqMeta,
+        engine_id: str,
+        remote_rank: int,
+        remote_regions: dict[str, Any],
+    ) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+        """Build {nbytes: (src_offsets_i64, dst_offsets_i64)} for CUDA IPC pull."""
+        buckets_src: dict[int, list[np.ndarray]] = {}
+        buckets_dst: dict[int, list[np.ndarray]] = {}
+
+        def _add(nbytes: int, s_off: np.ndarray, d_off: np.ndarray) -> None:
+            if s_off.size == 0:
+                return
+            buckets_src.setdefault(nbytes, []).append(s_off)
+            buckets_dst.setdefault(nbytes, []).append(d_off)
+
+        local_bundles = getattr(self, "local_packed_bundle_regions", None) or {}
+        remote_bundles = (
+            getattr(self, "remote_packed_bundle_regions", {})
+            .get(engine_id, {})
+            .get(remote_rank)
+            or {}
+        )
+        coalesce = (
+            _NIXL_COALESCE_REGIONS and bool(local_bundles) and bool(remote_bundles)
+        )
+
+        partial_bundle_pair = None
+        partial_transfers = []
+        if coalesce:
+            lb = local_bundles.get("partial_csa")
+            rb = remote_bundles.get("partial_csa")
+            if (
+                lb is not None
+                and rb is not None
+                and lb.layer_names == rb.layer_names
+                and lb.payload_bytes == rb.payload_bytes
+            ):
+                by_layer = {}
+                other_transfers = []
+                valid_partial = True
+                for tr in meta.static_warm_transfers:
+                    grp = self.kv_cache_config.kv_cache_groups[tr.namespace_id]
+                    if not grp.layer_names:
+                        continue
+                    if (
+                        tr.transfer_mode == "partial"
+                        and len(grp.layer_names) == 1
+                        and grp.layer_names[0] in lb.layer_names
+                    ):
+                        lname = grp.layer_names[0]
+                        if lname in by_layer:
+                            valid_partial = False
+                        by_layer[lname] = tr
+                    else:
+                        other_transfers.append(tr)
+                if valid_partial and set(by_layer) == set(lb.layer_names):
+                    ordered_trs = [by_layer[lname] for lname in lb.layer_names]
+                    counts = {len(tr.source_block_ids) for tr in ordered_trs}
+                    t_counts = {len(tr.target_block_ids) for tr in ordered_trs}
+                    if len(counts) == 1 and counts == t_counts:
+                        partial_bundle_pair = (lb, rb)
+                        partial_transfers = ordered_trs
+                        transfers_to_iter = other_transfers
+                    else:
+                        transfers_to_iter = list(meta.static_warm_transfers)
+                else:
+                    transfers_to_iter = list(meta.static_warm_transfers)
+            else:
+                transfers_to_iter = list(meta.static_warm_transfers)
+        else:
+            transfers_to_iter = list(meta.static_warm_transfers)
+
+        for transfer in transfers_to_iter:
+            group = self.kv_cache_config.kv_cache_groups[transfer.namespace_id]
+            if not group.layer_names or not transfer.source_block_ids:
+                continue
+            g_key = f"group:{transfer.namespace_id}"
+            lb = local_bundles.get(g_key) if coalesce else None
+            rb = remote_bundles.get(g_key) if coalesce else None
+            s_arr = np.asarray(transfer.source_block_ids, dtype=np.int64)
+            d_arr = np.asarray(transfer.target_block_ids, dtype=np.int64)
+            if (
+                lb is not None
+                and rb is not None
+                and lb.layer_names == rb.layer_names
+                and lb.payload_bytes == rb.payload_bytes
+            ):
+                if int(s_arr.min()) < 0 or int(s_arr.max()) >= rb.num_blocks:
+                    raise IndexError(f"IPC source block out of range for {g_key!r}")
+                if int(d_arr.min()) < 0 or int(d_arr.max()) >= lb.num_blocks:
+                    raise IndexError(f"IPC target block out of range for {g_key!r}")
+                _add(
+                    int(lb.payload_bytes),
+                    s_arr * int(rb.frame_stride_bytes) + int(rb.offset_bytes),
+                    d_arr * int(lb.frame_stride_bytes) + int(lb.offset_bytes),
+                )
+            else:
+                for layer_name in group.layer_names:
+                    loc_reg = self.local_packed_layer_regions.get(layer_name)
+                    rem_reg = remote_regions.get(layer_name)
+                    if loc_reg is None or rem_reg is None:
+                        raise RuntimeError(
+                            f"IPC warm pull missing packed region for {layer_name!r}"
+                        )
+                    if int(s_arr.min()) < 0 or int(s_arr.max()) >= rem_reg.num_blocks:
+                        raise IndexError(
+                            f"IPC source block out of range for {layer_name!r}"
+                        )
+                    if int(d_arr.min()) < 0 or int(d_arr.max()) >= loc_reg.num_blocks:
+                        raise IndexError(
+                            f"IPC target block out of range for {layer_name!r}"
+                        )
+                    _add(
+                        int(loc_reg.payload_bytes),
+                        s_arr * int(rem_reg.frame_stride_bytes)
+                        + int(rem_reg.layer_offset_bytes),
+                        d_arr * int(loc_reg.frame_stride_bytes)
+                        + int(loc_reg.layer_offset_bytes),
+                    )
+
+        if partial_bundle_pair is not None and partial_transfers:
+            lb, rb = partial_bundle_pair
+            num_pos = len(partial_transfers[0].source_block_ids)
+            if num_pos > 0:
+                s_mat = np.asarray(
+                    [tr.source_block_ids for tr in partial_transfers], dtype=np.int64
+                )
+                d_mat = np.asarray(
+                    [tr.target_block_ids for tr in partial_transfers], dtype=np.int64
+                )
+                eq_mask = (s_mat == s_mat[0]).all(axis=0) & (d_mat == d_mat[0]).all(
+                    axis=0
+                )
+                if eq_mask.any():
+                    s_eq = s_mat[0, eq_mask]
+                    d_eq = d_mat[0, eq_mask]
+                    if int(s_eq.min()) < 0 or int(s_eq.max()) >= rb.num_blocks:
+                        raise IndexError("IPC source block out of range for partial_csa")
+                    if int(d_eq.min()) < 0 or int(d_eq.max()) >= lb.num_blocks:
+                        raise IndexError("IPC target block out of range for partial_csa")
+                    _add(
+                        int(lb.payload_bytes),
+                        s_eq * int(rb.frame_stride_bytes) + int(rb.offset_bytes),
+                        d_eq * int(lb.frame_stride_bytes) + int(lb.offset_bytes),
+                    )
+                if not eq_mask.all():
+                    fb_mask = ~eq_mask
+                    s_fb = s_mat[:, fb_mask]
+                    d_fb = d_mat[:, fb_mask]
+                    n_layers = len(lb.layer_names)
+                    l_offs = np.empty((n_layers, 1), dtype=np.int64)
+                    r_offs = np.empty((n_layers, 1), dtype=np.int64)
+                    loc0 = self.local_packed_layer_regions[lb.layer_names[0]]
+                    rem0 = remote_regions[lb.layer_names[0]]
+                    l_stride = int(loc0.frame_stride_bytes)
+                    r_stride = int(rem0.frame_stride_bytes)
+                    p_bytes = int(loc0.payload_bytes)
+                    if int(s_fb.min()) < 0 or int(s_fb.max()) >= rem0.num_blocks:
+                        raise IndexError("IPC partial_csa source block out of range")
+                    if int(d_fb.min()) < 0 or int(d_fb.max()) >= loc0.num_blocks:
+                        raise IndexError("IPC partial_csa target block out of range")
+                    for idx_l, layer_name in enumerate(lb.layer_names):
+                        loc_reg = self.local_packed_layer_regions[layer_name]
+                        rem_reg = remote_regions[layer_name]
+                        l_offs[idx_l, 0] = int(loc_reg.layer_offset_bytes)
+                        r_offs[idx_l, 0] = int(rem_reg.layer_offset_bytes)
+                    _add(
+                        p_bytes,
+                        (s_fb * r_stride + r_offs).reshape(-1),
+                        (d_fb * l_stride + l_offs).reshape(-1),
+                    )
+
+        out: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        for nb, s_list in buckets_src.items():
+            d_list = buckets_dst[nb]
+            if len(s_list) == 1:
+                out[nb] = (s_list[0], d_list[0])
+            else:
+                out[nb] = (np.concatenate(s_list), np.concatenate(d_list))
+        return out
+
+    def _acquire_ipc_warm_scratch(
+        self, n: int, device: torch.device
+    ) -> list[Any]:
+        """Acquire a free (ev, h_src, h_dst, d_src, d_dst) scratch slot of len >= n."""
+        for slot in self._ipc_warm_scratch_ring:
+            ev = slot[0]
+            if (ev is None or ev.query()) and slot[1].numel() >= n:
+                return slot
+        cap = max(n, 4096)
+        # Round up to next power-of-two multiple of 4096 for high reuse.
+        cap = ((cap + 4095) // 4096) * 4096
+        slot = [
+            None,
+            torch.empty(cap, dtype=torch.int64, pin_memory=True),
+            torch.empty(cap, dtype=torch.int64, pin_memory=True),
+            torch.empty(cap, dtype=torch.int64, device=device),
+            torch.empty(cap, dtype=torch.int64, device=device),
+        ]
+        if len(self._ipc_warm_scratch_ring) < 32:
+            self._ipc_warm_scratch_ring.append(slot)
+        return slot
+
+    def _try_ipc_warm_pull(
+        self,
+        req_id: str,
+        meta: ReqMeta,
+        engine_id: str,
+        remote_rank: int,
+        remote_regions: dict[str, Any],
+    ) -> bool:
+        """WP-O2b: Direct NVLink CUDA IPC static warm pull fast path."""
+        if not _IPC_WARM_PULL:
+            return False
+        negotiator = getattr(self, "_peer_fetch_negotiator", None)
+        if negotiator is None or self._packed_kv_storage is None:
+            return False
+        ipc_info = negotiator.get_remote_packed_ipc(engine_id)
+        if ipc_info is None:
+            return False
+        remote_ptr, _remote_bytes, ext = ipc_info
+        local_ptr = int(self._packed_kv_storage.data_ptr())
+        if local_ptr == 0 or remote_ptr == 0:
+            return False
+
+        t0 = time.perf_counter()
+        groups = self._build_static_warm_ipc_groups(
+            meta, engine_id, remote_rank, remote_regions
+        )
+        if not groups:
+            self._recving_transfers.setdefault(req_id, [])
+            self._queue_initial_handoff_release(req_id, meta)
+            return True
+
+        device = self._packed_kv_storage.device
+        if self._ipc_warm_stream is None:
+            self._ipc_warm_stream = torch.cuda.Stream(device=device, priority=0)
+        stream = self._ipc_warm_stream
+
+        total_bytes = 0
+        total_items = 0
+        used_slots: list[list[Any]] = []
+        with torch.cuda.stream(stream):
+            for nbytes, (s_off, d_off) in groups.items():
+                n = int(s_off.size)
+                if n == 0:
+                    continue
+                slot = self._acquire_ipc_warm_scratch(n, device)
+                h_src = slot[1][:n]
+                h_dst = slot[2][:n]
+                d_src = slot[3][:n]
+                d_dst = slot[4][:n]
+                h_src.copy_(torch.from_numpy(s_off))
+                h_dst.copy_(torch.from_numpy(d_off))
+                d_src.copy_(h_src, non_blocking=True)
+                d_dst.copy_(h_dst, non_blocking=True)
+                ext.ipc_warm_pull_uniform(
+                    remote_ptr, local_ptr, d_src, d_dst, int(nbytes), _IPC_WARM_CTAS
+                )
+                used_slots.append(slot)
+                total_bytes += n * int(nbytes)
+                total_items += n
+            ev = torch.cuda.Event()
+            ev.record(stream)
+        for slot in used_slots:
+            slot[0] = ev
+
+        self._ipc_warm_cpu_ms += (time.perf_counter() - t0) * 1e3
+        if _PAGE_HASH:
+            ev.synchronize()
+            for transfer in meta.static_warm_transfers:
+                group = self.kv_cache_config.kv_cache_groups[transfer.namespace_id]
+                if not group.layer_names:
+                    continue
+                layer = sorted(group.layer_names)[0]
+                tensor = self.device_kv_caches.get(layer)
+                if tensor is None:
+                    continue
+                count = len(transfer.source_block_ids)
+                indices = (
+                    range(count)
+                    if _PAGE_HASH_ALL
+                    else sorted({0, 1, count - 2, count - 1} & set(range(count)))
+                )
+                for idx in indices:
+                    if not 0 <= idx < count:
+                        continue
+                    src = transfer.source_block_ids[idx]
+                    dst = transfer.target_block_ids[idx]
+                    logger.info(
+                        "ukvhash: req=%s prefill_req=%s group=%d layer=%s "
+                        "idx=%d src=%d sha=%s",
+                        req_id,
+                        meta.remote.prefill_request_id,
+                        transfer.namespace_id,
+                        layer,
+                        idx,
+                        src,
+                        page_sha256(tensor, int(dst)),
+                    )
+            self._recving_transfers.setdefault(req_id, [])
+            self._queue_initial_handoff_release(req_id, meta)
+            return True
+
+        self._ipc_warm_inflight[req_id] = (ev, t0, total_bytes, total_items)
+        self._recving_transfers.setdefault(req_id, [])
+        self._queue_initial_handoff_release(req_id, meta)
+        return True
 
     def _build_static_warm_pieces(
         self,
@@ -1468,6 +1944,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 "Unified KV NIXL packed layer descriptors are unavailable after "
                 "handshake."
             )
+
+        if self._try_ipc_warm_pull(
+            req_id, meta, engine_id, remote_rank, remote_regions
+        ):
+            return
 
         if _NIXL_BG_PULL_THREAD and _NIXL_BG_BUILD_DESCS and not _PAGE_HASH:
             if self._bg_warm_pull is None:
@@ -1788,6 +2269,53 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         done = super()._pop_done_transfers(transfers)
         if transfers is not self._recving_transfers:
             return done
+        if self._ipc_warm_inflight or self._ipc_warm_req_ms:
+            now_perf = time.perf_counter()
+            ipc_done: list[str] = []
+            for req_id, (ev, t0, nbytes, nitems) in self._ipc_warm_inflight.items():
+                if ev.query():
+                    ipc_done.append(req_id)
+                    self._ipc_warm_req_ms.append((now_perf - t0) * 1e3)
+                    self._ipc_warm_bytes += nbytes
+                    self._ipc_warm_items += nitems
+            for req_id in ipc_done:
+                self._ipc_warm_inflight.pop(req_id, None)
+                transfers.pop(req_id, None)
+                done.add(req_id)
+            for req_id in done & self._ipc_warm_inflight.keys():
+                done.discard(req_id)
+                transfers.setdefault(req_id, [])
+            now_m = time.monotonic()
+            if now_m - self._ipc_warm_stats_last_log >= 10.0:
+                if self._ipc_warm_req_ms:
+                    rms = sorted(self._ipc_warm_req_ms)
+                    n_req = len(rms)
+                    r_mean = sum(rms) / n_req
+                    r_p90 = rms[int(n_req * 0.9)]
+                    r_max = rms[-1]
+                    avg_mb = (self._ipc_warm_bytes / n_req) / (1024 * 1024)
+                    bw_gbs = (
+                        (self._ipc_warm_bytes / 1e9) / max(sum(rms) / 1e3, 1e-6)
+                    )
+                    logger.info(
+                        "ukv-ipc-warm-stats: reqs=%d req_ms(mean/p90/max)="
+                        "%.2f/%.2f/%.2f avg_mb=%.1f items=%d cpu_ms=%.2f "
+                        "eff_bw=%.1f GB/s ctas=%d",
+                        n_req,
+                        r_mean,
+                        r_p90,
+                        r_max,
+                        avg_mb,
+                        self._ipc_warm_items,
+                        self._ipc_warm_cpu_ms,
+                        bw_gbs,
+                        _IPC_WARM_CTAS,
+                    )
+                    self._ipc_warm_req_ms.clear()
+                    self._ipc_warm_cpu_ms = 0.0
+                    self._ipc_warm_bytes = 0
+                    self._ipc_warm_items = 0
+                self._ipc_warm_stats_last_log = now_m
         if self._bg_warm_pull is not None and self._bg_warm_inflight:
             bg_done = self._bg_warm_pull.pop_done()
             for req_id in bg_done:
@@ -2186,14 +2714,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         Also handles heartbeat notifications ("HB:req1,req2,...") by
         extending the lease on the referenced requests.
         """
-        notified_req_ids = self._poll_new_notifs() | self._polled_notified_req_ids
-        self._polled_notified_req_ids = frozenset()
+        with self._notif_poll_lock:
+            notified_req_ids = self._poll_new_notifs() | self._polled_notified_req_ids
+            self._polled_notified_req_ids = frozenset()
         return notified_req_ids
 
     def _stash_new_notifs(self) -> None:
         """Handle the notifications received so far between step boundaries;
         ``get_finished`` reports the requests whose reads finished."""
-        self._polled_notified_req_ids |= self._poll_new_notifs()
+        with self._notif_poll_lock:
+            self._polled_notified_req_ids |= self._poll_new_notifs()
 
     def _stash_new_notifs_if_registered(self) -> None:
         if self.transfer_topo is not None:
@@ -2529,6 +3059,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         release_warm_pins(req_id)
 
     def shutdown(self):
+        if getattr(self, "_prod_notif_poller", None) is not None:
+            self._prod_notif_poller.shutdown()
+            self._prod_notif_poller = None
         if getattr(self, "_bg_warm_pull", None) is not None:
             self._bg_warm_pull.shutdown()
             self._bg_warm_pull = None
@@ -2576,10 +3109,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
     def get_finished(
         self, finished_req_ids: set[str] | None = None
     ) -> tuple[set[str], set[str]]:
+        t0 = time.perf_counter()
         if finished_req_ids:
             if self._pending_warm_posts:
                 for req_id in finished_req_ids & self._pending_warm_posts.keys():
                     self._pending_warm_posts.pop(req_id, None)
+            if self._ipc_warm_inflight:
+                for req_id in finished_req_ids & self._ipc_warm_inflight.keys():
+                    self._ipc_warm_inflight.pop(req_id, None)
+                    self._recving_transfers.pop(req_id, None)
+                    self._recving_metadata.pop(req_id, None)
             if self._bg_warm_pull is not None and self._bg_warm_inflight:
                 for req_id in finished_req_ids & self._bg_warm_inflight:
                     self._bg_warm_inflight.discard(req_id)
@@ -2611,6 +3150,24 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 if not self._archive_holds_request(req_id):
                     self._pending_warm_releases.pop(req_id, None)
         self._send_demand_terminal_notifications()
+        self._main_get_fin_calls += 1
+        self._main_get_fin_ms += (time.perf_counter() - t0) * 1e3
+        now_s = time.monotonic()
+        if now_s - self._main_stats_last_log >= 10.0:
+            if self._main_start_load_calls or self._main_get_fin_calls:
+                logger.info(
+                    "ukv-nixl-main-stats: start_load_calls=%d start_load_ms=%.1f "
+                    "get_fin_calls=%d get_fin_ms=%.1f",
+                    self._main_start_load_calls,
+                    self._main_start_load_ms,
+                    self._main_get_fin_calls,
+                    self._main_get_fin_ms,
+                )
+                self._main_start_load_calls = 0
+                self._main_start_load_ms = 0.0
+                self._main_get_fin_calls = 0
+                self._main_get_fin_ms = 0.0
+            self._main_stats_last_log = now_s
         return done_sending, done_recving
 
     def _send_pending_warm_releases(self) -> None:

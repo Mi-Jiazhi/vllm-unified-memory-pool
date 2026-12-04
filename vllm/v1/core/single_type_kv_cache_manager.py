@@ -885,6 +885,104 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         if dcp_world_size * pcp_world_size > 1:
             block_size *= dcp_world_size * pcp_world_size
         max_num_blocks = max_length // block_size
+        # Fast path when all requested groups belong to a single shared bundle:
+        # resolve the bundle block once per hash instead of repeating across
+        # every layer group, then shallow-copy the shared list in C.
+        bundle_set = getattr(block_pool, "_bundle_group_set", frozenset())
+        if (
+            len(kv_cache_group_ids) > 1
+            and bundle_set
+            and len(kv_cache_group_ids) == len(bundle_set)
+            and all(gid in bundle_set for gid in kv_cache_group_ids)
+        ):
+            shared: list[KVCacheBlock] = []
+            get_bundle = block_pool._get_bundle_block
+            for block_hash in itertools.islice(block_hashes, max_num_blocks):
+                cached = get_bundle(block_hash)
+                if cached is not None:
+                    shared.append(cached)
+                else:
+                    break
+            if drop_eagle_block and shared:
+                shared.pop()
+            while (
+                block_size != alignment_tokens
+                and len(shared) * block_size % alignment_tokens != 0
+            ):
+                shared.pop()
+            return tuple(shared.copy() for _ in kv_cache_group_ids)
+
+        # Fast path when all requested groups live in the root block_pool and
+        # are tracked in _prefix_counts (e.g. per-layer C4A external_hits=True):
+        # O(1) miss exit via _prefix_counts + precomputed 4-byte group suffixes
+        # + inlined _cache lookups (no to_bytes/namespace_pools/zip overhead).
+        tracked_set = getattr(block_pool, "_tracked_group_set", frozenset())
+        if (
+            len(kv_cache_group_ids) > 1
+            and tracked_set
+            and len(kv_cache_group_ids) == len(tracked_set)
+            and all(gid in tracked_set for gid in kv_cache_group_ids)
+            and not any(gid in block_pool.namespace_pools for gid in kv_cache_group_ids)
+        ):
+            cache_map = block_pool.cached_block_hash_to_block
+            cache = cache_map._cache
+            prefix_counts = cache_map._prefix_counts
+            num_groups = len(kv_cache_group_ids)
+            suffixes = tuple(
+                gid.to_bytes(4, "big", signed=False) for gid in kv_cache_group_ids
+            )
+            req_free = block_pool.require_free_cache_hits
+            readers = block_pool.reader_pins
+            pending = block_pool.pending_free_refs
+            for block_hash in itertools.islice(block_hashes, max_num_blocks):
+                if prefix_counts.get(block_hash) != num_groups:
+                    break
+                row: list[KVCacheBlock] = []
+                ok = True
+                for suffix in suffixes:
+                    blocks = cache.get(block_hash + suffix)
+                    if blocks is None:
+                        ok = False
+                        break
+                    if isinstance(blocks, KVCacheBlock):
+                        if req_free and blocks.ref_cnt != (
+                            (readers.get(id(blocks), 0) if readers else 0)
+                            + (pending.get(id(blocks), 0) if pending else 0)
+                        ):
+                            ok = False
+                            break
+                        row.append(blocks)
+                    else:
+                        picked = None
+                        if req_free:
+                            for b in blocks.values():
+                                if b.ref_cnt == (
+                                    (readers.get(id(b), 0) if readers else 0)
+                                    + (pending.get(id(b), 0) if pending else 0)
+                                ):
+                                    picked = b
+                                    break
+                        else:
+                            picked = next(iter(blocks.values()))
+                        if picked is None:
+                            ok = False
+                            break
+                        row.append(picked)
+                if not ok:
+                    break
+                for i in range(num_groups):
+                    computed_blocks[i].append(row[i])
+            if drop_eagle_block and computed_blocks[0]:
+                for computed in computed_blocks:
+                    computed.pop()
+            while (
+                block_size != alignment_tokens
+                and len(computed_blocks[0]) * block_size % alignment_tokens != 0
+            ):
+                for computed in computed_blocks:
+                    computed.pop()
+            return computed_blocks
+
         for block_hash in itertools.islice(block_hashes, max_num_blocks):
             # block_hashes is a chain of block hashes. If a block hash is not
             # in the cached_block_hash_to_id, the following block hashes are

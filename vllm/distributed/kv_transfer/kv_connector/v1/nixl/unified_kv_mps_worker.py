@@ -339,8 +339,8 @@ def _run_init(
         prefill_device, decode_device, require_tma=use_tma
     )
 
-    # Avoid creating a CUDA context on decode_device in the MPS child; only log
-    # prefill_device free memory.
+    # Wait: check if torch.cuda.mem_get_info(decode_device) creates a context on decode_device!
+    # Do NOT touch decode_device in MPS child; only log prefill_device free memory!
     torch.accelerator.set_device_index(prefill_device)
     ext = load_extension()
     try:
@@ -406,8 +406,10 @@ def _run_init(
                 base = int(ext.open_region(handle, 0, prefill_device))
             except Exception as err:
                 free_p, tot_p = (0, 0)
-                with contextlib.suppress(Exception):
+                try:
                     free_p, tot_p = torch.cuda.mem_get_info(prefill_device)
+                except Exception:
+                    pass
                 logger.error(
                     "UKV MPS open_region failed: pid=%d prefill_dev=%d decode_dev=%d "
                     "free=%.2f/%.2fGB err=%s",
@@ -558,11 +560,10 @@ def _maybe_start_nvls_stats_logger(ext, prefill_device: int) -> None:
                             c_us = d[16] / 1000.0 / mc
                             cp_us = d[17] / 1000.0 / mc
                             pg_avg = d[18] / float(mc)
-                            tot_us = g_us + s_us + c_us + cp_us
                             t_info = (
                                 f" mc_avg_us=(gather={g_us:.1f} snap={s_us:.1f} "
                                 f"cmp={c_us:.1f} copy={cp_us:.1f} "
-                                f"tot={tot_us:.1f} pages={pg_avg:.1f})"
+                                f"tot={g_us+s_us+c_us+cp_us:.1f} pages={pg_avg:.1f})"
                             )
                         logger.info(
                             "[ukv-nvls-stats] prefill_dev=%d mc=%d mismatch=%d "
@@ -689,8 +690,10 @@ def _run_init_nvls(
                 )
             )
             unicast_staging_ptrs.append(va)
-        with contextlib.suppress(OSError):
+        try:
             os.close(int(phys_fd))
+        except OSError:
+            pass
         if int(consumer["staging_bytes"]) != staging_bytes:
             raise RuntimeError("NVLS consumers disagree on staging_bytes")
     packed_ptr = resolve(payload["packed"])
@@ -700,8 +703,10 @@ def _run_init_nvls(
     mc_obj_id = int(
         ext.nvls_import_multicast(mc_fd, mc_alloc_bytes, prefill_device, False)
     )
-    with contextlib.suppress(OSError):
+    try:
         os.close(int(mc_fd))
+    except OSError:
+        pass
     mc_staging_ptr = int(ext.nvls_bind_producer_and_map(mc_obj_id, prefill_device))
 
     copy_mode = int(payload.get("copy_mode", 0)) if use_tma else 0
@@ -846,7 +851,7 @@ def _maybe_start_engine_watchdog(ext, control_ptr: int) -> None:
     if os.environ.get("UNIFIED_KV_PF_WATCHDOG", "0") != "1":
         return
     path = f"/tmp/ukv_pf_watchdog_producer_{os.getpid()}.jsonl"
-    out = open(path, "a", buffering=1)  # noqa: SIM115
+    out = open(path, "a", buffering=1)
 
     def _poll() -> None:
         last: tuple | None = None

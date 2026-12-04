@@ -3140,7 +3140,7 @@ class PeerFetchProducerHost:
             if not layer_pages:
                 continue
             layer_indices.append(int(layer_index))
-            pages.extend(int(page_id) for page_id in layer_pages)
+            pages.extend(layer_pages)
             page_offsets.append(len(pages))
         if not pages:
             return 0

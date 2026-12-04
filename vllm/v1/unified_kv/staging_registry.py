@@ -789,6 +789,12 @@ def register_csa_staging_providers(
                 from vllm.v1.unified_kv.nvls_p2p_bcast import ensure_nvls_p2p_bcast
 
                 ensure_nvls_p2p_bcast(get_tp_group())
+        if config.mla_batch_split and config.role != "producer":
+            from vllm.v1.unified_kv.mla_batch_split import (
+                ensure_mla_a2a_channel_from_config,
+            )
+
+            ensure_mla_a2a_channel_from_config(config)
         _registered_arena = WorkerStagingWorkspace(
             workspace_geometry,
             device=first_pool.device,

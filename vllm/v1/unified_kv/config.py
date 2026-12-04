@@ -523,6 +523,25 @@ class UnifiedKVConfig:
     # Prefill; Prefill skips gather+cmp and broadcasts KV + completion_seq to
     # all K ranks immediately.
     nvls_leader_only: bool = False
+    # Decode TP Batch-Split Indexer: partition decode requests across TP ranks
+    # for paged_mqa_logits + topk, then symmetrically AllGather topk_indices
+    # (via NVLS multimem.st P2P kernel when available, else NCCL fallback).
+    indexer_batch_split: bool = False
+    # Minimum decode batch_size (requests) required to activate Batch-Split.
+    # Keeps bs=1 on the original unsharded path with zero synchronization cost.
+    indexer_batch_split_min_reqs: int = 2
+    # Optional snake-order reordering by seq_len to balance variable-length
+    # decode requests across TP shards.
+    indexer_snake_order: bool = False
+    # Attention-Only Batch-Split MLA (WS-1A): partition decode tokens across
+    # TP ranks via 1-hop SM90 P2P All-to-All around FlashMLA_Sparse so each
+    # rank attends T/W tokens over W*H_local heads with zero KV redundancy.
+    mla_batch_split: bool = False
+    mla_batch_split_min_tokens: int = 10
+    mla_batch_split_group_size: int = 0
+    mla_batch_split_p2p: bool = True
+    mla_batch_split_num_ctas: int = 32
+    mla_batch_split_pdl: bool = False
 
     @property
     def archive_transport_enabled(self) -> bool:
@@ -1692,4 +1711,35 @@ def _parse_unified_kv_config(
             env, "UNIFIED_KV_NVLS_SKIP_SLAVE_INDEXER", default=True
         ),
         nvls_leader_only=_parse_bool(env, "UNIFIED_KV_NVLS_LEADER_ONLY", default=False),
+        indexer_batch_split=(
+            _parse_bool(env, "UNIFIED_KV_INDEXER_BATCH_SPLIT", default=False)
+            if _get(env, "UNIFIED_KV_INDEXER_BATCH_SPLIT", "") != ""
+            else _parse_bool(
+                env, "VLLM_INDEXER_TP_DECODE_BATCH_SPLIT", default=False
+            )
+        ),
+        indexer_batch_split_min_reqs=_parse_positive_int(
+            env, "UNIFIED_KV_INDEXER_BATCH_SPLIT_MIN_REQS", 2
+        ),
+        indexer_snake_order=_parse_bool(
+            env, "UNIFIED_KV_INDEXER_SNAKE_ORDER", default=False
+        ),
+        mla_batch_split=_parse_bool(
+            env, "UNIFIED_KV_MLA_BATCH_SPLIT", default=False
+        ),
+        mla_batch_split_min_tokens=_parse_positive_int(
+            env, "UNIFIED_KV_MLA_BATCH_SPLIT_MIN_TOKENS", 10
+        ),
+        mla_batch_split_group_size=_parse_nonnegative_int(
+            env, "UNIFIED_KV_MLA_BATCH_SPLIT_GROUP_SIZE", 0
+        ),
+        mla_batch_split_p2p=_parse_bool(
+            env, "UNIFIED_KV_MLA_BATCH_SPLIT_P2P", default=True
+        ),
+        mla_batch_split_num_ctas=_parse_positive_int(
+            env, "UNIFIED_KV_MLA_BATCH_SPLIT_CTAS", 32
+        ),
+        mla_batch_split_pdl=_parse_bool(
+            env, "UNIFIED_KV_MLA_BATCH_SPLIT_PDL", default=False
+        ),
     )

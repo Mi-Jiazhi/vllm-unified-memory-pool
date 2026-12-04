@@ -46,7 +46,9 @@ def warm_pin_snapshot() -> tuple[int, dict[tuple[str, int, int], tuple[int, ...]
         return _REVISION, _PINS.copy()
 
 
-def warm_pin_tensor_snapshot() -> tuple[int, dict[tuple[str, int, int], torch.Tensor]]:
+def warm_pin_tensor_snapshot() -> tuple[
+    int, dict[tuple[str, int, int], torch.Tensor]
+]:
     """Snapshot pre-built int64 CPU tensors with a revision for C++ step prep."""
     with _lock:
         return _REVISION, _PIN_TENSORS.copy()
