@@ -868,6 +868,17 @@ def _run_init_nvls(
         gather_grace_us=int(payload.get("gather_grace_us", 200)),
         **row_engine,
     )
+    if hasattr(ext, "prefill_nvls_push_ring_ptr"):
+        push_ring_ptr = int(ext.prefill_nvls_push_ring_ptr())
+        if push_ring_ptr != 0:
+            import base64
+
+            pr_handle, pr_offset, pr_bytes = ext.export_region(push_ring_ptr)
+            capabilities["push_ring"] = {
+                "handle_b64": base64.b64encode(bytes(pr_handle)).decode("ascii"),
+                "offset": int(pr_offset),
+                "bytes": int(pr_bytes),
+            }
     _maybe_start_nvls_stats_logger(ext, prefill_device)
     conn.send(
         {

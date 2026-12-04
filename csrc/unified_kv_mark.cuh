@@ -51,7 +51,11 @@ struct alignas(128) FetchControl {
   uint32_t completion_seq;
   int32_t fault_code;
   int32_t fault_detail;
+  // Step 2 NVLS push-ring sequence cursors (fit in existing 112 B padding).
+  uint32_t push_seq;
+  uint32_t push_consumed_seq;
 };
+static_assert(sizeof(FetchControl) == 128);
 
 __device__ __forceinline__ void ukv_raise_fault(FetchControl* control,
                                                 int32_t code, int32_t detail) {

@@ -630,6 +630,8 @@ class PeerFetchSession:
         self._nvls_listener = None
         self._nvls_socket_path: str | None = None
         self._nvls_mc_obj_id: int | None = None
+        self._push_ring_ptr: int = 0
+        self._push_ring_base: int = 0
         if self._nvls_enabled:
             vmm_bytes = int(
                 getattr(staging_buffer, "ukv_vmm_alloc_bytes", 0)
@@ -789,6 +791,10 @@ class PeerFetchSession:
     @property
     def request_ptr(self) -> int:
         return self._request_ptr
+
+    @property
+    def push_ring_ptr(self) -> int:
+        return self._push_ring_ptr
 
     @property
     def staging_device(self) -> torch.device:
@@ -1028,6 +1034,21 @@ class PeerFetchSession:
                     }
                 )
             self._capabilities = dict(capabilities)
+            push_ring_info = capabilities.get("push_ring")
+            if (
+                push_ring_info
+                and not self.nvls_follower_only
+                and self._push_ring_ptr == 0
+                and isinstance(push_ring_info, Mapping)
+                and "handle_b64" in push_ring_info
+            ):
+                import base64
+
+                pr_handle = base64.b64decode(str(push_ring_info["handle_b64"]))
+                pr_offset = int(push_ring_info.get("offset", 0))
+                pr_base = int(self._ext.open_region(pr_handle, 0, self._device))
+                self._push_ring_base = pr_base
+                self._push_ring_ptr = pr_base + pr_offset
             self._layer_index_by_name = {
                 str(name): int(index) for name, index in layer_index_by_name.items()
             }
@@ -1352,6 +1373,9 @@ class PeerFetchSession:
                         int(s.request_ptr) for s in reservation.multi_sessions
                     ],
                     multi_fetch_seqs=[int(seq) for seq in reservation.multi_fetch_seqs],
+                    multi_push_ring_ptrs=[
+                        int(s.push_ring_ptr) for s in reservation.multi_sessions
+                    ],
                 )
             tb_kwargs: dict[str, Any] = {}
             tb_args = dpm["token_buffer_args"]
@@ -1404,6 +1428,7 @@ class PeerFetchSession:
                 out_counts,
                 cand_out=dpm["candidates"],
                 flags=dpm_flags,
+                push_ring_ptr=int(self._push_ring_ptr),
                 **tb_kwargs,
                 **dpm_multi_kwargs,
             )
@@ -2421,6 +2446,13 @@ class PeerFetchSession:
                 except Exception:
                     logger.exception("Unified KV NVLS multicast release failed")
                 self._nvls_mc_obj_id = None
+            if self._push_ring_base:
+                try:
+                    self._ext.close_region(self._push_ring_base)
+                except Exception:
+                    logger.exception("Unified KV push_ring IPC close failed")
+                self._push_ring_base = 0
+                self._push_ring_ptr = 0
             for pointer in (self._control_ptr, self._request_ptr):
                 if pointer:
                     self._ext.free_device(pointer)
