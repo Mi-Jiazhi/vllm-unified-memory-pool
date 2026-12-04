@@ -537,74 +537,186 @@ def _run_init(
 
 
 def _maybe_start_nvls_stats_logger(ext, prefill_device: int) -> None:
-    """Periodically emit prefill_nvls_stats (mc/mismatch/partial/total) to log."""
+    """Periodically emit prefill_nvls_stats (mc/mismatch/partial/total) to log.
+
+    When ``UNIFIED_KV_NVLS_TRACE_DIR`` is set, also drains per-round
+    ``UkvNvlsTraceRecord`` entries from the GPU ring buffer into a binary file
+    plus periodic ``(host_wall_ns, gpu_globaltimer_ns)`` clock anchors.
+    """
+    import json
+    import socket
     import threading
+
+    trace_dir = os.environ.get("UNIFIED_KV_NVLS_TRACE_DIR", "").strip()
+    trace_enabled = bool(trace_dir) and hasattr(ext, "prefill_nvls_trace_drain")
 
     def _poll() -> None:
         last_total = -1
-        while True:
-            time.sleep(5.0)
+        trace_fh = None
+        clock_fh = None
+        trace_cursor = 0
+        total_lost = 0
+        drain_tick = 0
+        host_tag = os.environ.get("VLLM_HOST_IP", "").strip() or socket.gethostname()
+        pid = os.getpid()
+
+        if trace_enabled:
             try:
-                if not ext.prefill_worker_running():
-                    return
-                if hasattr(ext, "prefill_nvls_stats_detail"):
-                    d = ext.prefill_nvls_stats_detail()
-                    mc, mm, partial, total = d[0], d[1], d[2], d[3]
-                    if total != last_total and total > 0:
-                        last_total = total
-                        hit = 100.0 * mc / total
-                        t_info = ""
-                        if len(d) >= 19 and mc > 0:
-                            g_us = d[14] / 1000.0 / mc
-                            s_us = d[15] / 1000.0 / mc
-                            c_us = d[16] / 1000.0 / mc
-                            cp_us = d[17] / 1000.0 / mc
-                            pg_avg = d[18] / float(mc)
-                            t_info = (
-                                f" mc_avg_us=(gather={g_us:.1f} snap={s_us:.1f} "
-                                f"cmp={c_us:.1f} copy={cp_us:.1f} "
-                                f"tot={g_us+s_us+c_us+cp_us:.1f} pages={pg_avg:.1f})"
-                            )
-                        logger.info(
-                            "[ukv-nvls-stats] prefill_dev=%d mc=%d mismatch=%d "
-                            "partial=%d total=%d mc_hit=%.2f%% "
-                            "mm_detail=(layer=%d rc=%d sb=%d off=%d rid=%d "
-                            "page=%d mask=%d srow=%d diff_entries=%d tot_entries=%d)%s",
-                            prefill_device,
-                            mc,
-                            mm,
-                            partial,
-                            total,
-                            hit,
-                            d[4],
-                            d[5],
-                            d[6],
-                            d[7],
-                            d[8],
-                            d[9],
-                            d[10],
-                            d[11],
-                            d[12],
-                            d[13],
-                            t_info,
+                os.makedirs(trace_dir, exist_ok=True)
+                cap, rec_bytes, row_bytes, init_h_ns, init_g_ns = (
+                    ext.prefill_nvls_trace_layout()
+                )
+                if cap > 0:
+                    stem = f"nvls_{host_tag}_gpu{prefill_device}_pid{pid}"
+                    trace_path = os.path.join(trace_dir, f"{stem}.bin")
+                    clock_path = os.path.join(trace_dir, f"{stem}.clock.jsonl")
+                    trace_fh = open(trace_path, "wb")
+                    clock_fh = open(clock_path, "w", encoding="utf-8")
+                    clock_fh.write(
+                        json.dumps(
+                            {
+                                "kind": "meta",
+                                "host": host_tag,
+                                "prefill_device": prefill_device,
+                                "pid": pid,
+                                "capacity": int(cap),
+                                "record_bytes": int(rec_bytes),
+                                "row_bytes": int(row_bytes),
+                                "init_host_ns": int(init_h_ns),
+                                "init_gpu_ns": int(init_g_ns),
+                                "trace_file": os.path.basename(trace_path),
+                            }
                         )
-                else:
-                    mc, mm, partial, total = ext.prefill_nvls_stats()
-                    if total != last_total and total > 0:
-                        last_total = total
-                        hit = 100.0 * mc / total
-                        logger.info(
-                            "[ukv-nvls-stats] prefill_dev=%d mc=%d mismatch=%d "
-                            "partial=%d total=%d mc_hit=%.2f%%",
-                            prefill_device,
-                            mc,
-                            mm,
-                            partial,
-                            total,
-                            hit,
-                        )
+                        + "\n"
+                    )
+                    clock_fh.flush()
+                    logger.info(
+                        "[ukv-nvls-trace] enabled on prefill_dev=%d cap=%d "
+                        "rec_bytes=%d row_bytes=%d path=%s",
+                        prefill_device,
+                        cap,
+                        rec_bytes,
+                        row_bytes,
+                        trace_path,
+                    )
             except Exception:
+                logger.exception(
+                    "[ukv-nvls-trace] init failed on prefill_dev=%d", prefill_device
+                )
+                trace_fh = None
+                clock_fh = None
+
+        def _drain_once() -> None:
+            nonlocal trace_cursor, total_lost
+            if trace_fh is None or clock_fh is None:
                 return
+            try:
+                new_cur, lost, raw = ext.prefill_nvls_trace_drain(trace_cursor)
+                if raw:
+                    trace_fh.write(raw)
+                    trace_fh.flush()
+                trace_cursor = int(new_cur)
+                total_lost += int(lost)
+                h_ns, g_ns, unc_ns = ext.prefill_nvls_clock_anchor()
+                clock_fh.write(
+                    json.dumps(
+                        {
+                            "kind": "anchor",
+                            "host_ns": int(h_ns),
+                            "gpu_ns": int(g_ns),
+                            "uncertainty_ns": int(unc_ns),
+                            "cursor": trace_cursor,
+                            "lost": int(lost),
+                            "total_lost": total_lost,
+                        }
+                    )
+                    + "\n"
+                )
+                clock_fh.flush()
+            except Exception:
+                logger.exception(
+                    "[ukv-nvls-trace] drain failed on prefill_dev=%d", prefill_device
+                )
+
+        try:
+            while True:
+                time.sleep(5.0)
+                try:
+                    if not ext.prefill_worker_running():
+                        return
+                    drain_tick += 1
+                    if trace_fh is not None and (drain_tick % 3 == 0):
+                        _drain_once()
+                    if hasattr(ext, "prefill_nvls_stats_detail"):
+                        d = ext.prefill_nvls_stats_detail()
+                        mc, mm, partial, total = d[0], d[1], d[2], d[3]
+                        if total != last_total and total > 0:
+                            last_total = total
+                            hit = 100.0 * mc / total
+                            t_info = ""
+                            if len(d) >= 19 and mc > 0:
+                                g_us = d[14] / 1000.0 / mc
+                                s_us = d[15] / 1000.0 / mc
+                                c_us = d[16] / 1000.0 / mc
+                                cp_us = d[17] / 1000.0 / mc
+                                pg_avg = d[18] / float(mc)
+                                t_info = (
+                                    f" mc_avg_us=(gather={g_us:.1f} snap={s_us:.1f} "
+                                    f"cmp={c_us:.1f} copy={cp_us:.1f} "
+                                    f"tot={g_us+s_us+c_us+cp_us:.1f} pages={pg_avg:.1f})"
+                                )
+                            logger.info(
+                                "[ukv-nvls-stats] prefill_dev=%d mc=%d mismatch=%d "
+                                "partial=%d total=%d mc_hit=%.2f%% "
+                                "mm_detail=(layer=%d rc=%d sb=%d off=%d rid=%d "
+                                "page=%d mask=%d srow=%d diff_entries=%d tot_entries=%d)%s",
+                                prefill_device,
+                                mc,
+                                mm,
+                                partial,
+                                total,
+                                hit,
+                                d[4],
+                                d[5],
+                                d[6],
+                                d[7],
+                                d[8],
+                                d[9],
+                                d[10],
+                                d[11],
+                                d[12],
+                                d[13],
+                                t_info,
+                            )
+                    else:
+                        mc, mm, partial, total = ext.prefill_nvls_stats()
+                        if total != last_total and total > 0:
+                            last_total = total
+                            hit = 100.0 * mc / total
+                            logger.info(
+                                "[ukv-nvls-stats] prefill_dev=%d mc=%d mismatch=%d "
+                                "partial=%d total=%d mc_hit=%.2f%%",
+                                prefill_device,
+                                mc,
+                                mm,
+                                partial,
+                                total,
+                                hit,
+                            )
+                except Exception:
+                    return
+        finally:
+            if trace_fh is not None:
+                try:
+                    _drain_once()
+                    trace_fh.close()
+                except Exception:
+                    pass
+            if clock_fh is not None:
+                try:
+                    clock_fh.close()
+                except Exception:
+                    pass
 
     threading.Thread(
         target=_poll,

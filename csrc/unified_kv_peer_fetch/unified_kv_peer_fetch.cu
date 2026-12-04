@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -403,6 +404,27 @@ struct UkvPersistentArgs {
 #endif
 };
 
+// Per-round NVLS persistent fetch timing & payload record (64B, lock-free).
+// Written by CTA 0 thread 0 AFTER completion_seq is released to all Decode GPUs
+// so tracing adds zero latency to the decode critical path.
+struct UkvNvlsTraceRecord {
+  uint64_t copy_start_ns;  // %globaltimer before releasing snapshot_seq
+  uint64_t copy_end_ns;    // %globaltimer after all CTAs complete
+  uint64_t stamp;          // monotonic 1-based seq written last for torn check
+  uint32_t snap_ns;        // snapshot_from_consumer duration (ns)
+  uint32_t gather_ns;      // gather wait duration (ns; 0 in leader_only)
+  uint32_t cmp_ns;         // compare duration (ns; 0 in leader_only)
+  uint32_t total_pages;    // touched miss pages in FetchRequest
+  uint32_t total_rows;     // exact miss token rows = sum popcount(row_masks)
+  uint32_t fetch_seq;      // FetchRequest::fetch_seq
+  uint32_t layer_index;    // layer ordinal
+  uint16_t request_count;  // active requests in FetchRequest
+  uint16_t dispatch_mode;  // 0 = NVLS multicast, 1+c = unicast consumer c
+  uint32_t row_bytes;      // bytes per token row (e.g. 656 for Mistral-4)
+  uint32_t pad0;           // reserved
+};
+static_assert(sizeof(UkvNvlsTraceRecord) == 64);
+
 // Multi-consumer NVLS hardware multicast persistent engine arguments.
 // One resident kernel (gridDim = persistent_ctas, no writeback CTA) serves up
 // to UKV_MAX_CONSUMERS co-located Decode TP ranks simultaneously via
@@ -437,6 +459,12 @@ struct UkvNvlsPersistentArgs {
   int fast_cmp;     // 1 = compare header+offsets only (when Decode syncs topk)
   int leader_only;  // 1 = only TP0 publishes FetchRequest; P broadcasts to all
                     // K
+  UkvNvlsTraceRecord* nvls_trace_ring;  // nullptr when tracing disabled
+  uint64_t* nvls_trace_cursor;          // monotonic count of written records
+  uint64_t nvls_trace_mask;             // capacity - 1 (power of two)
+  uint32_t row_value_bytes;             // bytes per token row
+  uint32_t* nvls_clock_req;             // host->kernel 1-shot clock anchor req
+  uint64_t* nvls_clock_val;             // kernel->host %globaltimer reply
 };
 
 // ---------------------------------------------------------------------------
@@ -9493,6 +9521,8 @@ __global__ __launch_bounds__(512, 1) void ukv_peer_fetch_nvls_persistent_kernel(
   __shared__ uint64_t s_t_snap_ns;
   __shared__ uint64_t s_t_cmp_ns;
   __shared__ uint64_t s_t_copy_start;
+  __shared__ uint32_t s_warp_rows[16];
+  __shared__ uint32_t s_total_rows;
 
   FetchRequest* const snapshot = args.snapshot;
   const bool leader = (blockIdx.x == 0);
@@ -9500,7 +9530,28 @@ __global__ __launch_bounds__(512, 1) void ukv_peer_fetch_nvls_persistent_kernel(
   const int K = args.num_consumers;
   const uint32_t all_mask = (K >= 32) ? 0xffffffffu : ((1u << K) - 1u);
   const bool token_rows = (args.token_rows != 0);
+  const bool trace_enabled = (args.nvls_trace_ring != nullptr);
   uint32_t round = 1u;
+
+  auto service_clock_req = [&]() {
+    if (args.nvls_clock_req != nullptr &&
+        ukv_acquire_load_u32(args.nvls_clock_req) != 0u) {
+      *args.nvls_clock_val = ukv_globaltimer();
+      __threadfence_system();
+      ukv_release_store_u32(args.nvls_clock_req, 0u);
+    }
+  };
+
+  auto finish_row_count = [&]() {
+    if (trace_enabled) {
+      uint32_t sum = 0u;
+      const uint32_t nwarps = blockDim.x >> 5;
+      for (uint32_t w = 0u; w < nwarps; ++w) {
+        sum += s_warp_rows[w];
+      }
+      s_total_rows = sum;
+    }
+  };
 
   if (leader && threadIdx.x == 0) {
     s_pending_mask = 0u;
@@ -9579,12 +9630,16 @@ __global__ __launch_bounds__(512, 1) void ukv_peer_fetch_nvls_persistent_kernel(
     uint64_t* __restrict__ masks_to = snapshot->row_masks;
     const uint32_t* __restrict__ rows_from = req->staging_rows;
     uint32_t* __restrict__ rows_to = snapshot->staging_rows;
+    uint32_t local_rows = 0u;
   #pragma unroll
     for (uint32_t k = 0; k < kPrefetchBatch; ++k) {
       const uint32_t i = threadIdx.x + k * blockDim.x;
       if (i < total_pages) {
         ids_to[i] = pre_pages[k];
         masks_to[i] = pre_masks[k];
+        if (trace_enabled) {
+          local_rows += static_cast<uint32_t>(__popcll(pre_masks[k]));
+        }
         if (token_rows) {
           rows_to[i] = pre_rows[k];
         }
@@ -9609,10 +9664,22 @@ __global__ __launch_bounds__(512, 1) void ukv_peer_fetch_nvls_persistent_kernel(
         if (k < total_pages) {
           ids_to[k] = ids[j];
           masks_to[k] = v[j];
+          if (trace_enabled) {
+            local_rows += static_cast<uint32_t>(__popcll(v[j]));
+          }
           if (token_rows) {
             rows_to[k] = first[j];
           }
         }
+      }
+    }
+    if (trace_enabled) {
+  #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        local_rows += __shfl_down_sync(0xffffffffu, local_rows, off);
+      }
+      if ((threadIdx.x & 31u) == 0u) {
+        s_warp_rows[threadIdx.x >> 5] = local_rows;
       }
     }
     __syncthreads();
@@ -9623,15 +9690,22 @@ __global__ __launch_bounds__(512, 1) void ukv_peer_fetch_nvls_persistent_kernel(
       if (s_pending_mask != 0u) {
         // Drain next consumer from a prior partial/divergent gather round.
         const int c = __ffs(static_cast<int>(s_pending_mask)) - 1;
+        uint64_t t_snap0 = 0ull;
         if (threadIdx.x == 0) {
           s_pending_mask &= ~(1u << c);
+          s_t_gather_ns = 0ull;
+          s_t_cmp_ns = 0ull;
+          t_snap0 = ukv_globaltimer();
         }
         __syncthreads();
         snapshot_from_consumer(c);
         if (threadIdx.x == 0) {
+          s_t_snap_ns = ukv_globaltimer() - t_snap0;
+          finish_row_count();
           *args.next_page_index = 0u;
           *args.round_dispatch_mode = static_cast<uint32_t>(1 + c);
           __threadfence_system();
+          s_t_copy_start = ukv_globaltimer();
           ukv_release_store_u32(&args.consumer_controls[c]->request_ready, 0u);
           atomicExch(args.snapshot_seq, round);
         }
@@ -9655,6 +9729,7 @@ __global__ __launch_bounds__(512, 1) void ukv_peer_fetch_nvls_persistent_kernel(
               s_state = 2u;
               break;
             }
+            service_clock_req();
             __nanosleep(256);
           }
         }
@@ -9672,6 +9747,7 @@ __global__ __launch_bounds__(512, 1) void ukv_peer_fetch_nvls_persistent_kernel(
         snapshot_from_consumer(0);
         if (threadIdx.x == 0) {
           s_t_snap_ns = ukv_globaltimer() - t_snap0;
+          finish_row_count();
           const uint32_t fseq = snapshot->fetch_seq;
           for (int c = 1; c < K; ++c) {
             args.round_fetch_seqs[c] = fseq;
@@ -9711,6 +9787,7 @@ __global__ __launch_bounds__(512, 1) void ukv_peer_fetch_nvls_persistent_kernel(
               s_state = 2u;
               break;
             }
+            service_clock_req();
             __nanosleep(256);
           }
           const uint64_t t_first = ukv_globaltimer();
@@ -9755,6 +9832,7 @@ __global__ __launch_bounds__(512, 1) void ukv_peer_fetch_nvls_persistent_kernel(
         if (threadIdx.x == 0) {
           t_cmp0 = ukv_globaltimer();
           s_t_snap_ns = t_cmp0 - t_snap0;
+          finish_row_count();
         }
 
         bool use_multicast = false;
@@ -10001,9 +10079,32 @@ __global__ __launch_bounds__(512, 1) void ukv_peer_fetch_nvls_persistent_kernel(
       while (atomicAdd(args.done_count, 0u) < round * num_ctas) {
         __nanosleep(32);
       }
+      const uint64_t t_copy_end = ukv_globaltimer();
       if (is_mc && args.nvls_stats != nullptr) {
-        args.nvls_stats[17] += ukv_globaltimer() - s_t_copy_start;
+        args.nvls_stats[17] += t_copy_end - s_t_copy_start;
       }
+      if (trace_enabled) {
+        const uint64_t idx = *args.nvls_trace_cursor;
+        UkvNvlsTraceRecord* rec =
+            &args.nvls_trace_ring[idx & args.nvls_trace_mask];
+        rec->copy_start_ns = s_t_copy_start;
+        rec->copy_end_ns = t_copy_end;
+        rec->snap_ns = static_cast<uint32_t>(s_t_snap_ns);
+        rec->gather_ns = static_cast<uint32_t>(s_t_gather_ns);
+        rec->cmp_ns = static_cast<uint32_t>(s_t_cmp_ns);
+        rec->total_pages = total_pages;
+        rec->total_rows = s_total_rows;
+        rec->fetch_seq = args.round_fetch_seqs[active_c];
+        rec->layer_index = layer_index;
+        rec->request_count = static_cast<uint16_t>(request_count);
+        rec->dispatch_mode = static_cast<uint16_t>(dispatch_mode);
+        rec->row_bytes = args.row_value_bytes;
+        rec->pad0 = 0u;
+        __threadfence();
+        rec->stamp = idx + 1ull;
+        *args.nvls_trace_cursor = idx + 1ull;
+      }
+      service_clock_req();
     }
     __syncthreads();
     ++round;
@@ -14016,6 +14117,13 @@ struct UkvWorker {
   uint32_t* nvls_dispatch_mode = nullptr;
   uint32_t* nvls_fetch_seqs = nullptr;
   uint64_t* nvls_stats = nullptr;
+  UkvNvlsTraceRecord* nvls_trace_ring = nullptr;
+  uint64_t* nvls_trace_cursor = nullptr;
+  uint64_t nvls_trace_capacity = 0;
+  uint32_t* nvls_clock_req = nullptr;
+  uint64_t* nvls_clock_val = nullptr;
+  int64_t nvls_init_host_ns = 0;
+  uint64_t nvls_init_gpu_ns = 0;
 
   // Array-position LRU: the slot index *is* the identity, so eviction is a
   // position choice and no separate handle namespace is needed.
@@ -14877,6 +14985,56 @@ void ukv_prefill_start_worker(
   g_worker.running = true;
 }
 
+static int64_t ukv_host_realtime_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+__global__ void ukv_stamp_globaltimer_kernel(uint64_t* dst) {
+  if (threadIdx.x == 0 && blockIdx.x == 0) {
+    *dst = ukv_globaltimer();
+  }
+}
+
+void ukv_stamp_globaltimer_on_stream(const torch::Tensor& dst_i64,
+                                     int64_t index) {
+  TORCH_CHECK(dst_i64.is_cuda(), "dst_i64 must be a CUDA tensor");
+  TORCH_CHECK(dst_i64.scalar_type() == torch::kInt64,
+              "dst_i64 must have dtype int64");
+  TORCH_CHECK(dst_i64.is_contiguous(), "dst_i64 must be contiguous");
+  TORCH_CHECK(index >= 0 && index < dst_i64.numel(), "index out of range");
+  const at::cuda::CUDAGuard guard(dst_i64.device());
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  uint64_t* ptr =
+      reinterpret_cast<uint64_t*>(dst_i64.data_ptr<int64_t>() + index);
+  ukv_stamp_globaltimer_kernel<<<1, 1, 0, stream>>>(ptr);
+  C10_CUDA_CHECK(cudaGetLastError());
+}
+
+std::tuple<int64_t, uint64_t, int64_t> ukv_read_globaltimer(int64_t device) {
+  const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+  static std::mutex mu;
+  static std::array<uint64_t*, 16> scratch{};
+  static std::array<cudaStream_t, 16> streams{};
+  TORCH_CHECK(device >= 0 && device < 16, "device out of range: ", device);
+  std::lock_guard<std::mutex> lock(mu);
+  if (scratch[device] == nullptr) {
+    CHECK_CUDA(cudaMalloc(&scratch[device], sizeof(uint64_t)));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&streams[device],
+                                         cudaStreamNonBlocking));
+  }
+  uint64_t gpu_ns = 0;
+  // Warm call once if needed; bracket launch + sync to bound host uncertainty.
+  const int64_t t0 = ukv_host_realtime_ns();
+  ukv_stamp_globaltimer_kernel<<<1, 1, 0, streams[device]>>>(scratch[device]);
+  CHECK_CUDA(cudaMemcpyAsync(&gpu_ns, scratch[device], sizeof(uint64_t),
+                             cudaMemcpyDeviceToHost, streams[device]));
+  CHECK_CUDA(cudaStreamSynchronize(streams[device]));
+  const int64_t t1 = ukv_host_realtime_ns();
+  return {t0 + (t1 - t0) / 2, gpu_ns, t1 - t0};
+}
+
 void ukv_prefill_start_nvls_worker(
     int64_t prefill_device, const std::vector<int64_t>& decode_devices,
     const std::vector<int64_t>& control_ptrs,
@@ -15078,6 +15236,39 @@ void ukv_prefill_start_nvls_worker(
   CHECK_CUDA(cudaMemsetAsync(g_worker.nvls_stats, 0, 19 * sizeof(uint64_t),
                              init_stream));
 
+  const char* trace_dir_env = getenv("UNIFIED_KV_NVLS_TRACE_DIR");
+  const bool enable_nvls_trace =
+      (trace_dir_env != nullptr && trace_dir_env[0] != '\0');
+  if (enable_nvls_trace) {
+    uint64_t cap = 262144ull;
+    const char* cap_env = getenv("UNIFIED_KV_NVLS_TRACE_CAPACITY");
+    if (cap_env != nullptr && cap_env[0] != '\0') {
+      const long long parsed = std::atoll(cap_env);
+      if (parsed >= 1024 && parsed <= (1ll << 22)) {
+        uint64_t p2 = 1024ull;
+        while (p2 < static_cast<uint64_t>(parsed)) {
+          p2 <<= 1;
+        }
+        cap = p2;
+      }
+    }
+    g_worker.nvls_trace_capacity = cap;
+    ukv_arena_alloc(&g_worker.nvls_trace_ring,
+                    static_cast<size_t>(cap) * sizeof(UkvNvlsTraceRecord));
+    CHECK_CUDA(cudaMemsetAsync(
+        g_worker.nvls_trace_ring, 0,
+        static_cast<size_t>(cap) * sizeof(UkvNvlsTraceRecord), init_stream));
+    ukv_arena_alloc(&g_worker.nvls_trace_cursor, sizeof(uint64_t));
+    CHECK_CUDA(cudaMemsetAsync(g_worker.nvls_trace_cursor, 0, sizeof(uint64_t),
+                               init_stream));
+    ukv_arena_alloc(&g_worker.nvls_clock_req, sizeof(uint32_t));
+    CHECK_CUDA(cudaMemsetAsync(g_worker.nvls_clock_req, 0, sizeof(uint32_t),
+                               init_stream));
+    ukv_arena_alloc(&g_worker.nvls_clock_val, sizeof(uint64_t));
+    CHECK_CUDA(cudaMemsetAsync(g_worker.nvls_clock_val, 0, sizeof(uint64_t),
+                               init_stream));
+  }
+
   g_worker.slot_ids.assign(UKV_REQUEST_TABLE_SLOTS, UKV_EMPTY_REQUEST_ID);
   g_worker.slot_stamps.assign(UKV_REQUEST_TABLE_SLOTS, 0);
   g_worker.installed.clear();
@@ -15095,6 +15286,19 @@ void ukv_prefill_start_nvls_worker(
       cudaStreamCreateWithFlags(&g_worker.stream, cudaStreamNonBlocking));
   g_worker.ctrl_stream = init_stream;
   CHECK_CUDA(cudaStreamSynchronize(g_worker.ctrl_stream));
+  if (enable_nvls_trace) {
+    uint64_t gpu_ns = 0;
+    const int64_t t0 = ukv_host_realtime_ns();
+    ukv_stamp_globaltimer_kernel<<<1, 1, 0, g_worker.ctrl_stream>>>(
+        g_worker.nvls_clock_val);
+    CHECK_CUDA(cudaMemcpyAsync(&gpu_ns, g_worker.nvls_clock_val,
+                               sizeof(uint64_t), cudaMemcpyDeviceToHost,
+                               g_worker.ctrl_stream));
+    CHECK_CUDA(cudaStreamSynchronize(g_worker.ctrl_stream));
+    const int64_t t1 = ukv_host_realtime_ns();
+    g_worker.nvls_init_host_ns = t0 + (t1 - t0) / 2;
+    g_worker.nvls_init_gpu_ns = gpu_ns;
+  }
 
   UkvNvlsPersistentArgs args{};
   args.num_consumers = K;
@@ -15133,6 +15337,14 @@ void ukv_prefill_start_nvls_worker(
   const char* leader_only_env = getenv("UNIFIED_KV_NVLS_LEADER_ONLY");
   args.leader_only =
       (leader_only_env != nullptr && leader_only_env[0] != '0') ? 1 : 0;
+  args.nvls_trace_ring = g_worker.nvls_trace_ring;
+  args.nvls_trace_cursor = g_worker.nvls_trace_cursor;
+  args.nvls_trace_mask =
+      g_worker.nvls_trace_capacity > 0 ? (g_worker.nvls_trace_capacity - 1ull)
+                                       : 0ull;
+  args.row_value_bytes = row_layout.value_bytes;
+  args.nvls_clock_req = g_worker.nvls_clock_req;
+  args.nvls_clock_val = g_worker.nvls_clock_val;
 
   const char* nvls_thr_env = getenv("UNIFIED_KV_NVLS_THREADS");
   const int nvls_threads =
@@ -15191,6 +15403,103 @@ std::vector<int64_t> ukv_prefill_nvls_stats_detail() {
     out[i] = static_cast<int64_t>(host[i]);
   }
   return out;
+}
+
+std::tuple<int64_t, int64_t, int64_t, int64_t, uint64_t>
+ukv_prefill_nvls_trace_layout() {
+  std::lock_guard<std::mutex> lock(g_worker_mutex);
+  return {static_cast<int64_t>(g_worker.nvls_trace_capacity),
+          static_cast<int64_t>(sizeof(UkvNvlsTraceRecord)),
+          static_cast<int64_t>(g_worker.row_layout.value_bytes),
+          g_worker.nvls_init_host_ns, g_worker.nvls_init_gpu_ns};
+}
+
+std::tuple<int64_t, int64_t, py::bytes> ukv_prefill_nvls_trace_drain(
+    int64_t since_cursor) {
+  std::lock_guard<std::mutex> lock(g_worker_mutex);
+  if (!g_worker.running || g_worker.nvls_trace_ring == nullptr ||
+      g_worker.nvls_trace_cursor == nullptr ||
+      g_worker.nvls_trace_capacity == 0) {
+    return {since_cursor, 0, py::bytes("")};
+  }
+  const at::cuda::CUDAGuard guard(
+      static_cast<c10::DeviceIndex>(g_worker.prefill_device));
+  uint64_t cur = 0;
+  CHECK_CUDA(cudaMemcpyAsync(&cur, g_worker.nvls_trace_cursor, sizeof(uint64_t),
+                             cudaMemcpyDeviceToHost, g_worker.ctrl_stream));
+  CHECK_CUDA(cudaStreamSynchronize(g_worker.ctrl_stream));
+  uint64_t begin = since_cursor > 0 ? static_cast<uint64_t>(since_cursor) : 0;
+  if (cur <= begin) {
+    return {static_cast<int64_t>(cur), 0, py::bytes("")};
+  }
+  const uint64_t cap = g_worker.nvls_trace_capacity;
+  uint64_t lost = 0;
+  if (cur - begin > cap) {
+    lost = (cur - begin) - cap;
+    begin = cur - cap;
+  }
+  const uint64_t count = cur - begin;
+  std::vector<UkvNvlsTraceRecord> buf(static_cast<size_t>(count));
+  const uint64_t first = begin & (cap - 1ull);
+  const uint64_t head = std::min(count, cap - first);
+  CHECK_CUDA(cudaMemcpyAsync(
+      buf.data(), g_worker.nvls_trace_ring + first,
+      static_cast<size_t>(head) * sizeof(UkvNvlsTraceRecord),
+      cudaMemcpyDeviceToHost, g_worker.ctrl_stream));
+  if (count > head) {
+    CHECK_CUDA(cudaMemcpyAsync(
+        buf.data() + head, g_worker.nvls_trace_ring,
+        static_cast<size_t>(count - head) * sizeof(UkvNvlsTraceRecord),
+        cudaMemcpyDeviceToHost, g_worker.ctrl_stream));
+  }
+  CHECK_CUDA(cudaStreamSynchronize(g_worker.ctrl_stream));
+  // Compact only validated non-overwritten records (stamp == seq + 1).
+  size_t valid = 0;
+  for (uint64_t i = 0; i < count; ++i) {
+    if (buf[static_cast<size_t>(i)].stamp == begin + 1ull + i) {
+      if (valid != static_cast<size_t>(i)) {
+        buf[valid] = buf[static_cast<size_t>(i)];
+      }
+      ++valid;
+    } else {
+      ++lost;
+    }
+  }
+  return {static_cast<int64_t>(cur), static_cast<int64_t>(lost),
+          py::bytes(reinterpret_cast<const char*>(buf.data()),
+                    valid * sizeof(UkvNvlsTraceRecord))};
+}
+
+std::tuple<int64_t, uint64_t, int64_t> ukv_prefill_nvls_clock_anchor() {
+  std::lock_guard<std::mutex> lock(g_worker_mutex);
+  if (!g_worker.running || g_worker.nvls_clock_req == nullptr ||
+      g_worker.nvls_clock_val == nullptr) {
+    return {g_worker.nvls_init_host_ns, g_worker.nvls_init_gpu_ns, -1};
+  }
+  const at::cuda::CUDAGuard guard(
+      static_cast<c10::DeviceIndex>(g_worker.prefill_device));
+  const uint32_t one = 1u;
+  uint32_t pending = 1u;
+  uint64_t gpu_ns = 0;
+  const int64_t t0 = ukv_host_realtime_ns();
+  CHECK_CUDA(cudaMemcpyAsync(g_worker.nvls_clock_req, &one, sizeof(uint32_t),
+                             cudaMemcpyHostToDevice, g_worker.ctrl_stream));
+  CHECK_CUDA(cudaStreamSynchronize(g_worker.ctrl_stream));
+  const int64_t deadline = t0 + 5000000ll;  // 5 ms bound
+  while (pending != 0u && ukv_host_realtime_ns() < deadline) {
+    CHECK_CUDA(cudaMemcpyAsync(&pending, g_worker.nvls_clock_req,
+                               sizeof(uint32_t), cudaMemcpyDeviceToHost,
+                               g_worker.ctrl_stream));
+    CHECK_CUDA(cudaStreamSynchronize(g_worker.ctrl_stream));
+  }
+  const int64_t t1 = ukv_host_realtime_ns();
+  if (pending != 0u) {
+    return {g_worker.nvls_init_host_ns, g_worker.nvls_init_gpu_ns, -1};
+  }
+  CHECK_CUDA(cudaMemcpyAsync(&gpu_ns, g_worker.nvls_clock_val, sizeof(uint64_t),
+                             cudaMemcpyDeviceToHost, g_worker.ctrl_stream));
+  CHECK_CUDA(cudaStreamSynchronize(g_worker.ctrl_stream));
+  return {t0 + (t1 - t0) / 2, gpu_ns, t1 - t0};
 }
 
 // Install one request's logical->physical rows. Returns the evicted request id,
@@ -16292,6 +16601,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("remote_base_ptr"), py::arg("local_base_ptr"),
         py::arg("src_offsets"), py::arg("dst_offsets"), py::arg("nbytes"),
         py::arg("num_ctas") = 4);
+  m.def("stamp_globaltimer_on_stream", &ukv_stamp_globaltimer_on_stream,
+        py::arg("dst_i64"), py::arg("index"));
+  m.def("read_globaltimer", &ukv_read_globaltimer, py::arg("device"));
   m.def("p2p_bcast_region_bytes", &ukv_p2p_bcast_region_bytes);
   m.def("p2p_bcast_nvls_payload_bytes", &ukv_p2p_bcast_nvls_payload_bytes);
   m.def("p2p_bcast_max_elems", &ukv_p2p_bcast_max_elems);
@@ -16475,6 +16787,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("gather_grace_us") = 200);
   m.def("prefill_nvls_stats", &ukv_prefill_nvls_stats);
   m.def("prefill_nvls_stats_detail", &ukv_prefill_nvls_stats_detail);
+  m.def("prefill_nvls_trace_layout", &ukv_prefill_nvls_trace_layout);
+  m.def("prefill_nvls_trace_drain", &ukv_prefill_nvls_trace_drain,
+        py::arg("since_cursor") = 0);
+  m.def("prefill_nvls_clock_anchor", &ukv_prefill_nvls_clock_anchor);
   m.def("prefill_install_request", &ukv_prefill_install_request,
         py::arg("prefill_request_id"), py::arg("block_rows"),
         py::arg("request_generation") = 0);

@@ -381,6 +381,55 @@ class FullStepUKVGraphManager:
         self._stats_misses: Counter[str] = Counter()
         self._stats_miss_shapes: Counter[tuple[int, int]] = Counter()
         self._stats_last_log: float = time.monotonic()
+        self._last_topk_width: int = 0
+        self._miss_stats_prev: list[int] | None = None
+
+    def _maybe_log_miss_stats(self) -> None:
+        if os.environ.get("UNIFIED_KV_LOG_MISS_STATS", "0") != "1":
+            return
+        if torch.cuda.is_current_stream_capturing():
+            return
+        from vllm.v1.unified_kv.token_buffer import get_token_buffer
+
+        tb = get_token_buffer()
+        if tb is None or tb._tables is None:
+            return
+        topk = self._last_topk_width or 2048
+        cur = [int(x) for x in tb._tables.stats.sum(0).cpu().tolist()]
+        prev = self._miss_stats_prev or [0] * len(cur)
+        self._miss_stats_prev = cur
+        delta = [c - p for c, p in zip(cur, prev)]
+
+        def _fmt(arr: list[int]) -> str:
+            remote, hits, ins, evict, _inv, drop, rows = (
+                arr[0],
+                arr[1],
+                arr[2],
+                arr[3],
+                arr[4],
+                arr[5],
+                arr[6],
+            )
+            slots = rows * topk
+            fmiss = max(0, remote - hits)
+            wm = (100.0 * remote / slots) if slots > 0 else 0.0
+            tbh = (100.0 * hits / remote) if remote > 0 else 0.0
+            tbm = (100.0 * fmiss / remote) if remote > 0 else 0.0
+            e2e = (100.0 * fmiss / slots) if slots > 0 else 0.0
+            return (
+                f"rows={rows} slots={slots} remote={remote} tb_hits={hits} "
+                f"final_miss={fmiss} warm_miss={wm:.2f}% tb_hit={tbh:.2f}% "
+                f"tb_miss={tbm:.2f}% e2e_miss={e2e:.2f}% "
+                f"ins={ins} evict={evict} drop={drop}"
+            )
+
+        if cur[6] > 0:
+            logger.info(
+                "ukv-miss-stats: topk=%d win(%s) cum(%s)",
+                topk,
+                _fmt(delta),
+                _fmt(cur),
+            )
 
     def _record_stat(
         self,
@@ -412,6 +461,7 @@ class FullStepUKVGraphManager:
                     reasons,
                     shapes,
                 )
+            self._maybe_log_miss_stats()
             self._stats_hits = 0
             self._stats_misses.clear()
             self._stats_miss_shapes.clear()
@@ -656,11 +706,13 @@ class FullStepUKVGraphManager:
                 self._record_stat(False, "capture_failed", shape)
                 return False, None
             self._entries[key] = captured
+            self._last_topk_width = captured.topk_width
             self._record_stat(True)
             return True, captured.output
 
         assert isinstance(entry, FullStepGraphEntry)
         self._entries.move_to_end(key)
+        self._last_topk_width = entry.topk_width
         ok, prep_reason = entry.prepare_replay(forward_context)
         if not ok:
             self._record_stat(False, prep_reason, shape)
