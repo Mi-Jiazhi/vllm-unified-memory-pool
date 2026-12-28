@@ -317,7 +317,23 @@ class MooncakeStoreScheduler:
             need_to_allocate,
         )
 
-        if need_to_allocate <= 0:
+        min_load_tokens = int(
+            os.environ.get("UNIFIED_KV_STORE_MIN_LOAD_TOKENS", "512")
+        )
+        if need_to_allocate <= 0 or (
+            min_load_tokens > 0 and need_to_allocate < min_load_tokens
+        ):
+            if (
+                num_external_hit_tokens > 0
+                and os.environ.get("UNIFIED_KV_STORE_SKIP_L1_EXISTS", "1") != "0"
+            ):
+                skip_toks = (
+                    min(num_computed_tokens, num_external_hit_tokens)
+                    if need_to_allocate > 0
+                    else num_external_hit_tokens
+                )
+                if skip_toks > 0:
+                    self._ext_loaded_tokens[request.request_id] = skip_toks
             return 0, False
 
         self.load_specs[request.request_id] = LoadSpec(
@@ -620,6 +636,13 @@ class MooncakeStoreScheduler:
             lease = prefix.pin(num_tokens, wanted_masks, allow_missing=True)
         except ValueError as exc:
             self._log_skipped(prefix.request_id, num_tokens, str(exc), phase, {})
+            return None
+        if (
+            phase == "handoff"
+            and lease.num_pinned_blocks == 0
+            and os.environ.get("UNIFIED_KV_STORE_SKIP_EMPTY_EXPORT", "1") != "0"
+        ):
+            lease.release()
             return None
         ok, masks, dropped_tails, missing = resolve_export_masks(
             wanted_masks, strict_masks, lease.block_ids

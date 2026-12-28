@@ -39,6 +39,30 @@ class DeepseekV32ForCausalLM(VerifyAndUpdateConfig):
             logger.info("Using bfloat16 kv-cache for DeepSeekV3.2")
 
 
+class MistralLarge4ForCausalLM(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        # The checkpoint declares the latent KV cache precision; an explicit
+        # `--kv-cache-dtype bfloat16` opts out of FP8.
+        cache_config = vllm_config.cache_config
+        text_config = vllm_config.model_config.hf_text_config
+        if cache_config.cache_dtype == "auto" and getattr(
+            text_config, "fp8_kv_cache", False
+        ):
+            cache_config.cache_dtype = "fp8_ds_mla"
+            logger.info("Using fp8_ds_mla kv-cache for Mistral Large 4")
+        elif cache_config.cache_dtype == "bfloat16":
+            cache_config.cache_dtype = "auto"
+
+
+class PixtralForConditionalGenerationConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        text_config = vllm_config.model_config.hf_text_config
+        if getattr(text_config, "model_type", None) == "mistral_large_4":
+            MistralLarge4ForCausalLM.verify_and_update_config(vllm_config)
+
+
 class Ernie4_5_VLMoeForConditionalGenerationConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -826,6 +850,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "LlamaNemotronVLModel": LlamaNemotronVLConfig,
     "Mamba2ForCausalLM": MambaModelConfig,
     "MambaForCausalLM": MambaModelConfig,
+    "MistralLarge4ForCausalLM": MistralLarge4ForCausalLM,
+    "PixtralForConditionalGeneration": PixtralForConditionalGenerationConfig,
     "NemotronHForCausalLM": NemotronHForCausalLMConfig,
     "NemotronHPuzzleForCausalLM": NemotronHForCausalLMConfig,
     "NemotronH_Nano_VL_V2": NemotronHNanoVLV2Config,

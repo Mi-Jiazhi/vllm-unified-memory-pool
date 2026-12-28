@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import os
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from pydantic import Field, SkipValidation, field_validator, model_validator
@@ -54,8 +55,14 @@ MTPModelTypes = Literal[
 ]
 NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash"]
+DSparkModelTypes = Literal["dspark"]
 EagleModelTypes = Literal[
-    "eagle", "eagle3", "extract_hidden_states", MTPModelTypes, DFlashModelTypes
+    "eagle",
+    "eagle3",
+    "extract_hidden_states",
+    MTPModelTypes,
+    DFlashModelTypes,
+    DSparkModelTypes,
 ]
 SpeculativeMethod = Literal[
     "ngram",
@@ -289,6 +296,7 @@ class SpeculativeConfig:
             "eagle3",
             "extract_hidden_states",
             "dflash",
+            "dspark",
         )
         factors.append(uses_aux_hidden_states)
 
@@ -299,6 +307,12 @@ class SpeculativeConfig:
                 "eagle_aux_hidden_state_layer_ids",
                 None,
             )
+            if layer_ids is None:
+                dflash_cfg = getattr(
+                    self.draft_model_config.hf_config, "dflash_config", None
+                )
+                if isinstance(dflash_cfg, dict):
+                    layer_ids = dflash_cfg.get("target_layer_ids")
             if layer_ids is not None:
                 # Convert to tuple to make it hashable
                 factors.append(tuple(layer_ids))
@@ -308,6 +322,15 @@ class SpeculativeConfig:
 
     @staticmethod
     def hf_config_override(hf_config: PretrainedConfig) -> PretrainedConfig:
+        text_config = getattr(hf_config, "text_config", hf_config)
+        if getattr(text_config, "model_type", None) == "mistral_large_4" and getattr(
+            text_config, "mtp_config", None
+        ):
+            from vllm.transformers_utils.configs.mistral import (
+                get_mistral_large_4_dspark_config,
+            )
+
+            return get_mistral_large_4_dspark_config(text_config)
         initial_architecture = hf_config.architectures[0]
         if hf_config.model_type in (
             "deepseek_v3",
@@ -592,13 +615,16 @@ class SpeculativeConfig:
             )
             self.method = "mtp"
 
-        if self.model is None and self.num_speculative_tokens is not None:
+        if self.model is None and (
+            self.num_speculative_tokens is not None or self.method == "dspark"
+        ):
             if self.method == "mtp":
                 if self.target_model_config is None:
                     raise ValueError("target_model_config must be present for mtp")
-                if self.target_model_config.hf_text_config.model_type == "deepseek_v32":
-                    # FIXME(luccafong): cudagraph with v32 MTP is not supported,
-                    # remove this when the issue is fixed.
+                if (
+                    self.target_model_config.hf_text_config.model_type == "deepseek_v32"
+                    and os.environ.get("VLLM_DSV32_MTP_ENFORCE_EAGER", "0") == "1"
+                ):
                     self.enforce_eager = True
                 # use the draft model from the same model:
                 self.model = self.target_model_config.model
@@ -606,6 +632,12 @@ class SpeculativeConfig:
                 # --quantization fp8 with a bf16 checkpoint.
                 if not self.quantization:
                     self.quantization = self.target_model_config.quantization
+            elif self.method == "dspark":
+                if self.target_model_config is None:
+                    raise ValueError("target_model_config must be present for dspark")
+                # Mistral Large 4 DSpark ships BF16 weights inside the target
+                # checkpoint; do not inherit target quantization.
+                self.model = self.target_model_config.model
             elif self.method in ("ngram", "[ngram]"):
                 self.model = "ngram"
             elif self.method == "ngram_gpu":
@@ -733,7 +765,7 @@ class SpeculativeConfig:
                 )
 
                 # Automatically detect the method
-                if self.method in ("eagle", "eagle3", "dflash"):
+                if self.method in ("eagle", "eagle3", "dflash", "dspark"):
                     pass
                 # examples:
                 # yuhuili/EAGLE-LLaMA3-Instruct-8B
@@ -745,6 +777,8 @@ class SpeculativeConfig:
                     self.method = "eagle3"
                 elif "dflash" in self.draft_model_config.model.lower():
                     self.method = "dflash"
+                elif "dspark" in self.draft_model_config.model.lower():
+                    self.method = "dspark"
                 elif self.draft_model_config.hf_config.model_type == "medusa":
                     self.method = "medusa"
                 elif self.draft_model_config.hf_config.model_type == "mlp_speculator":
@@ -791,8 +825,24 @@ class SpeculativeConfig:
                         self.draft_model_config.hf_config = eagle_config
                         self.update_arch_()
 
-                if self.method == "dflash":
+                if self.method in ("dflash", "dspark"):
                     self.parallel_drafting = True
+
+                if self.method == "dspark":
+                    draft_hf = self.draft_model_config.hf_config
+                    dspark_draft_input = getattr(draft_hf, "dspark_draft_input", None)
+                    dspark_block_size = getattr(draft_hf, "dspark_block_size", None)
+                    if (
+                        dspark_draft_input == "position_specific"
+                        and dspark_block_size is not None
+                        and self.num_speculative_tokens is not None
+                        and self.num_speculative_tokens != dspark_block_size
+                    ):
+                        raise ValueError(
+                            f"Position-specific DSpark requires "
+                            f"num_speculative_tokens ({self.num_speculative_tokens}) "
+                            f"== dspark_block_size ({dspark_block_size})."
+                        )
 
                 if self.num_speculative_tokens is not None and hasattr(
                     self.draft_model_config.hf_config, "num_lookahead_tokens"
@@ -1107,10 +1157,23 @@ class SpeculativeConfig:
         )
 
     def use_eagle(self) -> bool:
-        return self.method in ("eagle", "eagle3", "mtp", "dflash")
+        return self.method in ("eagle", "eagle3", "mtp", "dflash", "dspark")
 
     def use_dflash(self) -> bool:
         return self.method == "dflash"
+
+    def use_dspark(self) -> bool:
+        return self.method == "dspark"
+
+    @property
+    def sample_from_anchor(self) -> bool:
+        if self.draft_model_config is None:
+            return False
+        hf_config = self.draft_model_config.hf_config
+        dflash_config = getattr(hf_config, "dflash_config", None) or {}
+        if "sample_from_anchor" in dflash_config:
+            return bool(dflash_config["sample_from_anchor"])
+        return bool(getattr(hf_config, "sample_from_anchor", self.method == "dspark"))
 
     def uses_dynamic_speculative_decoding(self) -> bool:
         return self.num_speculative_tokens_per_batch_size is not None

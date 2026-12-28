@@ -1018,19 +1018,15 @@ class PeerFetchSession:
                 raise RuntimeError("peer fetch session is closed")
             if getattr(self, "_native_writeback_binding", False):
                 raise RuntimeError("native writeback ledger binding is in progress")
+            layer_table = {
+                str(name): int(index) for name, index in layer_index_by_name.items()
+            }
             native_ledger = getattr(self, "_native_writeback_ledger", None)
             if native_ledger is not None:
                 # Validate against the native mapping before changing session state.
-                native_ledger.activate(
-                    {
-                        str(name): int(index)
-                        for name, index in layer_index_by_name.items()
-                    }
-                )
+                native_ledger.activate(dict(layer_table))
             self._capabilities = dict(capabilities)
-            self._layer_index_by_name = {
-                str(name): int(index) for name, index in layer_index_by_name.items()
-            }
+            self._layer_index_by_name = layer_table
             if self._writeback_enabled and (
                 len(self._layer_index_by_name) > self._writeback_descriptor_slots
             ):
@@ -1052,7 +1048,9 @@ class PeerFetchSession:
             )
             if native_ledger is None:
                 self._maybe_start_writeback_watchdog()
-                self._maybe_start_pf_watchdog()
+            # The control-state watchdog only reads the shared control words,
+            # so it is safe (and most useful) with the native ledger too.
+            self._maybe_start_pf_watchdog()
 
     def _maybe_start_pf_watchdog(self) -> None:
         """Debug watchdog (UNIFIED_KV_PF_WATCHDOG=1): record control state.

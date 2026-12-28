@@ -34,6 +34,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.request import Request
 from vllm.v1.unified_kv.bundle_allocator import C4ABundleAllocator
@@ -130,8 +131,16 @@ def _validate_prefix_cache_retention_interval(
     # Retention sparsifies sliding-window and Mamba (linear-attention)
     # checkpoints; full-attention and chunked-local groups cache densely and
     # ignore it (their hit granularity must stay fine).
+    def _has_window_or_mamba(spec) -> bool:
+        if isinstance(spec, UniformTypeKVCacheSpecs):
+            return any(
+                isinstance(s, (SlidingWindowSpec, MambaSpec))
+                for s in spec.kv_cache_specs.values()
+            )
+        return isinstance(spec, (SlidingWindowSpec, MambaSpec))
+
     if not any(
-        isinstance(g.kv_cache_spec, (SlidingWindowSpec, MambaSpec))
+        _has_window_or_mamba(g.kv_cache_spec)
         for g in kv_cache_config.kv_cache_groups
     ):
         raise ValueError(

@@ -65,6 +65,7 @@ def execute_in_parallel(
     done_events: list[torch.cuda.Event],
     aux_streams: list[torch.cuda.Stream] | None = None,
     enable: bool = False,
+    default_first: bool = False,
 ) -> tuple[Any, list[Any]]:
     """Run default_fn on the current stream and aux_fns concurrently on
     aux_streams.
@@ -92,6 +93,10 @@ def execute_in_parallel(
             so callers that pass aux_streams must also pass enable=True
             (typically gated by an env var) to actually overlap. When False,
             execution falls back to sequential on the current stream.
+        default_first: When True, enqueue the default chain before the aux
+            chains, so an aux chain that waits on work the default chain
+            issues (e.g. a projection it consumes) does not deadlock the
+            launch order. The aux streams still only wait on start_event.
 
     Returns:
         Tuple of (default_result, aux_results) where aux_results[i] is the
@@ -111,6 +116,8 @@ def execute_in_parallel(
     pending: list[torch.cuda.Event] = []
 
     start_event.record()
+    if default_first:
+        default_result = default_fn()
     for i, fn in enumerate(aux_fns):
         if fn is None:
             continue
@@ -120,7 +127,8 @@ def execute_in_parallel(
             done_events[i].record()
         pending.append(done_events[i])
 
-    default_result = default_fn()
+    if not default_first:
+        default_result = default_fn()
 
     for ev in pending:
         ev.wait()

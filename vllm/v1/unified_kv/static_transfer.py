@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import array
+import os
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -56,6 +58,49 @@ class StaticWarmTransferSpec:
         object.__setattr__(obj, "storage_page_size", storage_page_size)
         object.__setattr__(obj, "transfer_mode", transfer_mode)
         return obj
+
+    def __getstate__(self) -> tuple:
+        if (
+            len(self.logical_page_ids) >= 32
+            and os.environ.get("UNIFIED_KV_PACK_IPC_ARRAYS", "1") != "0"
+        ):
+            return (
+                True,
+                self.request_id,
+                self.layer_name,
+                self.namespace_id,
+                array.array("i", self.logical_page_ids).tobytes(),
+                array.array("i", self.source_block_ids).tobytes(),
+                array.array("i", self.target_block_ids).tobytes(),
+                self.storage_page_size,
+                self.transfer_mode,
+            )
+        return (
+            False,
+            self.request_id,
+            self.layer_name,
+            self.namespace_id,
+            self.logical_page_ids,
+            self.source_block_ids,
+            self.target_block_ids,
+            self.storage_page_size,
+            self.transfer_mode,
+        )
+
+    def __setstate__(self, state: tuple) -> None:
+        packed, req_id, lname, ns_id, l_ids, s_ids, t_ids, psize, mode = state
+        if packed:
+            l_ids = tuple(np.frombuffer(l_ids, dtype=np.int32).tolist())
+            s_ids = tuple(np.frombuffer(s_ids, dtype=np.int32).tolist())
+            t_ids = tuple(np.frombuffer(t_ids, dtype=np.int32).tolist())
+        object.__setattr__(self, "request_id", req_id)
+        object.__setattr__(self, "layer_name", lname)
+        object.__setattr__(self, "namespace_id", ns_id)
+        object.__setattr__(self, "logical_page_ids", l_ids)
+        object.__setattr__(self, "source_block_ids", s_ids)
+        object.__setattr__(self, "target_block_ids", t_ids)
+        object.__setattr__(self, "storage_page_size", psize)
+        object.__setattr__(self, "transfer_mode", mode)
 
     def __post_init__(self) -> None:
         count = len(self.logical_page_ids)

@@ -120,7 +120,7 @@ _registered_scratch: ReplacementScratchArena | None = None
 
 # UKV_MAX_PAGES_PER_REQUEST in the peer-fetch engine and kMaxPages in the
 # worker LRU, which ignores pages beyond it.
-_MAX_PAGES_PER_REQUEST = 16384
+_MAX_PAGES_PER_REQUEST = 49152
 
 
 def _is_staged_spec(spec) -> bool:
@@ -627,8 +627,15 @@ def register_csa_staging_providers(
     retention_enabled: bool = True,
     worker_page_placement: bool = False,
     num_speculative_tokens: int = 0,
+    shared_kv_cache_layers: Mapping[str, str] | None = None,
 ) -> int:
-    """Register one lightweight provider per C4A layer over one shared arena."""
+    """Register one lightweight provider per C4A layer over one shared arena.
+
+    ``shared_kv_cache_layers`` maps a cross-layer KV-sharing layer to the
+    anchor layer whose cache it reads. Such a layer gets its own provider and
+    staging partition, but fetches the anchor's producer rows and shares the
+    anchor's token-buffer directory.
+    """
     from vllm.v1.unified_kv.config import get_unified_kv_config
     from vllm.v1.unified_kv.staging_provider import UnifiedKVStagingProvider
 
@@ -893,11 +900,13 @@ def register_csa_staging_providers(
             # records, so the Python reference path must not also allocate them.
             native_ledger=True,
         )
+    kv_anchor = dict(shared_kv_cache_layers or {})
     for group, layer_name, _ in layer_specs:
         provider = UnifiedKVStagingProvider(
             arena=arena,
             fetch_backend=fetch_backend,
             layer_name=layer_name,
+            remote_layer_name=kv_anchor.get(layer_name),
             namespace_id=group.kv_cache_group_id,
             geometry=layer_geometries[layer_name],
             residency_store=layer_residency_stores.get(layer_name),
@@ -957,9 +966,21 @@ def register_csa_staging_providers(
         # DeepSeek V4 registers its CSA layers at model construction. The
         # sparse MLA split decoder is built on its first decode, after the
         # buffer directory is sized, so its layers register here.
+        from vllm.v1.unified_kv.token_buffer import alias_token_buffer_layer
+
+        # Anchors first, so a sharing layer can alias an already-assigned
+        # ordinal regardless of the layer order in the group.
         for group, layer_name, _ in layer_specs:
-            if is_token_sparse_mla_spec(group.kv_cache_spec):
+            if is_token_sparse_mla_spec(group.kv_cache_spec) and (
+                layer_name not in kv_anchor
+            ):
                 register_token_buffer_layer(layer_name)
+        for group, layer_name, _ in layer_specs:
+            anchor = kv_anchor.get(layer_name)
+            if anchor is not None and is_token_sparse_mla_spec(group.kv_cache_spec):
+                # The 10 layers share one physical KV, so one hot-token
+                # directory serves them all and any fill warms the rest.
+                alias_token_buffer_layer(layer_name, anchor)
     # Registration is repeated during profiling/warmup.  The registry owns
     # one shared arena for the current KV-cache initialization, so account the
     # current allocation rather than accumulating stale generations.

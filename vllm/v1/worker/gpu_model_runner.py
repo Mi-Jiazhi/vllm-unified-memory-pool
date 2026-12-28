@@ -185,6 +185,7 @@ from vllm.v1.sample.sampler import Sampler
 from vllm.v1.spec_decode.custom_class_proposer import create_custom_proposer
 from vllm.v1.spec_decode.dflash import DFlashProposer
 from vllm.v1.spec_decode.draft_model import DraftModelProposer
+from vllm.v1.spec_decode.dspark import DSparkProposer
 from vllm.v1.spec_decode.eagle import EagleProposer
 from vllm.v1.spec_decode.extract_hidden_states import ExtractHiddenStatesProposer
 from vllm.v1.spec_decode.gemma4 import Gemma4Proposer
@@ -633,6 +634,15 @@ class GPUModelRunner(
         self.encoder_cudagraph_manager: EncoderCudaGraphManager | None = None
 
         self.use_aux_hidden_state_outputs = False
+        if self.speculative_config is not None:
+            if (
+                self.speculative_config.use_dflash()
+                or self.speculative_config.use_dspark()
+                or self.speculative_config.method == "extract_hidden_states"
+            ):
+                # Must be enabled on ALL PP ranks so non-final stages capture
+                # and forward their local auxiliary hidden states.
+                self.use_aux_hidden_state_outputs = True
         # Set up speculative decoding.
         # NOTE(Jiayi): currently we put the entire draft model on
         # the last PP rank. This is not ideal if there are many
@@ -646,6 +656,7 @@ class GPUModelRunner(
                 | SuffixDecodingProposer
                 | EagleProposer
                 | DFlashProposer
+                | DSparkProposer
                 | DraftModelProposer
                 | MedusaProposer
                 | ExtractHiddenStatesProposer
@@ -689,6 +700,9 @@ class GPUModelRunner(
                 self.drafter = Step3p5MTPProposer(self.vllm_config, self.device, self)
             elif self.speculative_config.use_dflash():
                 self.drafter = DFlashProposer(self.vllm_config, self.device, self)
+                self.use_aux_hidden_state_outputs = True
+            elif self.speculative_config.use_dspark():
+                self.drafter = DSparkProposer(self.vllm_config, self.device, self)
                 self.use_aux_hidden_state_outputs = True
             elif self.speculative_config.method == "suffix":
                 self.drafter = SuffixDecodingProposer(self.vllm_config)
@@ -2083,6 +2097,7 @@ class GPUModelRunner(
                 prompt_token_ids_offset=new_req_data.prompt_token_ids_offset,
                 lora_request=new_req_data.lora_request,
             )
+            req_state._block_ids_np = getattr(new_req_data, "_block_ids_np", None)
             self.requests[req_id] = req_state
             self.late_interaction_runner.register_request(req_id, pooling_params)
 
@@ -6358,11 +6373,11 @@ class GPUModelRunner(
                 )
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
-            if self.use_aux_hidden_state_outputs:
-                # True when EAGLE 3 is used.
+            if self.use_aux_hidden_state_outputs and get_pp_group().is_last_rank:
+                # True when EAGLE 3 / DFlash / DSpark is used on the final PP stage.
                 hidden_states, aux_hidden_states = model_output
             else:
-                # Common case.
+                # Common case (or non-final PP stage returning IntermediateTensors).
                 hidden_states = model_output
                 aux_hidden_states = None
 
@@ -6445,10 +6460,20 @@ class GPUModelRunner(
         if common_attn_metadata is None:
             return False
         assert self.speculative_config is not None
-        # DFlash queries one extra token (the bonus token) beyond num_spec_tokens
-        num_drafter_query_tokens = self.num_spec_tokens + (
-            1 if self.speculative_config.use_dflash() else 0
+        # DFlash (sample_from_anchor=False) queries one extra token (the bonus
+        # token) beyond num_spec_tokens. Anchor-first DSpark queries num_spec_tokens.
+        extra_query_token = (
+            1
+            if (
+                (
+                    self.speculative_config.use_dflash()
+                    or self.speculative_config.use_dspark()
+                )
+                and not self.speculative_config.sample_from_anchor
+            )
+            else 0
         )
+        num_drafter_query_tokens = self.num_spec_tokens + extra_query_token
         return (
             common_attn_metadata.max_seq_len + num_drafter_query_tokens
             <= self.effective_drafter_max_model_len
@@ -6991,7 +7016,7 @@ class GPUModelRunner(
             )
         if not rows:
             if entry is not None and entry.ready is not None:
-                ring.recycle(entry.ready)
+                ring.discard_ready(entry.ready)
             input_batch.prev_sampled_token_ids = None
             input_batch.prev_req_id_to_index = None
             input_batch.sampled_token_ids_cpu = None
@@ -6999,12 +7024,15 @@ class GPUModelRunner(
             return
         assert entry is not None
         if entry.ready is not None:
-            torch.cuda.current_stream().wait_event(entry.ready)
-            ring.recycle(entry.ready)
+            ring.wait_ready(entry.ready)
         input_batch.prev_sampled_token_ids = entry.token_ids
         input_batch.prev_req_id_to_index = rows
         input_batch.sampled_token_ids_cpu = entry.token_ids_cpu
         input_batch.async_copy_ready_event = entry.token_ids_cpu_ready
+
+    def flush_pp_token_ring(self) -> None:
+        if self._pp_token_ring is not None:
+            self._pp_token_ring.flush_all()
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         if not self.num_spec_tokens or not self._draft_token_req_ids:
@@ -7300,11 +7328,16 @@ class GPUModelRunner(
         elif (
             spec_config.use_eagle()
             or spec_config.use_dflash()
+            or spec_config.use_dspark()
             or spec_config.uses_draft_model()
         ):
             assert isinstance(
                 self.drafter,
-                EagleProposer | DFlashProposer | DraftModelProposer | Gemma4Proposer,
+                EagleProposer
+                | DFlashProposer
+                | DSparkProposer
+                | DraftModelProposer
+                | Gemma4Proposer,
             )
 
             if spec_config.disable_padded_drafter_batch:
@@ -8269,7 +8302,7 @@ class GPUModelRunner(
                     **model_kwargs,
                 )
 
-            if self.use_aux_hidden_state_outputs:
+            if self.use_aux_hidden_state_outputs and get_pp_group().is_last_rank:
                 hidden_states, _ = outputs
             else:
                 hidden_states = outputs
@@ -9073,6 +9106,17 @@ class GPUModelRunner(
                 encoder_graph_pool = current_platform.graph_pool_handle()
                 self.encoder_cudagraph_manager.capture(graph_pool=encoder_graph_pool)
 
+            # Capture DSpark FULL CUDA graphs in their own memory pool so draft
+            # graphs never alias workspace/NCCL buffers retained by target graphs.
+            if (
+                self.has_drafter
+                and self.speculative_config is not None
+                and hasattr(self.drafter, "capture_dspark_cudagraphs")
+                and not self.speculative_config.enforce_eager
+            ):
+                dspark_graph_pool = torch.cuda.graph_pool_handle()
+                self.drafter.capture_dspark_cudagraphs(graph_pool=dspark_graph_pool)
+
             torch.accelerator.synchronize()
             end_free_gpu_memory = torch.cuda.mem_get_info()[0]
 
@@ -9244,7 +9288,12 @@ class GPUModelRunner(
                 full_cls_name = attn_backend.full_cls_name()
                 layer_kv_cache_spec = kv_cache_group_spec.kv_cache_spec
                 if isinstance(layer_kv_cache_spec, UniformTypeKVCacheSpecs):
-                    layer_kv_cache_spec = layer_kv_cache_spec.kv_cache_specs[layer_name]
+                    # A KV-sharing layer has no spec of its own; it reads the
+                    # cache of its target layer, so use that layer's spec.
+                    spec_owner = self.shared_kv_cache_layers.get(
+                        layer_name, layer_name
+                    )
+                    layer_kv_cache_spec = layer_kv_cache_spec.kv_cache_specs[spec_owner]
                 # Non-Attention layer types (e.g. Mamba1, ShortConv) do not
                 # expose ``num_heads``; fall back to 0 so they cluster as
                 # before. Such layers never coexist with Attention in a
@@ -10079,6 +10128,7 @@ class GPUModelRunner(
             index_topk=index_topk,
             staging_max_bytes=unified_config.staging_max_bytes,
             max_decode_rows=resolve_staging_decode_rows(self.vllm_config),
+            shared_kv_cache_layers=self.shared_kv_cache_layers,
             retained_page_budget=unified_config.retained_page_budget,
             retained_ttl_events=unified_config.retained_ttl_events,
             replacement_enabled=unified_config.replacement_enabled,
@@ -10241,8 +10291,10 @@ class GPUModelRunner(
         layer_type = cast(type[Any], AttentionLayerBase)
         attn_layers = get_layers_from_vllm_config(self.vllm_config, layer_type)
         for layer_name, attn_module in attn_layers.items():
-            if isinstance(attn_module, Attention) and (
-                kv_tgt_layer := attn_module.kv_sharing_target_layer_name
+            if isinstance(attn_module, (Attention, MLAAttention)) and (
+                kv_tgt_layer := getattr(
+                    attn_module, "kv_sharing_target_layer_name", None
+                )
             ):
                 # The layer doesn't need its own KV cache and will use that of
                 # the target layer. We skip creating a KVCacheSpec for it, so

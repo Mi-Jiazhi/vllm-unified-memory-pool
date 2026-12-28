@@ -79,6 +79,9 @@ class CachedRequestState:
     parked_block_rows: tuple[ParkedRows, int] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _block_ids_np: tuple[np.ndarray, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self):
         self.num_prompt_tokens = (
@@ -429,7 +432,10 @@ class InputBatch:
             # Written by restore_parked_rows, batched across requests.
             self._parked_rows_to_restore.append((req_index, request))
         else:
-            self.block_table.add_row(request.block_ids, req_index)
+            self.block_table.add_row(
+                request.block_ids, req_index, block_ids_np=request._block_ids_np
+            )
+            request._block_ids_np = None
 
         if sampling_params := request.sampling_params:
             if sampling_params.sampling_type == SamplingType.GREEDY:

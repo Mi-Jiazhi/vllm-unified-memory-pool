@@ -182,6 +182,15 @@ class PeerFetchNegotiator:
         # for one consumer engine is present, then start one multicast worker.
         self._nvls_pending: dict[str, dict[int, dict[str, Any]]] = {}
         self._nvls_agents: dict[str, dict[int, str]] = {}
+        # WP-O2b: opened CUDA IPC pointers to co-located producers' packed KV
+        # storage: engine_id -> (remote_ptr, base_ptr_for_close, nbytes, ext).
+        self._remote_packed_ipc: dict[str, tuple[int, int, int, Any]] = {}
+
+    def get_remote_packed_ipc(self, engine_id: str) -> tuple[int, int, Any] | None:
+        entry = self._remote_packed_ipc.get(engine_id)
+        if entry is None:
+            return None
+        return entry[0], entry[2], entry[3]
 
     # --- consumer role -------------------------------------------------- #
 
@@ -796,6 +805,42 @@ class PeerFetchNegotiator:
             capabilities=payload.get("capabilities") or {},
             layer_index_by_name=layer_index_by_name,
         )
+        packed_ipc = payload.get("packed_ipc")
+        if (
+            isinstance(packed_ipc, dict)
+            and engine_id not in self._remote_packed_ipc
+            and os.environ.get("UNIFIED_KV_IPC_WARM_PULL", "0") == "1"
+            and hasattr(session._ext, "ipc_warm_pull_uniform")
+        ):
+            try:
+                ipc_handle = packed_ipc["handle"]
+                ipc_offset = int(packed_ipc["offset"])
+                ipc_bytes = int(packed_ipc["bytes"])
+                dev_idx = int(session.staging_device.index or 0)
+                remote_ptr = int(
+                    session._ext.open_region(ipc_handle, ipc_offset, dev_idx)
+                )
+                self._remote_packed_ipc[engine_id] = (
+                    remote_ptr,
+                    remote_ptr - ipc_offset,
+                    ipc_bytes,
+                    session._ext,
+                )
+                logger.info(
+                    "WP-O2b: opened CUDA IPC handle to producer %s packed KV "
+                    "pool (device=%d, bytes=%d, ptr=0x%x)",
+                    engine_id,
+                    dev_idx,
+                    ipc_bytes,
+                    remote_ptr,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "WP-O2b: failed to open CUDA IPC handle to producer %s "
+                    "packed KV pool (%r); static warm pull stays on NIXL",
+                    engine_id,
+                    exc,
+                )
 
     def _handle_reject(self, notif: bytes) -> None:
         payload = _decode(UKV_GPU_REJECT, notif)
@@ -1094,6 +1139,18 @@ class PeerFetchNegotiator:
                 "use_tma": bool(ready.get("use_tma", False)),
                 "nvls": True,
             }
+            try:
+                p_handle, p_offset, _ = host._ext.export_region(int(layout.pointer))
+                ready_payload["packed_ipc"] = {
+                    "handle": p_handle,
+                    "offset": int(p_offset),
+                    "bytes": int(layout.total_bytes),
+                }
+            except Exception:
+                logger.debug(
+                    "WP-O2b: failed to export packed KV IPC handle (NVLS)",
+                    exc_info=True,
+                )
             with self._hosts_lock:
                 for prefill_request_id, block_ids in self._page_table.items():
                     owner = self._request_owners.get(prefill_request_id)
@@ -1206,6 +1263,18 @@ class PeerFetchNegotiator:
             "persistent_ctas": int(ready.get("persistent_ctas", 0)),
             "use_tma": bool(ready.get("use_tma", False)),
         }
+        try:
+            p_handle, p_offset, _ = host._ext.export_region(int(layout.pointer))
+            ready_payload["packed_ipc"] = {
+                "handle": p_handle,
+                "offset": int(p_offset),
+                "bytes": int(layout.total_bytes),
+            }
+        except Exception:
+            logger.debug(
+                "WP-O2b: failed to export packed KV IPC handle",
+                exc_info=True,
+            )
         with self._hosts_lock:
             for prefill_request_id, block_ids in self._page_table.items():
                 owner = self._request_owners.get(prefill_request_id)
@@ -2149,6 +2218,12 @@ class PeerFetchNegotiator:
             self._owner_bound.clear()
             self._warm_done_seen.clear()
             self._warm_done_consumer_ranks.clear()
+        for _, base_ptr, _, ext in list(self._remote_packed_ipc.values()):
+            try:
+                ext.close_region(base_ptr)
+            except Exception:
+                logger.debug("WP-O2b: close_region failed", exc_info=True)
+        self._remote_packed_ipc.clear()
         for host in hosts:
             try:
                 host.close()

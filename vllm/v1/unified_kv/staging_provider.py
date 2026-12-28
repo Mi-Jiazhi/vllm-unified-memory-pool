@@ -935,6 +935,8 @@ class UnifiedKVStagingProvider:
     _fused_check_stats = [0, 0]
     # (identity, verdict) of the last _rows_are_ordinals check.
     _rows_are_ordinals_memo: tuple | None = None
+    # (identity, rows_per_req, verdict) of the last _rows_are_uniform_ordinals check.
+    _rows_are_uniform_ordinals_memo: tuple | None = None
     # copy_mode 9 per-page plan outputs (row masks, whole flags; staging rows
     # when token-addressed), laid out by arena partition and shared by every
     # layer over the arena: a partition is reused only once its admission
@@ -949,6 +951,7 @@ class UnifiedKVStagingProvider:
         fetch_backend: UnifiedKVStagingFetchBackend,
         layer_name: str,
         namespace_id: int,
+        remote_layer_name: str | None = None,
         geometry: StagingPageGeometry,
         token_to_request=None,
         residency_store: ResidencyStateStore | None = None,
@@ -983,6 +986,9 @@ class UnifiedKVStagingProvider:
         self._arena = arena
         self._fetch_backend = fetch_backend
         self._layer_name = layer_name
+        # Cross-layer KV sharing: this layer reads the producer rows of its
+        # anchor layer, which is the only one the producer has a slot for.
+        self._remote_layer_name = remote_layer_name or layer_name
         self._namespace_id = namespace_id
         self._geometry = geometry
         self._token_to_request = token_to_request or (lambda idx: str(idx))
@@ -1048,6 +1054,16 @@ class UnifiedKVStagingProvider:
         self._staging_rows_slices: dict[
             tuple[torch.device, int, int, int], torch.Tensor
         ] = {}
+
+    @property
+    def remote_layer_name(self) -> str:
+        """Producer-side KV owner layer (anchor layer for cross-layer sharing)."""
+        return self._remote_layer_name
+
+    @property
+    def is_kv_sharing(self) -> bool:
+        """Whether this layer reads another anchor layer's physical KV cache."""
+        return self._remote_layer_name != self._layer_name
 
     def _row_mask_buffer(
         self, device: torch.device, slot_base: int, capacity: int
@@ -2324,11 +2340,12 @@ class UnifiedKVStagingProvider:
             # The producer's layer ordinal is negotiated, so it is resolved
             # per step rather than captured at install time. It is per-layer
             # data living on the step memo: one dict lookup per layer.
-            layer_index = memo.layer_indices.get(self._layer_name) if use_memo else None
+            remote_name = self._remote_layer_name
+            layer_index = memo.layer_indices.get(remote_name) if use_memo else None
             if layer_index is None:
-                layer_index = session.layer_index(self._layer_name)
+                layer_index = session.layer_index(remote_name)
                 if use_memo:
-                    memo.layer_indices[self._layer_name] = layer_index
+                    memo.layer_indices[remote_name] = layer_index
             eligibility_key = (num_requests, miss_page_bound, staging_units, row_bound)
             if use_memo and memo.eligibility_key == eligibility_key:
                 prefill_request_ids = memo.prefill_ids
@@ -2507,6 +2524,37 @@ class UnifiedKVStagingProvider:
             memo = (identity, ok)
             UnifiedKVStagingProvider._rows_are_ordinals_memo = memo
         return memo[1]
+
+    def _rows_are_uniform_ordinals(
+        self, identity: _TokenIdentity, rows_per_req: int
+    ) -> bool:
+        """Whether request r owns exactly rows [r * k, (r + 1) * k) for k = rows_per_req.
+
+        Memoized with the step's identity so every layer pays O(1).
+        """
+        if rows_per_req <= 0:
+            return False
+        if rows_per_req == 1:
+            return (
+                identity.token_request_ordinals.numel()
+                == len(identity.ordinal_to_request)
+                and self._rows_are_ordinals(identity)
+            )
+        memo = UnifiedKVStagingProvider._rows_are_uniform_ordinals_memo
+        if memo is None or memo[0] is not identity or memo[1] != rows_per_req:
+            ordinals = identity.token_request_ordinals
+            n = len(identity.ordinal_to_request)
+            m = ordinals.numel()
+            if n > 0 and m == n * rows_per_req:
+                expected = torch.arange(n, dtype=ordinals.dtype).repeat_interleave(
+                    rows_per_req
+                )
+                ok = bool(torch.equal(ordinals, expected))
+            else:
+                ok = False
+            memo = (identity, rows_per_req, ok)
+            UnifiedKVStagingProvider._rows_are_uniform_ordinals_memo = memo
+        return memo[2]
 
     def _fused_grouping_buffer(self, device: torch.device, words: int) -> torch.Tensor:
         """This layer's admission grouping block for the fused publish; the

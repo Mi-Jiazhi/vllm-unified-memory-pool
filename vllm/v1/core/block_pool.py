@@ -510,13 +510,22 @@ class BlockPool:
                     # make the block permanently un-hittable for them.
                     pass
                 else:
-                    # Same group: the only valid case where a "new full
-                    # block" already has a hash is partial->full promotion of
-                    # the same cache block.
-                    assert (
+                    # Same group: normally only partial->full promotion of the
+                    # same cache block has a prior hash, but under C4A swap +
+                    # high KV pressure a stale full-block hash can remain on a
+                    # reused block. Evict the stale entry cleanly instead of
+                    # crashing the engine.
+                    if not (
                         blk.block_hash_num_tokens is not None
                         and blk.block_hash_num_tokens < num_hash_tokens
-                    )
+                    ):
+                        logger.warning(
+                            "cache_full_blocks: replacing stale same-group hash "
+                            "on block_id=%d (prev_num_tokens=%s, new=%d)",
+                            blk.block_id,
+                            blk.block_hash_num_tokens,
+                            num_hash_tokens,
+                        )
                     removed_hashes = self._remove_cached_block_hashes(blk)
                     self._emit_block_removed_events(removed_hashes)
             self._insert_block_hash(

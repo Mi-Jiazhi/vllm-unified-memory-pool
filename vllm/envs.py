@@ -173,6 +173,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
     VLLM_HUMMING_MOE_RESERVED_SMS: int = 0
+    VLLM_DEEP_GEMM_RESERVED_SMS: int = -1
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
     VLLM_V1_USE_OUTLINES_CACHE: bool = False
     VLLM_TPU_BUCKET_PADDING_GAP: int = 0
@@ -1449,6 +1450,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HUMMING_MOE_RESERVED_SMS": lambda: int(
         os.environ.get("VLLM_HUMMING_MOE_RESERVED_SMS", "0")
     ),
+    # SMs DeepGEMM persistent grids (including DSA paged MQA logits) leave free.
+    # -1 (default): auto-reserve 1 SM on non-last PP stages under
+    # VLLM_V1_PP_DECODE_CADENCE=1 to avoid 2-wave spill against the resident
+    # pp_sampled_tokens NCCL Broadcast CTA. >=0 overrides explicitly.
+    "VLLM_DEEP_GEMM_RESERVED_SMS": lambda: int(
+        os.environ.get("VLLM_DEEP_GEMM_RESERVED_SMS", "-1")
+    ),
     # Whether to use DeepEPLL kernels for NVFP4 quantization and dispatch method
     # only supported on Blackwell GPUs and with
     # https://github.com/deepseek-ai/DeepEP/pull/341
@@ -2216,6 +2224,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_PP_MAX_PENDING_SENDS",
         "VLLM_STEP_EVENT_POOL",
         "VLLM_HUMMING_MOE_RESERVED_SMS",
+        "VLLM_DEEP_GEMM_RESERVED_SMS",
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",
