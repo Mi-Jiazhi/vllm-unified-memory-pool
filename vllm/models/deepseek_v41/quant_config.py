@@ -226,4 +226,10 @@ class DeepseekV4FP8Config(Fp8Config):
                 return Mxfp4MoEMethod(layer.moe_config)
             # expert_dtype == "fp8": fall through to Fp8Config which
             # returns Fp8MoEMethod with block-wise float32 scales.
+        elif isinstance(layer, LinearBase) and prefix.endswith(".wo_a"):
+            # Same as DeepseekV4FP8Config: the checkpoint ships ``wo_a`` as
+            # bf16 and lists a ``wo_a.scale`` that no shard contains, so fp8
+            # block quant would leave ``weight_scale_inv`` at zero and the O
+            # projection would emit non-finite values.
+            return UnquantizedLinearMethod()
         return super().get_quant_method(layer, prefix)
