@@ -1,0 +1,1789 @@
+--- a/vllm/v1/unified_kv/warm_metadata.py
++++ b/vllm/v1/unified_kv/warm_metadata.py
+@@ -119,7 +119,8 @@
+     # Producer APC: ``(group_id, block_id)`` slots whose bytes a completed
+     # conservation writeback replaced on this worker's engine; the scheduler
+     # evicts their stale prefix-cache keys. Union semantics across ranks (any
+-    # rank's report poisons the shared logical slot).
++    # rank's report poisons the shared logical slot); aggregation concatenates,
++    # so slots repeat across ranks and their order is unspecified.
+     swapped_blocks: tuple[tuple[int, int], ...] = ()
+     # A ring overflow means some swapped ids were lost; the scheduler must
+     # then conservatively clear the producer-side prefix cache instead of
+@@ -254,9 +255,7 @@
+             release_ranks=tuple(
+                 tuple(sorted(rank_map[release.identity])) for release in ordered
+             ),
+-            swapped_blocks=tuple(
+-                sorted(set(self.swapped_blocks) | set(other.swapped_blocks))
+-            ),
++            swapped_blocks=self.swapped_blocks + other.swapped_blocks,
+             swapped_ring_overflowed=(
+                 self.swapped_ring_overflowed or other.swapped_ring_overflowed
+             ),
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
+@@ -3207,7 +3207,7 @@
+             if ordinal in group_by_ordinal
+         }
+         unmapped = any(ordinal not in group_by_ordinal for ordinal, _ in slots)
+-        return tuple(sorted(mapped)), unmapped
++        return tuple(mapped), unmapped
+ 
+     def _apply_unified_kv_c4a_permutations(
+         self, specs: dict[str, Any], candidates: dict[str, dict[str, Any]]
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -450,10 +450,12 @@
+             )
+         assert len(block_hashes) >= num_full_blocks
+ 
+-        new_block_hashes = block_hashes[num_cached_blocks:]
++        new_block_hashes = block_hashes[num_cached_blocks:num_full_blocks]
+         new_hashes: list[ExternalBlockHash] | None = (
+             [] if self.enable_kv_cache_events else None
+         )
++        # A key is its block hash followed by this suffix.
++        group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
+         for i, blk in enumerate(new_full_blocks):
+             # Some blocks may be null or masked out when enabling sparse attention
+             # like sliding window attention, or Mamba models with prefix-caching
+@@ -464,16 +466,12 @@
+             num_hash_tokens = (num_cached_blocks + i + 1) * block_size
+ 
+             # Update and added the full block to the cache.
+-            block_hash_with_group_id = make_block_hash_with_group_id(
+-                block_hash, kv_cache_group_id
+-            )
++            block_hash_with_group_id = BlockHashWithGroupId(block_hash + group_suffix)
+             if blk.block_hash is not None:
+                 if blk.block_hash == block_hash_with_group_id:
+                     # Idempotent re-registration for this group: nothing to do.
+                     continue
+-                if get_group_id(blk.block_hash) != get_group_id(
+-                    block_hash_with_group_id
+-                ):
++                if blk.block_hash[-4:] != group_suffix:
+                     # Bundle sibling group: one physical block serves several
+                     # KV cache groups (C4ABundleAllocator), each registering
+                     # its own (hash, group_id) key for the same bytes. Keep
+@@ -800,26 +798,50 @@
+         Returns:
+             True if a live key was evicted.
+         """
++        return bool(self.evict_block_groups_keys(block_id, (group_id,)))
++
++    def evict_block_groups_keys(self, block_id: int, group_ids: Iterable[int]) -> int:
++        """Evict the prefix-cache keys several KV cache groups registered on
++        a block, as :meth:`evict_block_group_keys` would one group at a time.
++
++        Returns:
++            How many of the groups had a live key evicted.
++        """
+         block = self.blocks[block_id]
+-        keys = [
+-            key
+-            for key in (
+-                block.block_hash,
+-                *self.cached_block_hashes_by_block.get(block_id, ()),
+-            )
+-            if key is not None and get_group_id(key) == group_id
+-        ]
+-        live = [
+-            key
+-            for key in keys
+-            if self.cached_block_hash_to_block.contain(key, block_id)
+-        ]
+-        for key in keys:
+-            self._detach_block_key(key, block)
+-        if keys and block.block_hash is None and self.metrics_collector:
++        primary = block.block_hash
++        extras = self.cached_block_hashes_by_block.get(block_id)
++        if primary is None and not extras:
++            return 0
++        # A key ends with its group id as 4 big-endian bytes.
++        suffixes = {group_id.to_bytes(4, "big") for group_id in group_ids}
++        drop_primary = primary is not None and primary[-4:] in suffixes
++        doomed = [key for key in extras if key[-4:] in suffixes] if extras else []
++        if not drop_primary and not doomed:
++            return 0
++        cache = self.cached_block_hash_to_block
++        if drop_primary:
++            assert primary is not None
++            doomed.append(primary)
++        live = [key for key in doomed if cache.pop(key, block_id) is not None]
++        if extras is not None:
++            if len(doomed) - drop_primary == len(extras):
++                del self.cached_block_hashes_by_block[block_id]
++                extras = None
++            else:
++                extras.difference_update(doomed)
++        if drop_primary:
++            block.reset_hash()
++            if extras:
++                promoted = extras.pop()
++                if not extras:
++                    del self.cached_block_hashes_by_block[block_id]
++                block.set_block_hash(promoted)
++            else:
++                self.cached_block_count -= 1
++        if block.block_hash is None and self.metrics_collector:
+             self.metrics_collector.on_block_evicted(block, self.namespace_id)
+         self._emit_block_removed_events(live)
+-        return bool(live)
++        return len({key[-4:] for key in live})
+ 
+     def swap_block_keys(
+         self,
+@@ -854,8 +876,8 @@
+                 and cache.get(key_a) is a
+                 and cache.get(key_b) is b
+             ):
+-                a_primary = a.block_hash == key_a
+-                if a_primary == (b.block_hash == key_b):
++                a_primary = a._block_hash == key_a
++                if a_primary == (b._block_hash == key_b):
+                     cache[key_a] = b
+                     cache[key_b] = a
+                     if a_primary:
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -1,9 +1,11 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import operator
+ import os
+ from abc import ABC, abstractmethod
+ from collections import Counter
+ from collections.abc import Iterable, Sequence
++from itertools import compress
+ from typing import TYPE_CHECKING, NamedTuple
+ 
+ from vllm import envs
+@@ -975,7 +977,7 @@
+         rows = [manager.req_to_blocks[request_id] for manager in managers]
+         reference = rows[0][first_page:end_page]
+         for row in rows[1:]:
+-            if any(a is not b for a, b in zip(row[first_page:end_page], reference)):
++            if any(map(operator.is_not, row[first_page:end_page], reference)):
+                 return None
+         if any(block.is_null or block.ref_cnt != len(managers) for block in reference):
+             return None
+@@ -1040,6 +1042,8 @@
+             ]
+         ] = []
+         row_swaps: list[tuple[list[KVCacheBlock], list[int], list[int]]] = []
++        # Groups of one block size share their page hashes.
++        hashes_by_size: dict[int, list[BlockHash]] = {}
+         for layer_name, manager in zip(plan.swap_a, targets):
+             row = manager.req_to_blocks[request_id]
+             swap_a = plan.swap_a[layer_name].tolist()
+@@ -1048,27 +1052,31 @@
+             num_cached = manager.num_cached_block.get(request_id, 0)
+             if not manager.enable_caching or not num_cached:
+                 continue
+-            block_hashes: BlockHashList = request.block_hashes
+-            if manager.block_size != self.block_pool.hash_block_size:
+-                block_hashes = BlockHashListWithBlockSize(
+-                    request.block_hashes,
+-                    self.block_pool.hash_block_size,
+-                    manager.block_size,
++            block_hashes = hashes_by_size.get(manager.block_size)
++            if block_hashes is None:
++                block_hashes = hashes_by_size[manager.block_size] = (
++                    request.block_hashes
++                    if manager.block_size == self.block_pool.hash_block_size
++                    else BlockHashListWithBlockSize(
++                        request.block_hashes,
++                        self.block_pool.hash_block_size,
++                        manager.block_size,
++                    )[:]
+                 )
+             # A key is its page hash followed by the group id.
+             suffix = make_block_hash_with_group_id(
+                 BlockHash(b""), manager.kv_cache_group_id
+             )
+-            for a, b in zip(swap_a, swap_b):
+-                # A page's key moves with its bytes; the partial tail has none.
+-                key_swaps.append(
+-                    (
+-                        block_hashes[a] + suffix if a < num_cached else None,
+-                        row[a],
+-                        block_hashes[b] + suffix if b < num_cached else None,
+-                        row[b],
+-                    )
++            # A page's key moves with its bytes; the partial tail has none.
++            key_swaps.extend(
++                (
++                    block_hashes[a] + suffix if a < num_cached else None,
++                    row[a],
++                    block_hashes[b] + suffix if b < num_cached else None,
++                    row[b],
+                 )
++                for a, b in zip(swap_a, swap_b)
++            )
+         for row, swap_a, swap_b in row_swaps:
+             for a, b in zip(swap_a, swap_b):
+                 row[a], row[b] = row[b], row[a]
+@@ -1097,18 +1105,44 @@
+     def evict_block_keys(self, slots: Iterable[tuple[int, int]]) -> int:
+         """Evict the key of each overwritten ``(group_id, block_id)`` slot.
+ 
+-        Returns the number of keys evicted.
++        Returns the number of slots that had a live key evicted.
++
++        Raises:
++            IndexError: On a slot outside every pool, after evicting the slots
++                before it.
+         """
+-        evicted = 0
++        pools = [manager.block_pool for manager in self.single_type_managers]
++        num_groups = len(pools)
++        num_blocks = [len(pool.blocks) for pool in pools]
++        # Bundle groups share one pool, so their slots on a block are evicted
++        # in one pass over its keys.
++        groups_by_pool: dict[int, tuple[BlockPool, dict[int, list[int]]]] = {}
++        for pool in pools:
++            groups_by_pool.setdefault(id(pool), (pool, {}))
++        groups_by_block = [groups_by_pool[id(pool)][1] for pool in pools]
++        error: IndexError | None = None
+         for group_id, block_id in slots:
+-            if not 0 <= group_id < len(self.single_type_managers):
+-                raise IndexError(f"unknown KV cache group {group_id}")
+-            pool = self.single_type_managers[group_id].block_pool
+-            if not 0 <= block_id < len(pool.blocks):
+-                raise IndexError(
++            if not 0 <= group_id < num_groups:
++                error = IndexError(f"unknown KV cache group {group_id}")
++                break
++            if not 0 <= block_id < num_blocks[group_id]:
++                error = IndexError(
+                     f"block {block_id} is outside KV cache group {group_id}'s pool"
+                 )
+-            evicted += pool.evict_block_group_keys(block_id, group_id)
++                break
++            block_groups = groups_by_block[group_id]
++            group_ids = block_groups.get(block_id)
++            if group_ids is None:
++                block_groups[block_id] = [group_id]
++            else:
++                group_ids.append(group_id)
++        evicted = 0
++        for pool, block_groups in groups_by_pool.values():
++            evict = pool.evict_block_groups_keys
++            for block_id, group_ids in block_groups.items():
++                evicted += evict(block_id, group_ids)
++        if error is not None:
++            raise error
+         return evicted
+ 
+     def restore_block_keys(self, request: Request, group_ids: Sequence[int]) -> int:
+@@ -1134,14 +1168,18 @@
+                     request.block_hashes, pool.hash_block_size, manager.block_size
+                 )
+             )
++            # A key is its page hash followed by the group id.
++            suffix = make_block_hash_with_group_id(BlockHash(b""), group_id)
++            contain = pool.cached_block_hash_to_block.contain
+             mask = [
+                 not block.is_null
+                 and block.block_id > 0
+-                and not pool.cached_block_hash_to_block.contain(
+-                    make_block_hash_with_group_id(hashes[page], group_id),
+-                    block.block_id,
++                and not contain(
++                    BlockHashWithGroupId(page_hash + suffix), block.block_id
++                )
++                for block, page_hash in zip(
++                    blocks[:num_full], hashes[:num_full], strict=True
+                 )
+-                for page, block in enumerate(blocks[:num_full])
+             ]
+             if any(mask):
+                 pool.cache_full_blocks(
+@@ -1199,46 +1237,63 @@
+                 for block in manager.req_to_blocks.get(co_owner.request_id, ())
+                 if not block.is_null
+             )
++        export_pins = self._export_pins
++        # Nothing below changes a reference count, so stability is per block.
++        stability: dict[int, bool] = {}
+ 
+         def stable(block: KVCacheBlock) -> bool:
+-            return not block.is_null and block.ref_cnt == (
+-                own[id(block)] + self._export_pins[id(block)]
+-            )
++            block_key = id(block)
++            known = stability.get(block_key)
++            if known is None:
++                known = stability[block_key] = not block.is_null and (
++                    block.ref_cnt
++                    == own.get(block_key, 0) + export_pins.get(block_key, 0)
++                )
++            return known
+ 
+         chosen: dict[int, tuple[BlockPool, KVCacheBlock]] = {}
+         block_ids: list[list[int]] = []
+         relocated = 0
++        # Groups of one block size share their page hashes.
++        hashes_by_size: dict[tuple[int, int], list[BlockHash]] = {}
+         for group_id, (manager, row, mask) in enumerate(
+             zip(self.single_type_managers, rows, page_masks, strict=True)
+         ):
+             pool = manager.block_pool
+             num_pages = num_tokens // manager.block_size
+-            hashes = (
+-                request.block_hashes
+-                if manager.block_size == pool.hash_block_size
+-                else BlockHashListWithBlockSize(
+-                    request.block_hashes, pool.hash_block_size, manager.block_size
++            size_key = (manager.block_size, pool.hash_block_size)
++            hashes = hashes_by_size.get(size_key)
++            if hashes is None:
++                hashes = hashes_by_size[size_key] = (
++                    request.block_hashes
++                    if manager.block_size == pool.hash_block_size
++                    else BlockHashListWithBlockSize(
++                        request.block_hashes, pool.hash_block_size, manager.block_size
++                    )[:]
+                 )
+-            )
+             if len(hashes) < num_pages and not allow_missing:
+                 raise ValueError("incomplete_hash_chain")
+             ids = [0] * num_pages
+-            for page in range(min(num_pages, len(hashes))):
+-                if mask is not None and not mask[page]:
+-                    continue
+-                key = make_block_hash_with_group_id(hashes[page], group_id)
+-                block = row[page] if page < len(row) else None
++            num_selectable = min(num_pages, len(hashes))
++            pages: Iterable[int] = range(num_selectable)
++            if mask is not None:
++                pages = compress(range(min(num_selectable, len(mask))), mask)
++            # A key is its page hash followed by the group id.
++            suffix = make_block_hash_with_group_id(BlockHash(b""), group_id)
++            cache = pool.cached_block_hash_to_block
++            num_row = len(row)
++            for page in pages:
++                key = BlockHashWithGroupId(hashes[page] + suffix)
++                block = row[page] if page < num_row else None
+                 if not (
+                     block is not None
+                     and stable(block)
+-                    and pool.cached_block_hash_to_block.contain(key, block.block_id)
++                    and cache.contain(key, block.block_id)
+                 ):
+                     block = next(
+                         (
+                             candidate
+-                            for candidate in (
+-                                pool.cached_block_hash_to_block.get_all_blocks(key)
+-                            )
++                            for candidate in cache.get_all_blocks(key)
+                             if stable(candidate)
+                         ),
+                         None,
+@@ -1249,7 +1304,10 @@
+                         raise ValueError(f"unpinnable_page:group={group_id}")
+                     relocated += 1
+                 ids[page] = block.block_id
+-                chosen.setdefault(id(block), (pool, block))
++                if id(block) not in chosen:
++                    chosen[id(block)] = (pool, block)
++            if mask is not None and len(mask) < num_selectable:
++                raise IndexError(f"page mask of group {group_id} is too short")
+             block_ids.append(ids)
+         pins = list(chosen.values())
+         for pool, block in pins:
+--- a/vllm/v1/core/kv_cache_utils.py
++++ b/vllm/v1/core/kv_cache_utils.py
+@@ -2801,6 +2801,12 @@
+ 
+         if isinstance(idx, slice):
+             start, stop, step = idx.indices(len(self))
++            scale = self.scale_factor
++            if step > 0 and isinstance(self.block_hashes, list):
++                # The target blocks' last fine hashes form one strided slice.
++                return self.block_hashes[
++                    (start + 1) * scale - 1 : stop * scale : step * scale
++                ]
+             return [self._get_value_at(i) for i in range(start, stop, step)]
+ 
+         raise TypeError(f"Invalid index type: {type(idx)!r}")
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/scheduler.py
+@@ -9,6 +9,7 @@
+ import uuid
+ from collections.abc import Sequence
+ from dataclasses import dataclass
++from itertools import compress
+ from typing import TYPE_CHECKING, Any
+ 
+ from vllm.config import VllmConfig
+@@ -105,17 +106,33 @@
+     for group_id, (wanted, strict, ids) in enumerate(
+         zip(wanted_masks, strict_masks, block_ids, strict=True)
+     ):
+-        resolved = [block_id != 0 for block_id in ids]
+-        selected = wanted if wanted is not None else [True] * len(resolved)
+-        required = strict if strict is not None else [True] * len(resolved)
+-        lost = sum(s and not r for s, r in zip(required, resolved, strict=True))
++        num_pages = len(ids)
++        if (wanted is not None and len(wanted) != num_pages) or (
++            strict is not None and len(strict) != num_pages
++        ):
++            raise ValueError(f"export masks of group {group_id} do not match its pages")
++        unresolved = ids.count(0)
++        if not unresolved:
++            page_masks.append(None if wanted is None else [True] * num_pages)
++            continue
++        wanted_lost = (
++            unresolved if wanted is None else list(compress(ids, wanted)).count(0)
++        )
++        if strict is None:
++            lost = unresolved
++            wanted_strict_lost = wanted_lost
++        else:
++            lost = list(compress(ids, strict)).count(0)
++            if wanted is None:
++                wanted_strict_lost = lost
++            else:
++                strict_ids = compress(ids, strict)
++                strict_wanted = compress(wanted, strict)
++                wanted_strict_lost = list(compress(strict_ids, strict_wanted)).count(0)
+         if lost:
+             missing[group_id] = lost
+-        dropped += sum(
+-            w and not s and not r
+-            for w, s, r in zip(selected, required, resolved, strict=True)
+-        )
+-        page_masks.append(None if wanted is None and all(resolved) else resolved)
++        dropped += wanted_lost - wanted_strict_lost
++        page_masks.append(list(map(bool, ids)))
+     return not missing, tuple(page_masks), dropped, missing
+ 
+ 
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/coordinator.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/coordinator.py
+@@ -3,6 +3,7 @@
+ """External-store cache-hit coordinator for MooncakeStoreConnector."""
+ 
+ import dataclasses
++import operator
+ from collections.abc import Sequence
+ from typing import TYPE_CHECKING, cast
+ 
+@@ -270,13 +271,21 @@
+             if mask is None:
+                 out.append(None)
+                 continue
++            # A group that retains sparse tails keeps a sparse replay mask.
++            assert replay_mask is not None
+             spec = _unwrap_spec(self.kv_cache_groups[g_idx].kv_cache_spec)
+-            first_kept = keep_from // spec.block_size
++            num_pages = min(len(mask), len(replay_mask))
++            first_kept = min(keep_from // spec.block_size, num_pages)
++            # Below first_kept only the replay tail; from it, any kept tail.
+             out.append(
+-                [
+-                    r or (m and i >= first_kept)
+-                    for i, (m, r) in enumerate(zip(mask, replay_mask))
+-                ]
++                replay_mask[:first_kept]
++                + list(
++                    map(
++                        operator.or_,
++                        replay_mask[first_kept:num_pages],
++                        mask[first_kept:num_pages],
++                    )
++                )
+             )
+         return tuple(out)
+ 
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -2396,9 +2396,14 @@
+             if need >= per_segment:
+                 # Every block is reachable; cache them all.
+                 return None
+-            for i in range(start_block, end_block):
+-                if i >= shift and (i - shift) % per_segment >= per_segment - need:
+-                    mask[i - start_block] = True
++            # Block i is a tail iff i >= shift and i - shift is among the last
++            # ``need`` blocks of its segment.
++            first_segment = max(start_block - shift, 0) // per_segment * per_segment
++            for segment_start in range(first_segment + shift, end_block, per_segment):
++                lo = max(segment_start + per_segment - need, start_block)
++                hi = min(segment_start + per_segment, end_block)
++                if lo < hi:
++                    mask[lo - start_block : hi - start_block] = [True] * (hi - lo)
+ 
+         # (2) Replay-boundary tails. ``get_computed_blocks`` caps hits at
+         # ``num_prompt - 1`` (to recompute the last token's logits), so an exact
+diff --git a/tests/v1/unified_kv/test_swapped_block_ring.py b/tests/v1/unified_kv/test_swapped_block_ring.py
+index a248fc70dd..2992d0a2b8 100644
+--- a/tests/v1/unified_kv/test_swapped_block_ring.py
++++ b/tests/v1/unified_kv/test_swapped_block_ring.py
+@@ -253,9 +253,8 @@ def test_worker_maps_ring_ordinals_to_kv_cache_groups():
+     map_slots = NixlBaseConnectorWorker._swapped_slot_groups
+ 
+     assert map_slots(worker, negotiator, ()) == ((), False)
+-    assert map_slots(worker, negotiator, ((1, 9), (0, 9), (1, 9))) == (
+-        ((1, 9), (2, 9)),
+-        False,
+-    )
++    mapped, unmapped = map_slots(worker, negotiator, ((1, 9), (0, 9), (1, 9)))
++    assert sorted(mapped) == [(1, 9), (2, 9)]
++    assert unmapped is False
+     # An ordinal the layout does not know cannot be evicted precisely.
+     assert map_slots(worker, negotiator, ((0, 3), (5, 3))) == (((1, 3),), True)
+diff --git a/tests/v1/unified_kv/test_warm_metadata.py b/tests/v1/unified_kv/test_warm_metadata.py
+index 533be3b762..d0fccd51a7 100644
+--- a/tests/v1/unified_kv/test_warm_metadata.py
++++ b/tests/v1/unified_kv/test_warm_metadata.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import random
+ from types import SimpleNamespace
+ 
+ import pytest
+@@ -204,7 +205,7 @@ def test_swapped_blocks_union_and_overflow_across_ranks():
+ 
+     merged = first.aggregate(second)
+ 
+-    assert merged.swapped_blocks == ((1, 5), (1, 9), (2, 9))
++    assert set(merged.swapped_blocks) == {(1, 5), (1, 9), (2, 9)}
+     assert merged.swapped_ring_overflowed is True
+     # Defaults stay inert for workers that never enabled producer APC.
+     plain = UnifiedKVWarmPageWorkerMetadata.from_candidates({})
+@@ -213,6 +214,55 @@ def test_swapped_blocks_union_and_overflow_across_ranks():
+     assert first.aggregate(plain).swapped_ring_overflowed is False
+ 
+ 
++@pytest.mark.parametrize("seed", range(5))
++def test_swapped_blocks_merge_order_does_not_change_the_slot_set(seed):
++    """Any merge tree over the ranks yields the same slot set and other fields."""
++    rng = random.Random(seed)
++    num_ranks = 8
++    shared = [(rng.randrange(48), rng.randrange(4096)) for _ in range(300)]
++    metas = []
++    for rank in range(num_ranks):
++        slots = rng.sample(shared, 200) + [
++            (rng.randrange(48), rng.randrange(4096)) for _ in range(50)
++        ]
++        slots += rng.sample(slots, 20)
++        metas.append(
++            UnifiedKVWarmPageWorkerMetadata.from_candidates(
++                {},
++                releases=(_warm_release(rank=0),) if rank % 2 else (),
++                worker_ranks=(rank,),
++                expected_workers=num_ranks,
++                swapped_blocks=tuple(slots),
++                swapped_ring_overflowed=rank == 5 and seed % 2 == 0,
++            )
++        )
++
++    def merge_tree(items):
++        items = list(items)
++        while len(items) > 1:
++            i = rng.randrange(len(items) - 1)
++            items[i : i + 2] = [items[i].aggregate(items[i + 1])]
++        return items[0]
++
++    reference = metas[0]
++    for meta in metas[1:]:
++        reference = reference.aggregate(meta)
++    expected = set().union(*(meta.swapped_blocks for meta in metas))
++    assert set(reference.swapped_blocks) == expected
++    assert len(reference.swapped_blocks) == sum(len(m.swapped_blocks) for m in metas)
++    for _ in range(5):
++        order = metas[:]
++        rng.shuffle(order)
++        merged = merge_tree(order)
++        assert set(merged.swapped_blocks) == expected
++        assert merged.swapped_ring_overflowed is reference.swapped_ring_overflowed
++        assert merged.releases == reference.releases
++        assert merged.release_ranks == reference.release_ranks
++        assert merged.worker_ranks == reference.worker_ranks == tuple(range(8))
++        assert merged.candidates == reference.candidates == {}
++        assert merged.archive_events == reference.archive_events == ()
++
++
+ def _warm_release(*, rank: int) -> UnifiedKVWarmRelease:
+     return UnifiedKVWarmRelease(
+         request_id="req",
+--- /dev/null
++++ b/tests/v1/core/test_prefix_key_equivalence.py
+@@ -0,0 +1,721 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Batched prefix-cache key paths against their per-slot originals.
++
++Each test builds the same pool state twice, runs the original algorithm
++(copied here) on one copy and the production code on the other, and compares
++which keys sit on which blocks. Which key of a block is its primary is not
++compared: promoting an extra key pops an arbitrary set member either way.
++"""
++
++import random
++from collections import Counter
++from types import SimpleNamespace
++
++import pytest
++
++from vllm.v1.core.block_pool import BlockPool
++from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
++from vllm.v1.core.kv_cache_utils import (
++    BlockHash,
++    BlockHashListWithBlockSize,
++    get_group_id,
++    make_block_hash_with_group_id,
++)
++from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
++from vllm.v1.kv_cache_interface import SlidingWindowSpec
++
++pytestmark = pytest.mark.cpu_test
++
++NUM_BLOCKS = 96
++BUNDLE_GROUPS = tuple(range(15))
++NAMESPACE_GROUPS = (15, 16)
++NUM_GROUPS = len(BUNDLE_GROUPS) + len(NAMESPACE_GROUPS)
++
++
++class _Metrics:
++    def __init__(self) -> None:
++        self.evicted: list[tuple[int, int]] = []
++
++    def on_block_evicted(self, block, namespace_id) -> None:
++        self.evicted.append(
++            (-1 if namespace_id is None else namespace_id, block.block_id)
++        )
++
++
++def _hash(rng: random.Random, space: int) -> BlockHash:
++    return BlockHash(rng.randrange(space).to_bytes(32, "big"))
++
++
++def _build(seed: int):
++    """Bundle groups share the root pool's blocks; two groups own namespaces.
++
++    Every block carries keys of a random subset of its groups, some groups
++    two keys (a partial and a full entry), and hashes repeat across blocks
++    so a key can map to several blocks.
++    """
++    rng = random.Random(seed)
++    metrics = _Metrics()
++    root = BlockPool(
++        NUM_BLOCKS,
++        enable_caching=True,
++        hash_block_size=16,
++        enable_kv_cache_events=True,
++        metrics_collector=metrics,
++    )
++    pools = {group_id: root for group_id in BUNDLE_GROUPS}
++    for group_id in NAMESPACE_GROUPS:
++        pools[group_id] = root.get_or_create_namespace(group_id, enable_caching=True)
++    for pool in {id(p): p for p in pools.values()}.values():
++        groups = [g for g, p in pools.items() if p is pool]
++        for block in pool.blocks[1:]:
++            if rng.random() < 0.3:
++                continue
++            for group_id in rng.sample(groups, rng.randint(1, len(groups))):
++                for _ in range(2 if rng.random() < 0.1 else 1):
++                    key = make_block_hash_with_group_id(_hash(rng, 40), group_id)
++                    pool._insert_block_hash(key, block, num_tokens=16)
++    root.take_events()
++    coordinator = SimpleNamespace(
++        single_type_managers=[
++            SimpleNamespace(block_pool=pools[g]) for g in range(NUM_GROUPS)
++        ]
++    )
++    return coordinator, pools, metrics
++
++
++def _snapshot(pools):
++    state = []
++    for pool in {id(p): p for p in pools.values()}.values():
++        mapping = {}
++        for key, blocks in pool.cached_block_hash_to_block._cache.items():
++            ids = (
++                [blocks.block_id]
++                if not isinstance(blocks, dict)
++                else [b.block_id for b in blocks.values()]
++            )
++            assert ids
++            mapping[key] = sorted(ids)
++        keys_by_block = {}
++        for block in pool.blocks:
++            extras = pool.cached_block_hashes_by_block.get(block.block_id, set())
++            assert block.block_hash is not None or not extras
++            assert block.block_hash not in extras
++            keys = set(extras)
++            if block.block_hash is not None:
++                keys.add(block.block_hash)
++            if keys:
++                keys_by_block[block.block_id] = frozenset(keys)
++                for key in keys:
++                    assert block.block_id in mapping[key]
++        assert pool.cached_block_count == len(keys_by_block)
++        state.append((pool.namespace_id, mapping, keys_by_block))
++    return state
++
++
++def _events(pool):
++    return Counter(
++        (event.group_idx, event.block_hashes[0]) for event in pool.take_events()
++    )
++
++
++def _evict_slot_reference(pool: BlockPool, block_id: int, group_id: int) -> bool:
++    block = pool.blocks[block_id]
++    keys = [
++        key
++        for key in (
++            block.block_hash,
++            *pool.cached_block_hashes_by_block.get(block_id, ()),
++        )
++        if key is not None and get_group_id(key) == group_id
++    ]
++    live = [
++        key for key in keys if pool.cached_block_hash_to_block.contain(key, block_id)
++    ]
++    for key in keys:
++        pool._detach_block_key(key, block)
++    if keys and block.block_hash is None and pool.metrics_collector:
++        pool.metrics_collector.on_block_evicted(block, pool.namespace_id)
++    pool._emit_block_removed_events(live)
++    return bool(live)
++
++
++def _evict_block_keys_reference(coordinator, slots) -> int:
++    evicted = 0
++    for group_id, block_id in slots:
++        if not 0 <= group_id < len(coordinator.single_type_managers):
++            raise IndexError(f"unknown KV cache group {group_id}")
++        pool = coordinator.single_type_managers[group_id].block_pool
++        if not 0 <= block_id < len(pool.blocks):
++            raise IndexError(
++                f"block {block_id} is outside KV cache group {group_id}'s pool"
++            )
++        evicted += _evict_slot_reference(pool, block_id, group_id)
++    return evicted
++
++
++def _random_slots(rng: random.Random, count: int) -> list[tuple[int, int]]:
++    slots = []
++    while len(slots) < count:
++        block_id = rng.randrange(NUM_BLOCKS)
++        if rng.random() < 0.5:
++            # A whole bundle write-back: every bundle group's slot of a block.
++            slots.extend((g, block_id) for g in BUNDLE_GROUPS)
++        else:
++            slots.append((rng.randrange(NUM_GROUPS), block_id))
++    slots += rng.sample(slots, len(slots) // 10)
++    rng.shuffle(slots)
++    return slots
++
++
++@pytest.mark.parametrize("as_set", [False, True])
++@pytest.mark.parametrize("seed", range(8))
++def test_batched_slot_eviction_matches_per_slot(seed, as_set):
++    rng = random.Random(1000 + seed)
++    slots = _random_slots(rng, rng.choice([1, 20, 400, 1500]))
++    if as_set:
++        slots = set(slots)
++    ref_coord, ref_pools, ref_metrics = _build(seed)
++    new_coord, new_pools, new_metrics = _build(seed)
++    assert _snapshot(ref_pools) == _snapshot(new_pools)
++
++    expected = _evict_block_keys_reference(ref_coord, slots)
++    actual = KVCacheCoordinator.evict_block_keys(new_coord, slots)
++
++    assert actual == expected
++    assert _snapshot(new_pools) == _snapshot(ref_pools)
++    assert sorted(new_metrics.evicted) == sorted(ref_metrics.evicted)
++    assert len(set(new_metrics.evicted)) == len(new_metrics.evicted)
++    assert _events(new_pools[0]) == _events(ref_pools[0])
++
++
++@pytest.mark.parametrize(
++    "bad", [(NUM_GROUPS, 3), (-1, 3), (0, NUM_BLOCKS), (15, -1), (16, NUM_BLOCKS)]
++)
++def test_batched_slot_eviction_stops_at_the_same_invalid_slot(bad):
++    rng = random.Random(7)
++    slots = _random_slots(rng, 200)
++    slots.insert(len(slots) // 2, bad)
++    ref_coord, ref_pools, ref_metrics = _build(3)
++    new_coord, new_pools, new_metrics = _build(3)
++
++    with pytest.raises(IndexError) as ref_error:
++        _evict_block_keys_reference(ref_coord, slots)
++    with pytest.raises(IndexError) as new_error:
++        KVCacheCoordinator.evict_block_keys(new_coord, slots)
++
++    assert str(new_error.value) == str(ref_error.value)
++    assert _snapshot(new_pools) == _snapshot(ref_pools)
++    assert sorted(new_metrics.evicted) == sorted(ref_metrics.evicted)
++
++
++def test_group_eviction_of_a_keyless_block_is_a_no_op():
++    _, pools, metrics = _build(0)
++    root = pools[0]
++    block = next(b for b in root.blocks[1:] if b.block_hash is None)
++    before = _snapshot(pools)
++
++    assert root.evict_block_groups_keys(block.block_id, BUNDLE_GROUPS) == 0
++    assert not root.evict_block_group_keys(block.block_id, 0)
++    assert _snapshot(pools) == before
++    assert metrics.evicted == []
++    assert root.take_events() == []
++
++
++@pytest.mark.parametrize("backing", [list, tuple])
++@pytest.mark.parametrize("scale", [1, 2, 3, 16])
++def test_coarse_hash_slices_match_per_index_lookup(scale, backing):
++    hashes = backing(BlockHash(i.to_bytes(2, "big")) for i in range(50))
++    coarse = BlockHashListWithBlockSize(hashes, 4, 4 * scale)
++    n = len(coarse)
++    bounds = [None, -60, -3, -1, 0, 1, 2, n - 1, n, n + 5]
++    for start in bounds:
++        for stop in bounds:
++            for step in (None, 1, 2, 3, -1, -2):
++                indices = range(*slice(start, stop, step).indices(n))
++                assert coarse[start:stop:step] == [coarse[i] for i in indices]
++
++
++def _coarse(hashes, scale):
++    return [hashes[(i + 1) * scale - 1] for i in range(len(hashes) // scale)]
++
++
++def _cache_full_blocks_reference(
++    pool, request, blocks, num_cached, num_full, block_size, group_id, block_mask=None
++):
++    """``BlockPool.cache_full_blocks`` before K3, without quota and events."""
++    if num_cached >= num_full:
++        return
++    new_full_blocks = blocks[num_cached:num_full]
++    assert block_mask is None or len(block_mask) == len(new_full_blocks)
++    block_hashes = _coarse(request.block_hashes, block_size // pool.hash_block_size)
++    new_block_hashes = block_hashes[num_cached:]
++    for i, blk in enumerate(new_full_blocks):
++        if blk.is_null or (block_mask is not None and not block_mask[i]):
++            continue
++        num_hash_tokens = (num_cached + i + 1) * block_size
++        key = make_block_hash_with_group_id(new_block_hashes[i], group_id)
++        if blk.block_hash is not None:
++            if blk.block_hash == key:
++                continue
++            if get_group_id(blk.block_hash) == get_group_id(key):
++                assert (
++                    blk.block_hash_num_tokens is not None
++                    and blk.block_hash_num_tokens < num_hash_tokens
++                )
++                pool._remove_cached_block_hashes(blk)
++        pool._insert_block_hash(key, blk, num_tokens=num_hash_tokens)
++
++
++CACHE_BLOCK = 64
++CACHE_GROUPS = tuple(range(6))
++CACHE_POOL_BLOCKS = 128
++
++
++def _cache_scenario(seed: int):
++    """A table shared by bundle groups plus a 16-token group's own table."""
++    rng = random.Random(seed)
++    pool = BlockPool(CACHE_POOL_BLOCKS, enable_caching=True, hash_block_size=16)
++    request = SimpleNamespace(
++        request_id="req",
++        block_hashes=[_hash(rng, 1 << 30) for _ in range(4 * 20)],
++        num_prompt_tokens=20 * CACHE_BLOCK,
++    )
++    bundle = pool.get_new_blocks(20)
++    for page in rng.sample(range(20), 4):
++        bundle[page] = pool.null_block
++    fine = pool.get_new_blocks(80)
++    return rng, pool, request, bundle, fine
++
++
++@pytest.mark.parametrize("seed", range(6))
++def test_cache_full_blocks_matches_original_registration(seed):
++    ops = []
++    rng = random.Random(seed)
++    for _ in range(40):
++        kind = rng.random()
++        group_id = rng.choice(CACHE_GROUPS)
++        if kind < 0.3:
++            # A partial entry, later promoted by the same group's full one.
++            ops.append(("partial", group_id, rng.randrange(20), rng.randint(1, 3)))
++        elif kind < 0.85:
++            start = rng.randrange(20)
++            end = rng.randint(start, 20)
++            mask = (
++                [rng.random() < 0.7 for _ in range(end - start)]
++                if rng.random() < 0.3
++                else None
++            )
++            ops.append(("full", group_id, start, end, mask))
++        else:
++            start = rng.randrange(80)
++            ops.append(("fine", rng.randint(start, 80), start))
++
++    states = []
++    for impl in ("reference", "new"):
++        _, pool, request, bundle, fine = _cache_scenario(seed)
++        trace = []
++        for op in ops:
++            if op[0] == "partial":
++                _, group_id, page, quarter = op
++                pool.cache_partial_block(
++                    request,
++                    bundle[page],
++                    page * CACHE_BLOCK + 16 * quarter,
++                    group_id,
++                    CACHE_BLOCK,
++                )
++            elif op[0] == "full":
++                _, group_id, start, end, mask = op
++                args = (request, bundle, start, end, CACHE_BLOCK, group_id, mask)
++                if impl == "reference":
++                    _cache_full_blocks_reference(pool, *args)
++                else:
++                    pool.cache_full_blocks(*args)
++            else:
++                _, end, start = op
++                args = (request, fine, start, end, 16, 7)
++                if impl == "reference":
++                    _cache_full_blocks_reference(pool, *args)
++                else:
++                    pool.cache_full_blocks(*args)
++            trace.append(_snapshot({0: pool}))
++        states.append(trace)
++    assert states[0] == states[1]
++
++
++def _restore_block_keys_reference(coordinator, request, group_ids) -> int:
++    restored = 0
++    for group_id in group_ids:
++        manager = coordinator.single_type_managers[group_id]
++        pool = manager.block_pool
++        blocks = manager.req_to_blocks.get(request.request_id, [])
++        num_full = min(len(blocks), request.num_prompt_tokens // manager.block_size)
++        if num_full == 0:
++            continue
++        hashes = (
++            request.block_hashes
++            if manager.block_size == pool.hash_block_size
++            else BlockHashListWithBlockSize(
++                request.block_hashes, pool.hash_block_size, manager.block_size
++            )
++        )
++        mask = [
++            not block.is_null
++            and block.block_id > 0
++            and not pool.cached_block_hash_to_block.contain(
++                make_block_hash_with_group_id(hashes[page], group_id),
++                block.block_id,
++            )
++            for page, block in enumerate(blocks[:num_full])
++        ]
++        if any(mask):
++            pool.cache_full_blocks(
++                request, blocks, 0, num_full, manager.block_size, group_id, mask
++            )
++            restored += sum(mask)
++    return restored
++
++
++@pytest.mark.parametrize("seed", range(6))
++def test_restore_block_keys_matches_original(seed):
++    results = []
++    for impl in ("reference", "new"):
++        rng, pool, request, bundle, fine = _cache_scenario(seed)
++        for group_id in CACHE_GROUPS:
++            pool.cache_full_blocks(request, bundle, 0, 20, CACHE_BLOCK, group_id)
++        pool.cache_full_blocks(request, fine, 0, 80, 16, 7)
++        slots = [(g, rng.randrange(1, CACHE_POOL_BLOCKS)) for g in (*CACHE_GROUPS, 7)]
++        slots += [(rng.choice(CACHE_GROUPS), b.block_id) for b in rng.sample(bundle, 8)]
++        slots += [(7, b.block_id) for b in rng.sample(fine, 20)]
++        managers = [
++            SimpleNamespace(
++                block_pool=pool,
++                req_to_blocks={"req": fine if g == 7 else bundle},
++                block_size=16 if g == 7 else CACHE_BLOCK,
++            )
++            for g in range(8)
++        ]
++        coordinator = SimpleNamespace(single_type_managers=managers)
++        KVCacheCoordinator.evict_block_keys(coordinator, slots)
++        group_ids = sorted({7, *rng.sample(range(7), rng.randint(1, 7))})
++        if impl == "reference":
++            restored = _restore_block_keys_reference(coordinator, request, group_ids)
++        else:
++            restored = KVCacheCoordinator.restore_block_keys(
++                coordinator, request, group_ids
++            )
++        results.append((restored, _snapshot({0: pool})))
++    assert results[0] == results[1]
++    assert results[0][0] > 0
++
++
++def _pin_export_blocks_reference(
++    self, request, num_tokens, page_masks, allow_missing=False, co_owner=None
++):
++    """``KVCacheCoordinator.pin_export_blocks`` before K4."""
++    rows = [
++        manager.req_to_blocks.get(request.request_id, [])
++        for manager in self.single_type_managers
++    ]
++    if not any(rows):
++        raise ValueError("request_released")
++    own = Counter(id(block) for row in rows for block in row if not block.is_null)
++    if co_owner is not None:
++        own.update(
++            id(block)
++            for manager in self.single_type_managers
++            for block in manager.req_to_blocks.get(co_owner.request_id, ())
++            if not block.is_null
++        )
++
++    def stable(block):
++        return not block.is_null and block.ref_cnt == (
++            own[id(block)] + self._export_pins[id(block)]
++        )
++
++    chosen = {}
++    block_ids = []
++    relocated = 0
++    for group_id, (manager, row, mask) in enumerate(
++        zip(self.single_type_managers, rows, page_masks, strict=True)
++    ):
++        pool = manager.block_pool
++        num_pages = num_tokens // manager.block_size
++        hashes = (
++            request.block_hashes
++            if manager.block_size == pool.hash_block_size
++            else BlockHashListWithBlockSize(
++                request.block_hashes, pool.hash_block_size, manager.block_size
++            )
++        )
++        if len(hashes) < num_pages and not allow_missing:
++            raise ValueError("incomplete_hash_chain")
++        ids = [0] * num_pages
++        for page in range(min(num_pages, len(hashes))):
++            if mask is not None and not mask[page]:
++                continue
++            key = make_block_hash_with_group_id(hashes[page], group_id)
++            block = row[page] if page < len(row) else None
++            if not (
++                block is not None
++                and stable(block)
++                and pool.cached_block_hash_to_block.contain(key, block.block_id)
++            ):
++                block = next(
++                    (
++                        candidate
++                        for candidate in pool.cached_block_hash_to_block.get_all_blocks(
++                            key
++                        )
++                        if stable(candidate)
++                    ),
++                    None,
++                )
++                if block is None:
++                    if allow_missing:
++                        continue
++                    raise ValueError(f"unpinnable_page:group={group_id}")
++                relocated += 1
++            ids[page] = block.block_id
++            chosen.setdefault(id(block), (pool, block))
++        block_ids.append(ids)
++    pins = list(chosen.values())
++    for pool, block in pins:
++        pool.touch([block])
++        self._export_pins[id(block)] += 1
++    return tuple(block_ids), pins, relocated
++
++
++# (block size, pool): six bundle groups share the root pool's blocks.
++PIN_GROUPS = [(64, None)] * 6 + [(16, 6), (32, 7)]
++PIN_POOL_BLOCKS = 256
++
++
++def _pin_scenario(seed: int):
++    """A finished request's tables with every hazard pin_export_blocks handles:
++    null pages, blocks another request or an export also holds, keys evicted
++    from the request's block but alive on a copy (free, or held elsewhere),
++    a co-owner whose references count as the request's own. Every third
++    scenario has only the hazards a co-owner or a free copy resolves."""
++    rng = random.Random(seed)
++    mild = seed % 3 == 0
++    root = BlockPool(PIN_POOL_BLOCKS, enable_caching=True, hash_block_size=16)
++    pools = [
++        root if ns is None else root.get_or_create_namespace(ns, enable_caching=True)
++        for _, ns in PIN_GROUPS
++    ]
++    hashes = [_hash(rng, 1 << 30) for _ in range(80)]
++    request = SimpleNamespace(request_id="req", block_hashes=hashes)
++    co_owner = SimpleNamespace(request_id="co", block_hashes=hashes)
++    bundle = root.get_new_blocks(20)
++    for block in bundle:
++        block.ref_cnt = 6
++    rows = [
++        list(bundle) if ns is None else pool.get_new_blocks(1280 // size)
++        for (size, ns), pool in zip(PIN_GROUPS, pools)
++    ]
++    for group_id, ((size, _), pool, row) in enumerate(zip(PIN_GROUPS, pools, rows)):
++        pool.cache_full_blocks(request, row, 0, len(row), size, group_id)
++    held = {id(p): p.get_new_blocks(30) for p in pools}
++    co_rows: list[list] = [[] for _ in PIN_GROUPS]
++    export_pins: Counter = Counter()
++    for group_id, ((size, _), pool, row) in enumerate(zip(PIN_GROUPS, pools, rows)):
++        for page in rng.sample(range(len(row)), 0 if mild else len(row) // 8):
++            if not row[page].is_null:
++                pool.free_blocks([row[page]])
++                row[page] = pool.null_block
++        live = [p for p, b in enumerate(row) if not b.is_null]
++        for page in rng.sample(live, 0 if mild else len(live) // 6):
++            row[page].ref_cnt += 1  # held by another request
++        for page in rng.sample(live, len(live) // 6):
++            row[page].ref_cnt += 1  # held by an export
++            export_pins[id(row[page])] += 1
++        for page in rng.sample(live, len(live) // 6):
++            co_rows[group_id].append(row[page])
++            row[page].ref_cnt += 1  # held by the co-owner
++        free = [b for b in pool.free_block_queue.get_all_free_blocks() if not b.is_null]
++        for page in rng.sample(range(len(row)), len(row) // 4):
++            # The page's key lives (also) on a copy outside the table.
++            key = make_block_hash_with_group_id(
++                hashes[(page + 1) * (size // 16) - 1], group_id
++            )
++            copy = rng.choice(free if mild or rng.random() < 0.5 else held[id(pool)])
++            pool._insert_block_hash(key, copy, num_tokens=size)
++            block = row[page]
++            if (
++                rng.random() < 0.5
++                and not block.is_null
++                and pool.cached_block_hash_to_block.contain(key, block.block_id)
++            ):
++                pool._detach_block_key(key, block)
++    managers = [
++        SimpleNamespace(
++            block_pool=pool,
++            block_size=size,
++            req_to_blocks={"req": row, "co": co_row},
++        )
++        for (size, _), pool, row, co_row in zip(PIN_GROUPS, pools, rows, co_rows)
++    ]
++    coordinator = SimpleNamespace(
++        single_type_managers=managers, _export_pins=export_pins
++    )
++    return rng, coordinator, request, co_owner, pools
++
++
++def _pin_state(coordinator, pools):
++    return (
++        sorted(
++            (p.namespace_id or -1, b.block_id, b.ref_cnt)
++            for p in {id(p): p for p in pools}.values()
++            for b in p.blocks
++        ),
++        sorted(coordinator._export_pins.values()),
++    )
++
++
++def _pin_result(out):
++    block_ids, pins, relocated = out
++    return (
++        block_ids,
++        [(pool.namespace_id or -1, block.block_id) for pool, block in pins],
++        relocated,
++    )
++
++
++@pytest.mark.parametrize("seed", range(24))
++def test_pin_export_blocks_matches_original(seed):
++    rng = random.Random(seed)
++    num_tokens = rng.choice([1280, 1280, 1279, 640, 700, 64, 1344, 2000])
++    allow_missing = rng.random() < 0.5
++    with_co_owner = seed % 3 == 0 or rng.random() < 0.5
++    masks = []
++    for size, _ in PIN_GROUPS:
++        num_pages = num_tokens // size
++        masks.append(
++            None
++            if rng.random() < 0.4
++            else [rng.random() < 0.6 for _ in range(num_pages)]
++        )
++    outcomes = []
++    for impl in (_pin_export_blocks_reference, KVCacheCoordinator.pin_export_blocks):
++        _, coordinator, request, co_owner, pools = _pin_scenario(seed)
++        try:
++            out = _pin_result(
++                impl(
++                    coordinator,
++                    request,
++                    num_tokens,
++                    masks,
++                    allow_missing,
++                    co_owner if with_co_owner else None,
++                )
++            )
++        except ValueError as exc:
++            out = repr(exc)
++        outcomes.append((out, _pin_state(coordinator, pools)))
++    assert outcomes[0] == outcomes[1]
++
++
++def test_pin_export_blocks_scenarios_cover_every_outcome():
++    kinds = Counter()
++    for seed in range(24):
++        for allow_missing in (False, True):
++            _, coordinator, request, co_owner, _ = _pin_scenario(seed)
++            try:
++                _, pins, relocated = KVCacheCoordinator.pin_export_blocks(
++                    coordinator,
++                    request,
++                    1280,
++                    [None] * len(PIN_GROUPS),
++                    allow_missing,
++                    co_owner,
++                )
++            except ValueError:
++                kinds["unpinnable"] += 1
++                continue
++            kinds["pinned"] += 1
++            kinds["strict"] += not allow_missing
++            kinds["relocated"] += relocated > 0
++    assert all(kinds[k] for k in ("unpinnable", "pinned", "strict", "relocated"))
++
++
++def _swa_reachable_mask_reference(
++    start_block,
++    end_block,
++    alignment_tokens,
++    kv_cache_spec,
++    use_eagle,
++    retention_interval=None,
++    num_prompt_tokens=None,
++):
++    """``SlidingWindowManager.reachable_block_mask`` before K4."""
++    if alignment_tokens is None:
++        return None
++    block_size = kv_cache_spec.block_size
++    need = SlidingWindowManager._contiguous_blocks_for_hit(
++        window_size=kv_cache_spec.sliding_window,
++        block_size=block_size,
++        use_eagle=use_eagle,
++    )
++    shift = 1 if use_eagle else 0
++    mask = [False] * (end_block - start_block)
++    segment_tokens = (
++        alignment_tokens
++        if retention_interval is None
++        else (None if retention_interval == 0 else retention_interval)
++    )
++    if segment_tokens is not None:
++        per_segment = segment_tokens // block_size
++        if need >= per_segment:
++            return None
++        for i in range(start_block, end_block):
++            if i >= shift and (i - shift) % per_segment >= per_segment - need:
++                mask[i - start_block] = True
++    if retention_interval is not None and num_prompt_tokens is not None:
++        latest = (num_prompt_tokens - 1) // alignment_tokens * alignment_tokens
++        prompt_end = num_prompt_tokens // alignment_tokens * alignment_tokens
++        for boundary in {latest, prompt_end}:
++            prompt_end_block = boundary // block_size + shift
++            for i in range(
++                max(start_block, prompt_end_block - need),
++                min(end_block, prompt_end_block),
++            ):
++                mask[i - start_block] = True
++    return mask
++
++
++@pytest.mark.parametrize("use_eagle", [False, True])
++@pytest.mark.parametrize("block_size,window", [(4, 8), (8, 128), (64, 128), (16, 64)])
++def test_window_reachable_mask_matches_per_block_original(
++    block_size, window, use_eagle
++):
++    spec = SlidingWindowSpec(
++        block_size=block_size,
++        num_kv_heads=1,
++        head_size=8,
++        dtype=None,
++        sliding_window=window,
++    )
++    rng = random.Random(block_size * 1000 + window + use_eagle)
++    for alignment in (None, 256, 1024):
++        for retention in (None, 0, 1024, 4096):
++            if alignment is None and retention:
++                continue
++            for _ in range(40):
++                end = rng.randint(0, 3000)
++                start = rng.choice([0, rng.randint(0, end)])
++                args = dict(
++                    start_block=start,
++                    end_block=end,
++                    alignment_tokens=alignment,
++                    kv_cache_spec=spec,
++                    use_eagle=use_eagle,
++                    retention_interval=retention,
++                    num_prompt_tokens=rng.choice(
++                        [None, rng.randint(1, end * block_size + 1)]
++                    ),
++                )
++                assert SlidingWindowManager.reachable_block_mask(
++                    **args
++                ) == _swa_reachable_mask_reference(**args)
+--- /dev/null
++++ b/tests/v1/unified_kv/test_c4a_permutation_equivalence.py
+@@ -0,0 +1,283 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Producer C4A permutation against its original implementation (copied here).
++
++Both run on identically built producer KV cache managers; the block tables,
++the keys on every block and the key map must come out the same. Which key of
++a block is its primary is not compared.
++"""
++
++from unittest import mock
++
++import numpy as np
++import pytest
++import torch
++
++from vllm.sampling_params import SamplingParams
++from vllm.utils.hashing import sha256
++from vllm.v1.core.block_pool import BlockPool
++from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
++from vllm.v1.core.kv_cache_manager import KVCacheManager
++from vllm.v1.core.kv_cache_utils import (
++    BlockHash,
++    BlockHashListWithBlockSize,
++    get_request_block_hasher,
++    init_none_hash,
++    make_block_hash_with_group_id,
++)
++from vllm.v1.kv_cache_interface import (
++    FullAttentionSpec,
++    KVCacheConfig,
++    KVCacheGroupSpec,
++    MLAAttentionSpec,
++)
++from vllm.v1.request import Request
++from vllm.v1.unified_kv.c4a_permutation import plan_c4a_permutation
++from vllm.v1.unified_kv.config import UnifiedKVConfig
++from vllm.v1.unified_kv.policy import UnifiedKVPolicyMap
++
++pytestmark = pytest.mark.cpu_test
++
++BLOCK_SIZE = 64
++NUM_LAYERS = 6
++LAYERS = [f"model.layers.{2 * index}.attn" for index in range(NUM_LAYERS)]
++
++
++@pytest.fixture(autouse=True, scope="module")
++def _hash_seed():
++    init_none_hash(sha256)
++
++
++def _manager(hash_block_size: int) -> KVCacheManager:
++    config = UnifiedKVConfig(
++        enabled=True,
++        role="producer",
++        producer_apc=True,
++        conserve_pool=True,
++        peer_fetch_enabled=True,
++        csa_storage_page_size=16,
++        producer_c4a_permute=True,
++    )
++    c4a = MLAAttentionSpec(
++        block_size=BLOCK_SIZE,
++        num_kv_heads=1,
++        head_size=512,
++        dtype=torch.uint8,
++        compress_ratio=4,
++        model_version="deepseek_v4",
++    )
++    indexer = FullAttentionSpec(
++        block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32
++    )
++    cache_config = KVCacheConfig(
++        num_blocks=512,
++        kv_cache_tensors=[],
++        kv_cache_groups=[KVCacheGroupSpec([layer], c4a) for layer in LAYERS]
++        + [KVCacheGroupSpec(["indexer"], indexer)],
++    )
++    with mock.patch(
++        "vllm.v1.core.kv_cache_coordinator.get_unified_kv_config", lambda: config
++    ):
++        return KVCacheManager(
++            cache_config,
++            max_model_len=1 << 17,
++            scheduler_block_size=BLOCK_SIZE,
++            hash_block_size=hash_block_size,
++            enable_caching=True,
++            unified_kv_policy_map=UnifiedKVPolicyMap.from_kv_cache_config(
++                config, cache_config
++            ),
++        )
++
++
++def _admit(manager, request_id, num_tokens, hash_block_size):
++    request = Request(
++        request_id=request_id,
++        prompt_token_ids=list(range(num_tokens)),
++        sampling_params=SamplingParams(max_tokens=1),
++        pooling_params=None,
++        cache_salt="shared",
++        block_hasher=get_request_block_hasher(hash_block_size, sha256),
++    )
++    request.kv_transfer_params = {"do_remote_decode": True}
++    hits, hit_tokens = manager.get_computed_blocks(request)
++    assert manager.allocate_slots(
++        request, request.num_prompt_tokens - hit_tokens, hit_tokens, hits
++    )
++    request.num_computed_tokens = request.num_prompt_tokens
++    return request
++
++
++def _swap_block_keys_reference(pool, swaps):
++    cache = pool.cached_block_hash_to_block._cache
++    extras_by_block = pool.cached_block_hashes_by_block
++    fallback = []
++    moved = 0
++    for key_a, a, key_b, b in swaps:
++        if (
++            key_a is not None
++            and key_b is not None
++            and cache.get(key_a) is a
++            and cache.get(key_b) is b
++        ):
++            a_primary = a.block_hash == key_a
++            if a_primary == (b.block_hash == key_b):
++                cache[key_a] = b
++                cache[key_b] = a
++                if a_primary:
++                    a._block_hash, b._block_hash = key_b, key_a
++                    a._block_hash_num_tokens, b._block_hash_num_tokens = (
++                        b._block_hash_num_tokens,
++                        a._block_hash_num_tokens,
++                    )
++                else:
++                    extras_a = extras_by_block[a.block_id]
++                    extras_b = extras_by_block[b.block_id]
++                    extras_a.remove(key_a)
++                    extras_a.add(key_b)
++                    extras_b.remove(key_b)
++                    extras_b.add(key_a)
++                moved += 2
++                continue
++        if key_a is not None:
++            fallback.append((key_a, a, b))
++        if key_b is not None:
++            fallback.append((key_b, b, a))
++    return moved + pool.relocate_block_keys(fallback)
++
++
++def _permute_reference(self, request, plan):
++    """``KVCacheCoordinator.permute_unified_kv_pages`` before K5."""
++    request_id = request.request_id
++    h, n = plan.first_private_page, plan.num_pages
++    group_by_layer = {
++        layer_name: group_id
++        for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups)
++        for layer_name in group.layer_names
++    }
++    managers = self._bundled_managers()
++    targets = [
++        self.single_type_managers[group_by_layer[layer_name]]
++        for layer_name in plan.swap_a
++    ]
++    if {id(manager) for manager in targets} != {id(m) for m in managers}:
++        raise ValueError("C4A permutation must cover exactly the bundled groups")
++    rows = [manager.req_to_blocks.get(request_id, ()) for manager in managers]
++    if (
++        any(len(row) < n for row in rows)
++        or any(
++            any(a is not b for a, b in zip(row[h:n], rows[0][h:n])) for row in rows[1:]
++        )
++        or any(
++            block.is_null or block.ref_cnt != len(managers) for block in rows[0][h:n]
++        )
++    ):
++        raise ValueError("not private")
++    key_swaps = []
++    row_swaps = []
++    for layer_name, manager in zip(plan.swap_a, targets):
++        row = manager.req_to_blocks[request_id]
++        swap_a = plan.swap_a[layer_name].tolist()
++        swap_b = plan.swap_b[layer_name].tolist()
++        row_swaps.append((row, swap_a, swap_b))
++        num_cached = manager.num_cached_block.get(request_id, 0)
++        if not manager.enable_caching or not num_cached:
++            continue
++        block_hashes = request.block_hashes
++        if manager.block_size != self.block_pool.hash_block_size:
++            block_hashes = BlockHashListWithBlockSize(
++                request.block_hashes,
++                self.block_pool.hash_block_size,
++                manager.block_size,
++            )
++        suffix = make_block_hash_with_group_id(
++            BlockHash(b""), manager.kv_cache_group_id
++        )
++        for a, b in zip(swap_a, swap_b):
++            key_swaps.append(
++                (
++                    block_hashes[a] + suffix if a < num_cached else None,
++                    row[a],
++                    block_hashes[b] + suffix if b < num_cached else None,
++                    row[b],
++                )
++            )
++    for row, swap_a, swap_b in row_swaps:
++        for a, b in zip(swap_a, swap_b):
++            row[a], row[b] = row[b], row[a]
++    if key_swaps:
++        _swap_block_keys_reference(self.block_pool, key_swaps)
++
++
++def _state(manager, request_ids):
++    pool = manager.block_pool
++    rows = {
++        rid: [[b.block_id for b in row] for row in manager.coordinator.get_blocks(rid)]
++        for rid in request_ids
++    }
++    keys = {}
++    for block in pool.blocks:
++        extras = pool.cached_block_hashes_by_block.get(block.block_id, set())
++        assert block.block_hash is not None or not extras
++        if block.block_hash is not None:
++            keys[block.block_id] = frozenset({block.block_hash} | extras)
++    mapping = {
++        key: sorted([v.block_id] if not isinstance(v, dict) else list(v))
++        for key, v in pool.cached_block_hash_to_block._cache.items()
++    }
++    return rows, keys, mapping, pool.cached_block_count
++
++
++def _scenario(seed, hash_block_size, permute):
++    """Request A is permuted and freed; B shares a prefix with A (so its
++    private range starts past the hit) and is permuted while A's cached copy
++    of the prefix keeps keys on other blocks."""
++    rng = np.random.default_rng(seed)
++    manager = _manager(hash_block_size)
++    first = _admit(
++        manager, "A", int(rng.integers(5, 40)) * BLOCK_SIZE + 7, hash_block_size
++    )
++    plans = []
++    for request in (first,):
++        layout = manager.get_unified_kv_c4a_layout(
++            request.request_id, request.num_prompt_tokens
++        )
++        h, num_pages, _ = layout
++        warm = {
++            layer: sorted(
++                rng.choice(
++                    num_pages, size=max(1, num_pages // 3), replace=False
++                ).tolist()
++            )
++            for layer in LAYERS
++        }
++        plan = plan_c4a_permutation(warm, num_pages, h)
++        permute(manager.coordinator, request, plan)
++        plans.append(plan)
++    manager.free(first)
++    second = _admit(
++        manager, "B", first.num_prompt_tokens + 5 * BLOCK_SIZE, hash_block_size
++    )
++    layout = manager.get_unified_kv_c4a_layout("B", second.num_prompt_tokens)
++    assert layout is not None
++    h, num_pages, _ = layout
++    warm = {
++        layer: sorted(
++            rng.choice(num_pages, size=max(1, num_pages // 2), replace=False).tolist()
++        )
++        for layer in LAYERS
++    }
++    permute(manager.coordinator, second, plan_c4a_permutation(warm, num_pages, h))
++    return _state(manager, ["B"])
++
++
++@pytest.mark.parametrize("hash_block_size", [16, BLOCK_SIZE])
++@pytest.mark.parametrize("seed", range(6))
++def test_permutation_keys_and_tables_match_original(seed, hash_block_size):
++    with mock.patch.object(BlockPool, "swap_block_keys", _swap_block_keys_reference):
++        expected = _scenario(seed, hash_block_size, _permute_reference)
++    actual = _scenario(
++        seed, hash_block_size, KVCacheCoordinator.permute_unified_kv_pages
++    )
++    assert actual == expected
++    assert expected[1], "the scenario must leave keyed blocks"
+--- /dev/null
++++ b/tests/v1/kv_connector/unit/test_mooncake_store_export_masks.py
+@@ -0,0 +1,160 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Export mask helpers against their per-page originals (copied here)."""
++
++import random
++
++import pytest
++
++from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.coordinator import (  # noqa: E501
++    MooncakeStoreCoordinator,
++    _unwrap_spec,
++)
++from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.scheduler import (
++    resolve_export_masks,
++)
++from vllm.v1.kv_cache_interface import (
++    FullAttentionSpec,
++    KVCacheGroupSpec,
++    SlidingWindowSpec,
++)
++
++pytestmark = pytest.mark.cpu_test
++
++
++def _resolve_export_masks_reference(wanted_masks, strict_masks, block_ids):
++    page_masks = []
++    dropped = 0
++    missing = {}
++    for group_id, (wanted, strict, ids) in enumerate(
++        zip(wanted_masks, strict_masks, block_ids, strict=True)
++    ):
++        resolved = [block_id != 0 for block_id in ids]
++        selected = wanted if wanted is not None else [True] * len(resolved)
++        required = strict if strict is not None else [True] * len(resolved)
++        lost = sum(s and not r for s, r in zip(required, resolved, strict=True))
++        if lost:
++            missing[group_id] = lost
++        dropped += sum(
++            w and not s and not r
++            for w, s, r in zip(selected, required, resolved, strict=True)
++        )
++        page_masks.append(None if wanted is None and all(resolved) else resolved)
++    return not missing, tuple(page_masks), dropped, missing
++
++
++@pytest.mark.parametrize("seed", range(40))
++def test_resolve_export_masks_matches_per_page_original(seed):
++    rng = random.Random(seed)
++    wanted_masks, strict_masks, block_ids = [], [], []
++    for _ in range(rng.randint(1, 6)):
++        num_pages = rng.choice([0, 1, 5, 40, 300])
++        wanted = (
++            None
++            if rng.random() < 0.3
++            else [rng.random() < 0.6 for _ in range(num_pages)]
++        )
++        strict = (
++            None
++            if rng.random() < 0.3
++            else [rng.random() < 0.4 for _ in range(num_pages)]
++        )
++        resolve = rng.choice([0.0, 0.5, 0.95, 1.0])
++        selected = wanted if wanted is not None else [True] * num_pages
++        block_ids.append(
++            [
++                rng.randint(1, 999) if selected[i] and rng.random() < resolve else 0
++                for i in range(num_pages)
++            ]
++        )
++        wanted_masks.append(wanted)
++        strict_masks.append(strict)
++
++    expected = _resolve_export_masks_reference(wanted_masks, strict_masks, block_ids)
++    assert resolve_export_masks(wanted_masks, strict_masks, block_ids) == expected
++
++
++@pytest.mark.parametrize("which", ["wanted", "strict"])
++def test_resolve_export_masks_rejects_mismatched_lengths(which):
++    masks = {"wanted": [[True] * 3], "strict": [[True] * 3]}
++    masks[which] = [[True] * 2]
++    args = (masks["wanted"], masks["strict"], [[1, 0, 2]])
++    with pytest.raises(ValueError):
++        _resolve_export_masks_reference(*args)
++    with pytest.raises(ValueError):
++        resolve_export_masks(*args)
++
++
++def _tail_mask_reference(coord, aligned_token_len, num_prompt_tokens, last_segments):
++    masks = list(
++        coord.store_mask(aligned_token_len, num_prompt_tokens=num_prompt_tokens)
++    )
++    if (
++        last_segments < 0
++        or coord.retention_interval is None
++        or coord.retention_interval == 0
++    ):
++        return tuple(masks)
++    replay = coord.replay_mask(aligned_token_len, num_prompt_tokens)
++    keep_from = max(0, num_prompt_tokens - last_segments * coord.retention_interval)
++    out = []
++    for g_idx, (mask, replay_mask) in enumerate(zip(masks, replay)):
++        if mask is None:
++            out.append(None)
++            continue
++        spec = _unwrap_spec(coord.kv_cache_groups[g_idx].kv_cache_spec)
++        first_kept = keep_from // spec.block_size
++        out.append(
++            [
++                r or (m and i >= first_kept)
++                for i, (m, r) in enumerate(zip(mask, replay_mask))
++            ]
++        )
++    return tuple(out)
++
++
++def _spec(block_size, sliding_window=None):
++    if sliding_window is None:
++        return FullAttentionSpec(
++            block_size=block_size, num_kv_heads=1, head_size=8, dtype=None
++        )
++    return SlidingWindowSpec(
++        block_size=block_size,
++        num_kv_heads=1,
++        head_size=8,
++        dtype=None,
++        sliding_window=sliding_window,
++    )
++
++
++@pytest.mark.parametrize("retention_interval", [None, 0, 1024, 4096])
++@pytest.mark.parametrize("last_segments", [-1, 0, 1, 2, 5])
++def test_tail_mask_matches_per_page_original(retention_interval, last_segments):
++    """P's group kinds: a 256-token full group, 64-token bundle and window
++    groups, and 8 / 4-token compressor state windows."""
++    groups = [
++        KVCacheGroupSpec([f"g{i}"], spec)
++        for i, spec in enumerate(
++            [
++                _spec(256),
++                _spec(64),
++                _spec(64, sliding_window=128),
++                _spec(8, sliding_window=128),
++                _spec(4, sliding_window=8),
++            ]
++        )
++    ]
++    coord = MooncakeStoreCoordinator(
++        groups,
++        scheduler_block_size=256,
++        hash_block_size=4,
++        retention_interval=retention_interval,
++    )
++    rng = random.Random(retention_interval or 0)
++    for _ in range(12):
++        num_prompt_tokens = rng.randint(1, 30_000)
++        aligned = rng.randint(1, num_prompt_tokens // 256 + 1) * 256
++        expected = _tail_mask_reference(
++            coord, aligned, num_prompt_tokens, last_segments
++        )
++        assert coord.tail_mask(aligned, num_prompt_tokens, last_segments) == expected

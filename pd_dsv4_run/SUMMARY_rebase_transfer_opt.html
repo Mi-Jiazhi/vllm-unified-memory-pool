@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>rebase 到 transfer_opt 与双机 DeepSeek-V4-Pro 端到端验证：完整工作总结</title>
+<style>
+:root { --ok:#1a7f37; --bad:#cf222e; --warn:#9a6700; --blue:#0969da; --purple:#8250df; --gold:#bf8700; --bg:#f6f8fa; --line:#d0d7de; --muted:#57606a; }
+* { box-sizing: border-box; }
+body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; max-width: 1080px; margin: 32px auto; padding: 0 20px 60px; color: #1f2328; line-height: 1.75; }
+h1 { font-size: 26px; margin-bottom: 6px; }
+h2 { margin-top: 48px; border-bottom: 1px solid var(--line); padding-bottom: 6px; font-size: 21px; }
+h2 .num { display: inline-block; width: 30px; height: 30px; line-height: 30px; text-align: center; border-radius: 50%; background: #1f2328; color: #fff; font-size: 15px; margin-right: 8px; }
+h3 { font-size: 17px; margin: 22px 0 8px; }
+.sub { color: var(--muted); margin-top: 0; }
+.tldr { background: #ddf4ff; border: 1px solid #54aeff; border-radius: 12px; padding: 14px 20px; margin: 20px 0; }
+.tldr ol { margin: 6px 0 0; padding-left: 22px; }
+.row { display: flex; gap: 16px; align-items: stretch; flex-wrap: wrap; margin: 16px 0; }
+.card { flex: 1; min-width: 290px; border: 1px solid var(--line); border-radius: 12px; padding: 14px 18px; background: #fff; }
+.card h3 { margin: 0 0 8px; font-size: 16px; }
+.card.ok { border-color: #4ac26b; background: #f0fff4; }
+.card.bad { border-color: #ff8182; background: #fff5f5; }
+.card.warn { border-color: #d4a72c; background: #fffbe6; }
+.card.gray { background: var(--bg); }
+.tag { display: inline-block; font-size: 12px; padding: 0 9px; border-radius: 10px; color: #fff; vertical-align: 2px; margin-left: 4px; white-space: nowrap; }
+.tag.ok { background: var(--ok); } .tag.bad { background: var(--bad); } .tag.warn { background: var(--warn); } .tag.blue { background: var(--blue); } .tag.gray { background: var(--muted); } .tag.purple { background: var(--purple); }
+table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 14px; }
+th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+th { background: var(--bg); }
+td.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+code { background: var(--bg); padding: 1px 5px; border-radius: 4px; font-size: 13px; }
+.flow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+.arrow { font-size: 22px; color: var(--muted); }
+.box { border-radius: 8px; padding: 8px 12px; font-size: 14px; border: 1px solid var(--line); background: #fff; }
+.box.hl { border: 2px solid var(--purple); background: #fbefff; font-weight: 600; }
+.box.ok { border: 2px solid #4ac26b; background: #f0fff4; font-weight: 600; }
+.bars { margin: 8px 0 18px; }
+.bar { display: flex; align-items: center; gap: 10px; margin: 5px 0; font-size: 14px; }
+.bar .label { width: 230px; flex-shrink: 0; text-align: right; color: #1f2328; }
+.bar .track { flex: 1; background: var(--bg); border-radius: 6px; height: 22px; position: relative; }
+.bar .fill { height: 22px; border-radius: 6px; }
+.bar .val { width: 150px; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.fill.blue { background: #54aeff; } .fill.purple { background: #c297ff; } .fill.green { background: #4ac26b; } .fill.gold { background: #d4a72c; } .fill.red { background: #ff8182; } .fill.gray { background: #afb8c1; }
+.ladder { display: grid; grid-template-columns: 70px 1fr; gap: 6px 12px; margin: 12px 0; font-size: 14px; }
+.ladder .lv { font-weight: 700; text-align: center; border-radius: 8px; padding: 6px 0; color: #fff; }
+.ladder .lv.ok { background: var(--ok); } .ladder .lv.warn { background: var(--warn); } .ladder .lv.bad { background: var(--bad); }
+.ladder .desc { border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; background: #fff; }
+.timeline { border-left: 3px solid var(--line); margin: 12px 0 12px 8px; padding-left: 18px; }
+.timeline .ev { position: relative; margin: 10px 0; }
+.timeline .ev::before { content: ""; position: absolute; left: -26px; top: 8px; width: 13px; height: 13px; border-radius: 50%; background: var(--blue); }
+.timeline .ev.bad::before { background: var(--bad); } .timeline .ev.ok::before { background: var(--ok); } .timeline .ev.warn::before { background: var(--warn); }
+.timeline .t { font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; margin-right: 8px; }
+.small { font-size: 13px; color: var(--muted); }
+svg text { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+</style>
+</head>
+<body>
+
+<h1>rebase 到 <code>transfer_opt</code> 与双机 DeepSeek-V4-Pro 端到端验证</h1>
+<p class="sub">完整工作总结 · 2026-10-30 05:50 至 10-31 03:10 · 三个会话 · 计划 <code>pd_dsv4_run/PLAN_rebase_transfer_opt.md</code>，结果 <code>PLAN_mooncake_store_unified_kv.md</code> §9.19</p>
+
+<div class="tldr">
+<b>一句话结论：</b>本地五个功能里程碑已经 rebase 到上游 <code>transfer_opt</code> 上，结果与"三方合并参照"逐字节一致；验证全程没有改一行产品代码，单机与双机的必须项全部通过。
+<ol>
+<li><b>Git：</b><code>unified_kv_deepseekV4_flash</code> = <code>ukv/rebased</code> = <code>c4b4216bd0</code>，比远端多 6 个提交、少 0 个（push 为快进，<b>未 push</b>）。</li>
+<li><b>单机（Flash）：</b>单测失败集合可解释、FP8 O 投影算子对照、三种拷贝模式逐字节一致、L3 端到端全部通过；store 导出与单机 AgentX 在按 token 寻址下与旧记录对齐。</li>
+<li><b>双机（完整 Pro，P/D 各 PP2×TP4）：</b>R0–R5 全部通过；R6 AgentX 两次 0 致命，但 P 端各抢占 20 次（容量问题）。</li>
+<li><b>新发现：</b>PP 下调试用的 fault 共识会死锁（本地 PP 提交的既有缺陷，用户决定 PP 用例不开）；token buffer 256 槽对 Pro 偏小（命中 51%，512 槽 71%）。</li>
+<li><b>没做：</b>V3.2 REAP 回归（两台机器上都没有 V3.2 检查点和参照数据）。</li>
+</ol>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="num">1</span>通用原理：为什么这样做</h2>
+
+<h3>1.1 把"变基"变成可证明正确的操作</h3>
+<div class="row">
+  <div class="card gray">
+    <h3>先压缩，再变基</h3>
+    只合并<b>相邻</b>提交的压缩不会冲突：每个新提交的树等于原来那组最后一个提交的树，用<b>树哈希相等</b>就能证明没丢内容。变基的冲突次数与重放的补丁数成正比，先把几十个提交压成少数几个里程碑，冲突最多只需解几次。
+  </div>
+  <div class="card gray">
+    <h3>用一次三方合并当"参照答案"</h3>
+    最终的文件树应当等于"公共祖先、上游末端、本地末端"的三方合并 T*，与走 rebase 还是 merge 无关。所有语义决策先在 T* 里一次做完；rebase 时在"本地最后修改某文件"的那个里程碑直接取 T* 的版本。结束后 <b>diff(T*, HEAD) = ∅</b> 就是正确性的证明。
+  </div>
+</div>
+<div class="row">
+  <div class="card gray">
+    <h3>比失败集合，而不是要求全绿</h3>
+    两条历史各自都有既有失败。判据是 <b>新失败集合 ⊆ 上游失败集合 ∪ 本地失败集合</b>，超出部分逐条解释。
+  </div>
+  <div class="card gray">
+    <h3>原生扩展与 Python 一起重建</h3>
+    只检查扩展里有没有某个符号，发现不了"旧二进制配新 Python"的组合；共享结构体的布局一变（ABI），旧二进制会读错字段。所以扩展整体重编，并打印加载路径与结构体大小确认。
+  </div>
+  <div class="card gray">
+    <h3>逐层只多开一个变量</h3>
+    端到端按阶梯推进，每层只比上一层多一个机制，以上一层为对照。稀疏 top-k 注意力会放大微小数值差异，所以精度只比<b>水平</b>（正确率差在阈值内、分布距离 TV 与 A/A 同量级），不比逐 token。
+  </div>
+</div>
+
+<h3>1.2 涉及的系统机制</h3>
+<table>
+<tr><th style="width:23%">机制</th><th>原理</th></tr>
+<tr><td>分离式推理 + 部分驻留 KV</td><td>prefill（P）与 decode（D）分属两组 GPU；D 只把一部分 KV 页常驻本地，其余在每个解码步按稀疏注意力选中的位置，从 P 的显存按需拉取（远端取数），以此用更少的显存服务更长的上下文。</td></tr>
+<tr><td>按页 vs 按 token 的暂存区</td><td>远端取回的数据先放进一块暂存区。按页寻址要为"每行最多多少页"预留整页空间；按 token 寻址只为真正选中的 token 留行，暂存区可以小一个数量级，省下的显存变成 KV 容量。</td></tr>
+<tr><td>token 级缺页缓存（token buffer）</td><td>每个请求、每层维护一小块 LRU 目录，缓存近期 miss 的单个 token；命中则本地读，减少远端取数量。槽位太少时，新 miss 找不到可淘汰的槽，只能丢弃不缓存。</td></tr>
+<tr><td>FP8 块量化矩阵乘</td><td>权重与激活都以 FP8 + 分块缩放因子参与分组矩阵乘，比"先反量化成 bf16 再算"省显存（不必缓存 bf16 权重）且更快；代价是激活多一次量化误差。</td></tr>
+<tr><td>流水线并行的通信约束</td><td>相邻两段靠点对点发送激活连成生产者→消费者链。任何<b>跨段</b>的集合通信如果插在上游段<b>发出激活之前</b>，就构成循环等待：上游在集合通信里等下游，下游在接收上等上游。</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h2><span class="num">2</span>映射到本仓库</h2>
+
+<h3>2.1 提交与分支</h3>
+<div class="flow">
+  <div class="box">本地 27 个提交<br><span class="small">1c8f3cbb55</span></div><span class="arrow">→</span>
+  <div class="box">压缩为 5 个里程碑<br><span class="small">ukv/squashed 90be87d590</span></div><span class="arrow">→</span>
+  <div class="box hl">三方合并参照 T*<br><span class="small">tmp/merge-oracle a610f19dfe</span></div><span class="arrow">→</span>
+  <div class="box">rebase 到 transfer_opt<br><span class="small">ukv/rebased</span></div><span class="arrow">→</span>
+  <div class="box ok">diff(T*, rebased) = ∅</div>
+</div>
+<table>
+<tr><th>提交</th><th>哈希</th><th>内容</th></tr>
+<tr><td>上游基线 <code>transfer_opt</code></td><td><code>45aa992b85</code></td><td>DeepSeek V4 copy mode 9、按 token 寻址暂存、token buffer（上游）</td></tr>
+<tr><td>M1 前缀缓存</td><td><code>4c801ad8c2</code></td><td>守恒池下的 producer 前缀缓存、按 (group, block) 失效、守恒恢复；ABI 5 → 6</td></tr>
+<tr><td>M2 store 导出</td><td><code>ea7d051f8d</code></td><td>把 producer 前缀导出到 Mooncake store</td></tr>
+<tr><td>M3 尾页修复</td><td><code>53d930c959</code></td><td>稀疏窗口尾、最后一个不完整 prompt 页始终 warm</td></tr>
+<tr><td>M4 p128 规模化</td><td><code>a0132acd6b</code></td><td>handoff 导出、checkpoint 按步写、暂存区按 <code>max_num_seqs</code> 定尺寸、<code>auto</code> 寻址</td></tr>
+<tr><td>M5 流水线并行</td><td><code>5500443e07</code></td><td>PP（WIP）；Pro 的 <code>wo_a</code> 按 checkpoint dtype 建 FP8 块量化、走 <code>fp8_einsum</code></td></tr>
+<tr><td>第 6 个：记录与框架</td><td><code>c4b4216bd0</code></td><td>两份计划文档、§9.19、双机队列、单机脚本（只有测试框架，无产品代码）</td></tr>
+</table>
+
+<h3>2.2 已定决策（合并时的语义选择）</h3>
+<table>
+<tr><th style="width:8%">#</th><th style="width:28%">问题</th><th>决策</th></tr>
+<tr><td>D1</td><td>暂存区 decode 行数</td><td>DSV4 consumer 的 <code>UNIFIED_KV_STAGING_ADDRESSING</code> 默认 <code>auto</code>：前置条件满足时解析为 token + hot 淘汰，否则回退按页并告警；按页路径行数取 <code>max_num_seqs</code>、不再补齐到 CUDA graph 档位，带每步页数上界；字节预算只作上限</td></tr>
+<tr><td>D2</td><td>最后一个不完整 prompt 页</td><td>本地规则：所有模型无条件强制 warm，删上游 <code>pin_tail</code></td></tr>
+<tr><td>D3</td><td>写回环形队列</td><td>采用上游按窗口发布结构，把本地 <code>(layer &lt;&lt; 26) | block</code> 编码移进 note 函数</td></tr>
+<tr><td>D4</td><td>ABI</td><td><code>UKV_PEER_FETCH_ABI_VERSION</code> 5 → 6</td></tr>
+<tr><td>D5–D7</td><td>Pro 的 FP8 <code>wo_a</code></td><td>保留本地 FP8 块量化，删上游加载时 bf16 反量化（两者并存会把 bf16 写进 FP8 参数）；P/D 都走 DeepGEMM <code>fp8_einsum</code>；不是三维 DeepGEMM FP8 布局时第一次调用即报错</td></tr>
+<tr><td>D8</td><td>token buffer</td><td>256 槽跑完整阶梯，另加 512 槽对比</td></tr>
+<tr><td>D9</td><td>CMake 扩展</td><td>双机验证前完整重编一次（FlashMLA 补丁、MiniMax M3 融合 kernel）</td></tr>
+</table>
+
+<h3>2.3 双机部署</h3>
+<svg viewBox="0 0 1040 250" width="100%" xmlns="http://www.w3.org/2000/svg">
+  <rect x="10" y="10" width="500" height="230" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="26" y="36" font-size="15" font-weight="700">A · 28.12.25.181（头节点，第 0 段）</text>
+  <rect x="30" y="52" width="210" height="80" rx="8" fill="#ddf4ff" stroke="#54aeff"/>
+  <text x="44" y="78" font-size="14" font-weight="600">P 第 0 段 · GPU 0–3</text>
+  <text x="44" y="100" font-size="12" fill="#57606a">层 0–30 · TP4 · 15 个 C4A 层</text>
+  <text x="44" y="118" font-size="12" fill="#57606a">API server、代理</text>
+  <rect x="270" y="52" width="220" height="80" rx="8" fill="#fbefff" stroke="#c297ff"/>
+  <text x="284" y="78" font-size="14" font-weight="600">D 第 0 段 · GPU 4–7</text>
+  <text x="284" y="100" font-size="12" fill="#57606a">按需从同机 P 拉取 KV</text>
+  <text x="284" y="118" font-size="12" fill="#57606a">NVLink，机内</text>
+  <line x1="240" y1="92" x2="270" y2="92" stroke="#8250df" stroke-width="3"/>
+  <rect x="30" y="150" width="460" height="70" rx="8" fill="#fff" stroke="#d0d7de"/>
+  <text x="44" y="176" font-size="14" font-weight="600">Mooncake master + pool owner（store 64–256 GB）</text>
+  <text x="44" y="198" font-size="12" fill="#57606a">两段的 P 经 RDMA 读写；B 上第 1 段跨机访问</text>
+  <rect x="530" y="10" width="500" height="230" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="546" y="36" font-size="15" font-weight="700">B · 28.12.128.166（开发机，第 1 段 headless）</text>
+  <rect x="550" y="52" width="210" height="80" rx="8" fill="#ddf4ff" stroke="#54aeff"/>
+  <text x="564" y="78" font-size="14" font-weight="600">P 第 1 段 · GPU 0–3</text>
+  <text x="564" y="100" font-size="12" fill="#57606a">层 31–60 · TP4 · 15 个 C4A 层</text>
+  <text x="564" y="118" font-size="12" fill="#57606a">含 norm / head</text>
+  <rect x="790" y="52" width="220" height="80" rx="8" fill="#fbefff" stroke="#c297ff"/>
+  <text x="804" y="78" font-size="14" font-weight="600">D 第 1 段 · GPU 4–7</text>
+  <text x="804" y="100" font-size="12" fill="#57606a">按需从同机 P 拉取 KV</text>
+  <text x="804" y="118" font-size="12" fill="#57606a">git 仓库、冻结树在这里</text>
+  <line x1="760" y1="92" x2="790" y2="92" stroke="#8250df" stroke-width="3"/>
+  <rect x="550" y="150" width="460" height="70" rx="8" fill="#fff" stroke="#d0d7de"/>
+  <text x="564" y="176" font-size="14" font-weight="600">跨机流量只有：PP 激活 / 采样广播（NCCL over RoCE）、</text>
+  <text x="564" y="198" font-size="14" font-weight="600">控制面（进程组、调度消息、NIXL 握手）、store RDMA</text>
+  <line x1="490" y1="92" x2="550" y2="92" stroke="#0969da" stroke-width="3" stroke-dasharray="7 4"/>
+  <text x="520" y="84" font-size="11" text-anchor="middle" fill="#0969da">PP</text>
+</svg>
+<p class="small">代码一律来自冻结树 <code>/dockerdata/agentx_repro/trees/headrb1</code> + <code>headrb1_ext</code>（A = B 指纹 <code>a25da86ef97c51ba</code> / <code>74e7cdbcc5aded77</code>）；<code>UKV_MAX_NUM_SEQS=64</code>，P / D 显存比例 0.92 / 0.90。</p>
+
+<!-- ============================================================ -->
+<h2><span class="num">3</span>时间线</h2>
+<div class="timeline">
+  <div class="ev"><span class="t">10-30 05:50</span><b>阶段 0 + A</b>：两条历史的单测基线（独立 worktree）与三方合并参照并行进行。</div>
+  <div class="ev"><span class="t">上午</span><b>阶段 B</b>：交互式 rebase，五个停点按"本地最后修改者取参照"解决（rerere 复用了 M1、M4 的解法），diff 为空。</div>
+  <div class="ev"><span class="t">07:33–08:01</span><b>阶段 C · L2</b>：三个 Unified KV 扩展与 CMake 扩展按新树重编（<code>request_bytes</code> 1,051,776 → 4,197,504）。</div>
+  <div class="ev"><span class="t">上午</span><b>阶段 C · L1/L3</b>：单测失败集合比较，M5 的一个测试夹具以 fixup 修正；单机 Flash 端到端。</div>
+  <div class="ev"><span class="t">10-30 上午</span><b>阶段 D</b>：冻结 <code>headrb1</code>，tar 经 SSH 同步到 A，改测试框架，两机指纹一致。</div>
+  <div class="ev ok"><span class="t">10:09–12:31</span><b>R0、R0'、R1、R1p</b> 通过（第二个会话在此停下）。</div>
+  <div class="ev bad"><span class="t">14:20–14:32</span><b>R2 第一次</b>：带 fault 检查的 <code>RB_2</code> 在第一个解码步死锁，查明是 PP 下全局共识的位置问题。</div>
+  <div class="ev warn"><span class="t">15:10</span><b>用户决定</b>：PP 用例去掉 <code>UNIFIED_KV_DEBUG_CHECK_FAULT=1</code>。</div>
+  <div class="ev ok"><span class="t">15:11–16:15</span><b>R2</b> 通过；观测用例 <code>RB_2rec</code> 读出 token buffer 命中 51%。</div>
+  <div class="ev ok"><span class="t">16:16–17:33</span><b>R3</b>（store 四件套）与 <b>R4</b>（全栈精度）通过。</div>
+  <div class="ev ok"><span class="t">17:35–19:44</span><b>R5 / R5b / R5c</b> 压测；<code>RB_2rec512</code> 读出 512 槽命中 70.7%。</div>
+  <div class="ev warn"><span class="t">19:44–23:06</span><b>R6</b> 双机 AgentX ×2：0 致命，P 各抢占 20 次。</div>
+  <div class="ev ok"><span class="t">23:08–02:49</span><b>C 非必须项</b>：#4 store 导出 4 个用例、#6 单机 AgentX p128（token / page）通过；#7 无检查点未跑。</div>
+  <div class="ev"><span class="t">10-31 02:55–03:10</span><b>阶段 F</b>：记录、回传、两机清理；第 6 个提交；<code>unified_kv_deepseekV4_flash</code> 改指向 <code>ukv/rebased</code>。</div>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="num">4</span>单机验证（B，DeepSeek V4 Flash）</h2>
+
+<h3>4.1 单测与算子级检查</h3>
+<table>
+<tr><th style="width:22%">项</th><th>结果</th><th style="width:9%">结论</th></tr>
+<tr><td>单测基线（带 <code>UNIFIED_KV_CONSERVE_POOL=0</code> 惯例）</td><td>旧本地分支 2871 通过 / 105 失败；上游 2928 / 148（其中 46 个是上游 worktree 软链了旧 CMake 产物）</td><td><span class="tag gray">基线</span></td></tr>
+<tr><td>新树 L1</td><td>3259 通过 / 115 失败，超出两份基线并集 5 个：<code>test_pipeline_parallel.py</code> 4 个是 M5 夹具用 <code>SimpleNamespace</code> 冒充 layer spec，被上游的过滤逻辑剔除 → 改为真实的 C4A spec 后 42 个全过，fixup 进 M5；剩 1 个是上游自带测试的顺序依赖（在上游 worktree 单跑同样失败）</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>FP8 O 投影算子对照</td><td>Pro 第 0/1/30/31/60 层的 TP4 切片：FP8 对 bf16 相对误差 2.67%，与"只量化激活"的参照相同，FP8 对该参照 0.57%；FP8 模块上没有 bf16 缓存；不做 DeepGEMM 后处理的二维 <code>wo_a</code> 第一次调用即报错</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>三种拷贝模式逐字节核对</td><td>mode 6、mode 9 按页、mode 9 按 token 的 15,991 个远端选中逐字节一致；mode 9 的搬运字节是 mode 6 的 22%</td><td><span class="tag ok">通过</span></td></tr>
+</table>
+
+<h3>4.2 L3 端到端（P/D 各 TP4，<code>--max-num-seqs 128</code>）</h3>
+<table>
+<tr><th style="width:6%">#</th><th style="width:22%">用例</th><th>结果</th><th style="width:9%">结论</th></tr>
+<tr><td>1</td><td>默认配置冒烟</td><td>4 个 D worker 都解析为 token + hot；暂存区 128 行 × 572 行，共 341.9 MiB（按页 4,896 MiB）；D 的 KV 468,989 token（+14%）；TTFT 2.06 s、TPOT 10.4 ms 与按页相同</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>2</td><td>LongBench bs1/bs8 + 逐步 fault 检查</td><td>按 token、按页都 0 fault；按页每事件 612 MiB；两者 TV 0.029 / 0.050</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>3</td><td>前缀缓存恢复</td><td>命中 12,032 / 32,000 / 43,264；restore 7/7；命中区间 C4A 页 0 差异</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>4</td><td>store 导出（按 token 重跑）</td><td>PP2×TP2 的 <code>M3_S1rb</code>/<code>M3_MFrb</code> 与 10-27 按页记录逐项相同（66,740 / 173,240 / 244,240 页 0 差异，31,570 key、59,264 次 get 全一致）；TP4 的 <code>CKR_S1</code>/<code>CKR_S8_1</code> 与 10-25 记录逐项相同（119,756 / 310,856 / 438,256 页 0 差异，31,097 key、117,092 次 get 全一致）</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>5</td><td>不完整尾页</td><td>204 个尾页从未 miss，0 次陈旧读取</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>6</td><td>单机 AgentX p128</td><td>见 §6.4：token / page 两次都 0 致命、0 抢占，复用 92.3% / 91.9%；按页每分区 612 MiB，全程 0 次 fault 1002</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>7</td><td>V3.2 REAP 回归</td><td>A、B 上都没有 V3.2 / REAP 检查点与参照 fixture</td><td><span class="tag warn">未跑</span></td></tr>
+<tr><td>8</td><td>单机 PP2×TP2 冒烟</td><td>4 个 READY；43 次 warm release 全部收齐 4 个 rank；token + hot</td><td><span class="tag ok">通过</span></td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h2><span class="num">5</span>双机阶梯 R0–R6（完整 Pro）</h2>
+<p>每层只比上一层多一个机制。精度看 32 个 LongBench-v2 样本 × 2 次请求，同时报严格 / 宽松两种口径（FP8 路径常写成 <code>**(C)**</code>，严格口径会漏解析）。</p>
+
+<div class="ladder">
+  <div class="lv ok">R0</div><div class="desc"><b>原生，bf16 O 投影</b>（M5b 换新树）— 证明合并没改坏 Pro 原生路径</div>
+  <div class="lv ok">R0'</div><div class="desc">+ <b>FP8 O 投影</b>（DeepGEMM <code>fp8_einsum</code>）</div>
+  <div class="lv ok">R1</div><div class="desc">+ <b>Unified KV</b>，暂存寻址 <code>auto</code> → token + hot（R1p：显式按页对照）</div>
+  <div class="lv ok">R2</div><div class="desc">+ <b>token buffer 256 槽</b>（原定的逐步 fault 检查在 PP 下死锁，已去掉）</div>
+  <div class="lv ok">R3</div><div class="desc">+ <b>Mooncake store</b>：字节核对、关闸门反例、中间分叉、多轮对话</div>
+  <div class="lv ok">R4</div><div class="desc"><b>全栈精度</b>（FP8 + token 寻址 + TB256 + store）</div>
+  <div class="lv ok">R5</div><div class="desc"><b>30 分钟 32 并发压测</b>（R5b：512 槽；R5c：去掉 FP8）</div>
+  <div class="lv warn">R6</div><div class="desc"><b>AgentX p64 ukv-store × 2</b> — 0 致命，但 P 端抢占</div>
+</div>
+
+<table>
+<tr><th style="width:6%">层</th><th style="width:15%">用例</th><th>关键数据</th><th style="width:9%">结论</th></tr>
+<tr><td>R0</td><td><code>RB_0bf</code></td><td>每卡权重 102.24 / 99.41 GiB；TTFT 5.14 s / TPOT 17.2 ms / 32×16K 墙钟 165.3 s（M5b 5.13 / 17.2 / 165.3）；严格 21/21、宽松 24/23；启动内 TV 0.060（= M5b A/A）</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>R0'</td><td><code>RB_0</code></td><td>两段日志 <code>wo_a ... fp8 block quant</code>，P 选 DeepGEMM 内核；每卡可用 KV 多约 0.9 GiB；TTFT 4.66 s（快于 bf16）、TPOT 17.4 ms、墙钟 149.9 s；宽松 23/24</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>R1</td><td><code>RB_1</code></td><td>8 个 peer fetch READY，两段各 15 个 C4A 层；101 次 warm release 全部 8 个 rank；暂存区每卡 324 MiB（M5b 按页 3,672 MiB），D 可用 KV 19.2 GiB（M5b 15.0）；第二次请求 32/32 命中到 prompt 边界；7.42 s / 20.8 ms / 283.8 s；TV 对 R0' 0.068 / 0.057</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>R1p</td><td><code>RB_1page</code></td><td>64 行 × 768 页、每卡 3,672 MiB；性能同 R1；宽松 24/24；TV 对 R1 0.050 / 0.054</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>R2</td><td><code>RB_2</code></td><td>8 个 D worker "256 slots x 15 CSA layers x 64 ids"；READY、quorum、命中与 R1 逐条相同；宽松 24/22；TV 对 R1 0.070 / 0.053；bs1 下 TPOT 21.2 ms（+2%）</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>R2</td><td><code>RB_2rec</code> 观测</td><td>miss record 7 窗口 × 64 步：12,078,146 个远端 token 命中 6,160,739 个（51.0%），<code>fill_mismatch</code> 全为 0</td><td><span class="tag blue">观测</span></td></tr>
+<tr><td>R3</td><td><code>RB_3S1</code></td><td>store 命中 = 本地；125,960 / 326,960 / 460,960 页 0 差异；43,670 个 key、167,536 次 get 全部等于 put（与 M5b 完全相同）</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>R3</td><td><code>RB_3S5b</code> 关闸门</td><td>34,088 页不同，恰在第 1–30 组（30 个 C4A 层）；428 次 get ≠ put</td><td><span class="tag ok">反例成立</span></td></tr>
+<tr><td>R3</td><td><code>RB_3MF</code></td><td>中间分叉 store 命中 16,384 / 20,480 = 期望；检查点 10/10</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>R3</td><td><code>RB_mt</code></td><td>chat / tools 第二轮命中到第一轮回答边界，thinking 只到 prompt 边界，与 M5b 逐个相同；90,786 个 key、509,440 次 get 全部一致</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>R4</td><td><code>RB_acc</code></td><td>宽松 25/25、严格 17/18（R0' 23/24、16/17）；两次请求选项一致 25/32（M5b 原生 24/32）；TV 对 R0' 0.060 / 0.069；导出 170/170</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>R5</td><td><code>RB_stress</code></td><td>1,405 个请求 0 错误；1,406 次 quorum 全齐；PP 采样广播逐条配对 D 每 TP 35,935 次、P 567 次，0 不一致；导出 2,564/2,564；运行期 0 次非法访问</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>R5b</td><td><code>RB_stress_tb512</code></td><td>1,605 个请求 0 错误；广播配对 0 不一致；导出 3,117/3,117</td><td><span class="tag ok">通过</span></td></tr>
+<tr><td>R5c</td><td><code>RB_stress_bf</code>（可选）</td><td>1,616 个请求，4 个错误全是测试代理 keep-alive 竞争（请求没进到 D）；其余判据同 R5</td><td><span class="tag blue">已量化</span></td></tr>
+<tr><td>R6</td><td>AgentX r1 / r2</td><td>两次 0 致命、0 handoff 失败；restore 401/401、388/388；导出 400/400、386/386；按步写 2,522 / 2,524 全部完成；总复用 73.5% / 76.2%；<b>P 抢占 20 / 20 次</b>（D 0）</td><td><span class="tag warn">部分通过</span></td></tr>
+</table>
+<p class="small">全部双机用例 0 孤儿进程；Xid 只出现在关停之后（ATOMIC 型），运行期 0 条。</p>
+
+<!-- ============================================================ -->
+<h2><span class="num">6</span>关键对比</h2>
+
+<h3>6.1 按 token 寻址把暂存区换成了 KV 容量（完整 Pro，D 每卡）</h3>
+<div class="bars">
+  <div class="bar"><span class="label">暂存区 · 按页（M5b / R1p）</span><span class="track"><span class="fill red" style="width:100%;display:block"></span></span><span class="val">3,672 MiB</span></div>
+  <div class="bar"><span class="label">暂存区 · 按 token（R1）</span><span class="track"><span class="fill green" style="width:8.8%;display:block"></span></span><span class="val">324 MiB</span></div>
+  <div class="bar"><span class="label">D 可用 KV · 按页</span><span class="track"><span class="fill gray" style="width:78%;display:block"></span></span><span class="val">15.0 GiB</span></div>
+  <div class="bar"><span class="label">D 可用 KV · 按 token</span><span class="track"><span class="fill blue" style="width:100%;display:block"></span></span><span class="val">19.2 GiB（+28%）</span></div>
+</div>
+
+<h3>6.2 token buffer 槽位数</h3>
+<div class="bars">
+  <div class="bar"><span class="label">命中率 · 256 槽</span><span class="track"><span class="fill gold" style="width:51%;display:block"></span></span><span class="val">51.0%</span></div>
+  <div class="bar"><span class="label">命中率 · 512 槽</span><span class="track"><span class="fill green" style="width:70.7%;display:block"></span></span><span class="val">70.7%</span></div>
+  <div class="bar"><span class="label">无槽可淘汰而丢弃 · 256 槽</span><span class="track"><span class="fill red" style="width:100%;display:block"></span></span><span class="val">1,902,724</span></div>
+  <div class="bar"><span class="label">无槽可淘汰而丢弃 · 512 槽</span><span class="track"><span class="fill green" style="width:2.2%;display:block"></span></span><span class="val">41,811</span></div>
+</div>
+<p>Pro 每层每步约 270 个远端 token，256 槽装不下。但在 bs1 和 32 并发两种负载下，解码步时延都没有因槽位增加而下降（bs1 TPOT 21.2 ms 不变；压测 71.4 对 71.5 ms），说明这两种负载下远端取数不是瓶颈。</p>
+
+<h3>6.3 30 分钟压测（32 并发）</h3>
+<table>
+<tr><th>用例</th><th>配置</th><th class="n">请求</th><th class="n">错误</th><th class="n">tok/s</th><th class="n">TTFT p50</th><th class="n">TPOT p50</th></tr>
+<tr><td><code>M5b_2s</code>（旧树）</td><td>无 store</td><td class="n">283</td><td class="n">0</td><td class="n">35.8</td><td class="n">222.8 s</td><td class="n">22.2 ms</td></tr>
+<tr><td><code>RB_stress</code></td><td>store + TB256 + FP8</td><td class="n">1,405</td><td class="n">0</td><td class="n">196.9</td><td class="n">7.8 s</td><td class="n">71.4 ms</td></tr>
+<tr><td><code>RB_stress_tb512</code></td><td>store + TB512 + FP8</td><td class="n">1,605</td><td class="n">0</td><td class="n">226.6</td><td class="n">6.94 s</td><td class="n">71.5 ms</td></tr>
+<tr><td><code>RB_stress_bf</code></td><td>store + TB256，bf16</td><td class="n">1,616</td><td class="n">4*</td><td class="n">227.2</td><td class="n">5.75 s</td><td class="n">74.1 ms</td></tr>
+</table>
+<p>开 store 之后 P 不再饱和（TTFT 从 222.8 s 降到 7 s 左右），瓶颈转到 D 的 32 路并发解码，所以 TPOT 变大、吞吐大涨。FP8 的净贡献：TPOT −3.7%（71.4 对 74.1 ms），每卡 KV 多约 0.9 GiB。吞吐、TTFT 在闭环压测里受 P 端 restore 提交率主导，单次运行不做归因。<span class="small">* 测试代理连接池竞争，见 §7。</span></p>
+
+<h3>6.4 AgentX</h3>
+<table>
+<tr><th>运行</th><th class="n">总复用（本地 + store）</th><th class="n">请求</th><th class="n">tok/s</th><th class="n">TTFT 均值</th><th class="n">ITL 均值</th><th class="n">抢占 P / D</th></tr>
+<tr><td>单机 Flash p128 · <code>headck4</code> 参照</td><td class="n">92.1%</td><td class="n">897</td><td class="n">316</td><td class="n">33.7 s</td><td class="n">206 ms</td><td class="n">0 / 0</td></tr>
+<tr><td>单机 Flash p128 · 新树 auto → token</td><td class="n">92.3%（66.3 + 26.0）</td><td class="n">992</td><td class="n">511.9</td><td class="n">127.0 s</td><td class="n">45.1 ms</td><td class="n">0 / 0</td></tr>
+<tr><td>单机 Flash p128 · 新树 显式按页</td><td class="n">91.9%（67.8 + 24.1）</td><td class="n">869</td><td class="n">470.2</td><td class="n">154.9 s</td><td class="n">39.8 ms</td><td class="n">0 / 0</td></tr>
+<tr><td>双机 Flash p128 · 旧树参照</td><td class="n">92.0% / 91.9%</td><td class="n">1,007 / 1,012</td><td class="n">382 / 387</td><td class="n">36.7 / 41.1 s</td><td class="n">173 / 161 ms</td><td class="n">0 / 0</td></tr>
+<tr><td>双机 <b>完整 Pro</b> p64 · r1 / r2</td><td class="n">73.5% / 76.2%</td><td class="n">335 / 322</td><td class="n">157.1 / 155.0</td><td class="n">150.6 / 156.2 s</td><td class="n">65.3 / 64.3 ms</td><td class="n"><b>20 / 0</b>，<b>20 / 0</b></td></tr>
+</table>
+<p>单机 Flash：复用与旧参照差 0.2 个点以内；D 的 ITL 从约 206 ms 降到 40–45 ms，会话推进变快，P 收到的请求增多，工作点移到 P 端排队（TTFT 上升、吞吐 +49–62%）。完整 Pro：本地前缀几乎留不住（约 2%），复用几乎全靠 store。</p>
+
+<!-- ============================================================ -->
+<h2><span class="num">7</span>发现与遗留</h2>
+<div class="row">
+  <div class="card bad">
+    <h3>PP 下逐步 fault 共识死锁 <span class="tag bad">M5 既有缺陷</span></h3>
+    <b>原理：</b>见 §1.2 的"流水线并行的通信约束"——跨段集合通信插在上游发出激活之前，必然循环等待。<br>
+    <b>仓库：</b><code>UNIFIED_KV_DEBUG_CHECK_FAULT=1</code> 时，<code>GPUModelRunner.execute_model</code> 在 PP &gt; 1 下用 <code>get_world_group()</code> 做 gloo all-reduce（约第 5596 行），而非最后一段要到第 5640 行才返回 <code>IntermediateTensors</code>、由 <code>gpu_worker</code> 异步发出。第 0 段卡在 all-reduce，第 1 段卡在接收，第一个真实解码步 300 s 后 RPC 超时。rebase 前的 <code>1c8f3cbb55</code> 一模一样，以前的 PP 用例都没开过这个开关。<br>
+    <b>修复方向：</b>PP 下改用本段 TP 组做共识；或把全局共识挪到激活发出之后。现场保留在 A 的 <code>runs/RB_2_checkfault_deadlock</code>。
+  </div>
+  <div class="card warn">
+    <h3>完整 Pro 的 AgentX：P 端 KV 不足 <span class="tag warn">容量</span></h3>
+    每卡权重 102 GiB，P 只剩约 22 GiB 做 KV；AgentX 输入均值 99K、p90 181K、最大 249K token，64 路并发。发送窗口内 P 的 KV 占用约 83%、p99 99.5%，两次各 20 次抢占重算。r2 另有 1 个请求的导出因页已回收被安全跳过（导出拒绝写入不完整前缀）。需要给 P 更多卡或降并发。
+  </div>
+</div>
+<div class="row">
+  <div class="card warn">
+    <h3>token buffer 256 槽偏小</h3>
+    命中 51%（512 槽 71%），丢弃 190 万对 4 万；但两种负载下解码时延都没体现收益，bs1 开 buffer 还有约 2% 的额外开销。
+  </div>
+  <div class="card gray">
+    <h3>测试代理 keep-alive 竞争 <span class="tag gray">框架</span></h3>
+    R5c 的 4 个错误：代理在复用的连接上向 D 发请求，恰逢 D 的 uvicorn 空闲 5 s（<code>VLLM_HTTP_TIMEOUT_KEEP_ALIVE</code>）后关连接，读响应头时 <code>httpcore.ReadError</code>。可在代理里对"响应头之前的 ReadError"重试。
+  </div>
+</div>
+<div class="row">
+  <div class="card gray">
+    <h3>restore 未提交 <span class="tag gray">既有行为</span></h3>
+    32×16K 段的 28 次 <code>remote_cancelled</code> 在旧树 <code>M5b_2</code> 上完全相同；压测下 restore 提交 1,160 / 1,306（TB256）、1,513 / 1,606（TB512），其余以 <code>remote_cancelled</code> 为主、少量超时，回退重算，请求仍成功。
+  </div>
+  <div class="card gray">
+    <h3>P 端 TileLang 冷编译</h3>
+    新 token 数形状触发 JIT，PP 下两段串行叠加约 17 s（<code>RB_3MF</code> 一次 34.6 s），与 Unified KV 无关；预热没覆盖这些形状。
+  </div>
+  <div class="card gray">
+    <h3>READY 计数假象</h3>
+    B 上 worker 卡死时它最后几行日志到关停才并入 A 的合并日志，框架报 7/8 READY，实际 8 个都 READY。只在挂住时出现。
+  </div>
+</div>
+
+<!-- ============================================================ -->
+<h2><span class="num">8</span>测试框架改动（只改框架，不改产品代码）</h2>
+<table>
+<tr><th style="width:36%">文件</th><th>改动</th></tr>
+<tr><td><code>unified_kv_pp_2node/run_pd_2node.sh</code></td><td><code>UKV_DSV4_O_PROJ_FP8</code>（O 投影走 FP8）、<code>UKV_P_DEEP_GEMM</code>（P 的 dense FP8 linear 切到 DeepGEMM）</td></tr>
+<tr><td><code>unified_kv_pp_2node/queue_rb.sh</code></td><td>R0–R5 全部用例，以及观测用例 <code>RB_2rec</code> / <code>RB_2rec512</code>；PP 用例不设逐步 fault 检查</td></tr>
+<tr><td><code>unified_kv_pp_2node/queue_rb_agentx.sh</code></td><td>R6 两次 AgentX</td></tr>
+<tr><td><code>rebase_transfer_opt_20261030/</code></td><td>单测套件、worktree 建立、算子对照、L3 队列、判读、C 非必须项队列</td></tr>
+<tr><td><code>mooncake_store_20261019/queue_ck.sh</code></td><td>接受 <code>CKR_</code> 前缀（新树重跑、独立目录）</td></tr>
+<tr><td>AgentX（仓库外，原件 <code>*.pre_rb1</code>）</td><td>双机：<code>headrb1</code> 变体、FP8 / DeepGEMM 开关、token buffer 槽数、P 显存比例、<code>UKV_MODEL_PATH</code>（<code>env.sh</code> 写死 Flash）；单机：<code>headrb1</code> 变体、<code>UKV_D_STAGING_ADDRESSING</code></td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h2><span class="num">9</span>最终状态</h2>
+<div class="row">
+  <div class="card ok">
+    <h3>Git</h3>
+    <code>unified_kv_deepseekV4_flash</code> = <code>ukv/rebased</code> = <code>c4b4216bd0</code><br>
+    上游 <code>origin/unified_kv_deepseekV4_flash</code> = <code>45aa992b85</code>：ahead 6 / behind 0，<b>未 push</b><br>
+    rebase 前历史：<code>backup/ukv-dsv4-flash-pre-rebase-20261030</code>（<code>1c8f3cbb55</code>）<br>
+    产品代码与参照合并 <code>tmp/merge-oracle</code> 完全一致
+  </div>
+  <div class="card gray">
+    <h3>保留的产物</h3>
+    临时分支 <code>tmp/merge-oracle</code>、<code>ukv/squashed</code>；worktree <code>/dockerdata/wt-ukv-old</code>、<code>wt-ukv-up</code>；冻结树 <code>headrb1*</code>（A、B）；A 上 <code>RB_2rec*/miss_record</code> 原始数据（共 66 GB）；扩展备份 <code>/tmp/ukv_so_backup_20261030/</code>。两机 GPU 空闲，MPS 与 Mooncake 已停。
+  </div>
+</div>
+<div class="row">
+  <div class="card warn">
+    <h3>待决定</h3>
+    <ol style="margin:4px 0 0;padding-left:20px">
+      <li>是否 push（快进）。</li>
+      <li>是否在产品代码里修复 PP 下的 fault 共识死锁。</li>
+    </ol>
+    <span class="small">工作区里 <code>unified_kv_pp_20261027/report_unified_kv_pp.html</code> 在 10-30 17:05 被会话外修改过，未提交，也未被改动。</span>
+  </div>
+  <div class="card gray">
+    <h3>出处</h3>
+    计划与逐项结果：<code>pd_dsv4_run/PLAN_rebase_transfer_opt.md</code> §1.2<br>
+    汇总：<code>pd_dsv4_run/PLAN_mooncake_store_unified_kv.md</code> §9.19<br>
+    命令记录：<code>history_command</code>（10-30 05:50 一节）<br>
+    双机运行目录：<code>pd_dsv4_run/unified_kv_pp_2node/runs/RB_*</code>；AgentX：<code>/dockerdata/agentx_repro/runs/sweep_headrb1_*</code>
+  </div>
+</div>
+
+</body>
+</html>

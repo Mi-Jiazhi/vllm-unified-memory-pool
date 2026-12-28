@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>DeepSeek V4 Pro · 12 节点三组 32 卡布局 · AgentX p128 / p256</title>
+<style>
+body{{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1180px;margin:24px auto;padding:0 20px;color:#1f2937;line-height:1.6}}
+h1{{font-size:24px}} h2{{font-size:19px;border-bottom:1px solid #e5e7eb;padding-bottom:4px;margin-top:34px}} h3{{font-size:16px;margin-top:22px}}
+table{{border-collapse:collapse;width:100%;font-size:13px;margin:10px 0}} th,td{{border:1px solid #e5e7eb;padding:5px 7px;text-align:right}}
+th{{background:#f3f4f6}} td:first-child,th:first-child{{text-align:left}} tr.ref td{{color:#6b7280;background:#fafafa}}
+.tldr{{background:#eff6ff;border-left:4px solid #2563eb;padding:10px 16px}} .warn{{background:#fef2f2;border-left:4px solid #dc2626;padding:10px 16px}}
+.charts{{display:grid;grid-template-columns:1fr 1fr;gap:12px}} .chart{{width:100%;border:1px solid #e5e7eb;border-radius:6px}}
+.ct{{font-size:13px;font-weight:600}} .ax{{font-size:10px;fill:#6b7280}} .lg{{font-size:12px;font-weight:600}} .grid{{stroke:#f3f4f6}}
+code{{background:#f3f4f6;padding:1px 4px;border-radius:3px;font-size:12px}} .small{{font-size:12px;color:#6b7280}}
+</style></head><body>
+<h1>DeepSeek V4 Pro · 12 节点三组 32 卡布局并行压测（AgentX p128 / p256）</h1>
+<p class="small">2026-11-03 01:04–05:40 三组同时运行。vLLM 原生 P/D 分离（NIXL 交接，不开 Unified KV），chunked prefill 8192，每组 Mooncake store 700 GB，
+P 间按会话粘性路由，发送窗口 1800 s + grace 600 s，D <code>max-num-seqs</code> / capture 128。计划与执行记录：<code>pd_dsv4_run/PLAN_agentx_12node_layouts.md</code>。</p>
+
+<div class="tldr"><b>结论先行</b>（已补测 p32 / p64；完整分析见 <code>report_agentx_12node_detail.html</code>）
+<ul>
+<li><b>补测 p32 / p64 后的全貌</b>：窗口内输出 tok/s，A 488 / <b>782</b> / 381 / 241，B 419 / 121 / 93 / 20，C 190 / 300 / <b>430</b> / 23（p32 / p64 / p128 / p256）。
+每组都有一个由 D 的 KV 容量决定的悬崖：B 在 p64、A 在 p128、C 在 p256 越过。悬崖之前吞吐由 D 的解码算力决定（D GPU 97–100%、0 抢占），A 的两个 TP8 D 最强，
+p64 的 782 tok/s 是本轮最高（高于 S1 p256 的 734）；C 的 PP4×TP2 D 小批解码慢（p32 ITL 77 ms），只在 p128 胜出。选型：p32 / p64 → A，p128 → C。</li>
+<li><b>三组的瓶颈都在 D 的 KV 容量，不在 P。</b>AgentX 每条请求平均约 8–9 万 token 上下文，单机 TP8 的 D 只有 0.85M token KV，约能同时驻留 10 条。
+D 一旦写满，原生 vLLM 会抢占正在解码的请求并<b>在 D 上本地重算整个 prompt</b>，D 的吞吐随之塌陷；P 的排队是 D 反压造成的次生现象。</li>
+<li><b>A（2P2D）</b>：p128 窗口内 {a_out} tok/s。P 有排队（均值 {a_pq} s），但 TTFT 均值 {a_ttft} s 主要来自 D：两个 D 按请求轮询，
+D₁ 拿到更多长上下文，KV 均值 {a_d1kv}、等待 {a_d1wait} 条、抢占 {a_d1pre} 次，而 D₀ 只有 {a_d0kv}。</li>
+<li><b>B（3P1D）</b>：把一台 D 改成 P 之后，P 排队基本消失（均值 {b_pq} s，P GPU 平均只有 {b_pgpu}%），但唯一的 D 立刻成为硬瓶颈：
+D 排队 {b_dq} s、抢占 {b_dpre} 次，p128 吞吐跌到 {b_out} tok/s——D 接纳瓶颈被完全暴露。</li>
+<li><b>C（3P1D 同机 PP4×TP2）</b>：同样 8 卡，D 的 KV 从 0.85M 变成 3.08M token（≈3.6×）。p128 是 p128 下唯一健康的布局：{c_out} tok/s、TTFT {c_ttft} s、
+D 平均 {c_drun} 条在跑、0 抢占；代价是 ITL {c_itl} ms（A 为 {a_itl} ms），每步要串行经过 4 段。p256 时 D 的 KV 最终仍被写满，一次抢占 103 条后进入重算活锁，窗口内吞吐跌到约 23 tok/s。</li>
+<li>参照 S1（P、D 各 16 卡 PP2-TP8，D 有 10.4M token KV）p256 窗口内 {s1_out} tok/s，D KV 峰值仅 29%、0 抢占；本轮三组没有一组在 p256 下保持稳态。</li>
+</ul></div>
+
+<h2>1. 原理</h2>
+<h3>1.1 P/D 分离下的 KV 生命周期与反压</h3>
+<p>拉取式 P/D 分离中，P 完成 prefill 后并不立刻释放该请求的 KV，而是持有到 D 把它读走（或租约过期）。D 只有在本地为该请求分配到足够的 KV 块后才发起拉取。
+于是 D 的 KV 容量决定了“同时在解码的请求数”，而当 D 没有空间时，已完成 prefill 的请求的 KV 会滞留在 P 上，P 的 KV 被占满后新的 prefill 也只能排队。
+这就是 D 容量不足向上游传导的反压：表面上看是 P 在排队，根因却在 D。</p>
+<h3>1.2 KV 写满时的抢占与重算</h3>
+<p>连续批处理的调度器在下一步需要为正在解码的请求追加 KV 块而无块可用时，会按后到先出抢占请求、释放其全部 KV，之后再从头计算它的 prompt。
+在单机推理里这只是“多做一次 prefill”；但在 P/D 分离的 D 上，被抢占请求的 KV 是从 P 拉来的，原生实现不会重新拉取，而是让 D 自己重算整个上下文。
+D 为解码配置（cudagraph、无前缀缓存），重算一个 8 万 token 的上下文极慢；被抢占的请求又排在等待队列最前面，导致新请求的 KV 拉取完全停止——系统落入几乎零产出的活锁。</p>
+<h3>1.3 并行方式与 KV 容量</h3>
+<p>MLA 的 latent KV 在张量并行的各 rank 上复制，每 token 的 KV 字节数不随 TP 变化；流水并行则让每个 rank 只存自己那一段层。
+所以同样 8 卡，PP4×TP2 每卡只存 1/4 层，KV token 容量约为 TP8 的 4 倍（实测 3.6 倍，四段层数不均、首末段多 embedding / lm_head）。代价是每个解码步要串行经过 4 段，单步时延上升。</p>
+<h3>1.4 会话粘性</h3>
+<p>多轮 agent 会话的每一轮都是上一轮的前缀加增量。把会话固定在一个 P 上可以命中 P 的 GPU 前缀缓存；轮询会把相邻轮次打散到不同 P，只能靠共享的外部 KV 存储命中。</p>
+
+<h2>2. 仓库与部署映射</h2>
+<ul>
+<li>脚本 <code>agentx_12node_20261103/scripts12n/</code>：<code>run_case_12n.py</code> 按组生成实例拓扑（角色、TP、PP、主机、<code>--device-ids</code>、端口），
+<code>start_inst.sh</code> 启动一台机器上的一个实例分片；每个 P 用 <code>MultiConnector[NixlConnector producer, MooncakeStoreConnector kv_both]</code>，D 用 <code>NixlConnector consumer</code>。</li>
+<li><code>ukv_proxy.py --sticky-prefill</code>：AIPerf 开 <code>AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID</code>，每个请求带会话 ID（子代理带父会话 ID）；
+新根会话分给最近 15 分钟活跃会话最少的 P，子代理跟随父会话；<b>D 仍按请求轮询</b>。</li>
+<li>采样 <code>kv_sampler_12n.py</code>（每实例 <code>/metrics</code> + 32 张 GPU，1 Hz），含 vLLM 的 <code>request_queue_time</code> / <code>request_prefill_time</code> / <code>request_decode_time</code> 直方图；
+分析 <code>analyze_12n.py</code>。P 的新计算 token 速率取自引擎日志的 “Avg prompt throughput”（只计实际计算的 token）：P 被 KV 堵住时，调度器每一步都会对排队请求重新查询前缀缓存，
+<code>prefix_cache_queries_total</code> 会被放大几十到上百倍，不能再用 “queries − hits”。</li>
+<li>分组：A = 130.71 / 129.243 / 130.177 / 130.253；B = 131.123 / 131.101 / 128.250 / 24.137；C = 26.15 / 26.110 / 25.205 / 27.103（第一台为头节点：代理、store、AIPerf）。</li>
+</ul>
+
+<h3>2.1 实验配置</h3>
+<table><tr><th>项</th><th>值</th></tr>
+<tr><td>模型 / 代码</td><td>DeepSeek-V4-Pro b5968e91（MXFP4 专家走 Marlin），<code>headrb1_fix</code> 树，与 S1 相同</td></tr>
+<tr><td>P</td><td>MoE-TP（不开 EP）、<code>--enforce-eager</code>、prefix caching、<code>max-num-seqs 128</code>、显存 0.92、Nixl + Mooncake store</td></tr>
+<tr><td>D</td><td>MoE-TP、<code>FULL_AND_PIECEWISE</code> cudagraph、capture 128、<code>max-num-seqs 128</code>、显存 0.90、无 prefix caching</td></tr>
+<tr><td>共同</td><td>chunked prefill 8192、KV fp8、<code>max-model-len 262144</code>、FP8 O 投影、DeepGEMM dense linear、<code>PYTHONHASHSEED=0</code>、每档全部重启</td></tr>
+<tr><td>负载</td><td>AIPerf <code>inferencex-agentx-mvp</code>（cc-traces-weka 256K），并发 128 / 256，串行 warmup，发送窗口 1800 s + grace 600 s，thinking high</td></tr>
+<tr><td>store</td><td>每组头节点一个 Mooncake master + 700 GB pool owner（RDMA <code>mlx5_bond_1</code>）</td></tr>
+<tr><td>硬件</td><td>12 × 8 H20-3e（141 GB），每组 4 台 32 卡；组 C 段间 NCCL 实测 21–23 GB/s</td></tr>
+</table>
+
+<h3>2.2 冒烟（16 并发，各组一次）</h3>
+<table><tr><th>组</th><th>正确性 / 交接</th><th>store reset 后命中 token</th><th>P₀ 冷 prefill 16K / 64K / 128K (s)</th><th>热前缀 64K+6K (s)</th><th>16 并发 ITL (ms)</th><th>warmup 每条 (s)</th></tr>
+{smoke}</table>
+<p class="small">PP4×TP2 的 P 对长 prompt 更快（相邻 chunk 在四段间流水），对短 prompt 和热前缀更慢（每个 chunk 都要串行经过四段）；低并发 ITL 约为 TP8 的 1.9 倍。</p>
+
+<h2>3. 结果</h2>
+<h3>3.1 吞吐与时延</h3>
+<table><tr><th>组</th><th>档</th><th>输出 tok/s（窗口内）</th><th>每卡</th><th>含 grace</th><th>TTFT 均值 / p90 (s)</th><th>ITL 均值 (ms)</th><th>完成 / 取消 / 错误</th></tr>
+{perf}</table>
+<p class="small">“窗口内”按每条请求首 token 到结束均摊其输出 token、截取 1800 s 发送窗口（与 S1 报告同口径）；“含 grace”为 AIPerf 自报。p256 三组的取消数都很高：grace 结束时大量请求仍卡在 D。</p>
+
+<h3>3.2 请求等在哪里（发送窗口内）</h3>
+<table><tr><th>组</th><th>档</th><th>P 排队 s</th><th>P prefill s</th><th>P 等待条数（和）</th><th>P KV 占用（最高的 P）</th><th>P GPU</th>
+<th>D 排队 s</th><th>D 在跑</th><th>D 等待</th><th>D KV 占用</th><th>D 抢占</th><th>D GPU</th></tr>
+{where}</table>
+<p class="small">排队 / prefill 时间是 vLLM 请求直方图在窗口内的增量均值（按完成请求数加权）；D 的“排队”包含等待 KV 空间与等待 KV 拉取。多个 D 用 “/” 分隔（D₀ / D₁）。</p>
+
+<div class="charts">{charts}</div>
+
+<h3>3.3 KV 容量</h3>
+<table><tr><th>组</th><th>P 实例 KV token</th><th>D 实例 KV token</th><th>D 能同时装下的 85K token 长请求数</th></tr>{cap}</table>
+<p class="small">85K 约为本轮请求的平均输入。实际在跑的请求里子代理的短上下文占多数，所以在跑条数可以高于这一列（C p128 平均 91 条、KV 73%）；
+这一列衡量的是“长请求同时解码”的上限，也正是 D 写满时被抢占的那部分。</p>
+
+<h3>3.4 P 的新计算量与前缀复用</h3>
+<table><tr><th>组</th><th>档</th><th>P 新计算 tok/s（各 P 之和）</th><th>前缀复用估计</th><th>store 峰值 / 容量 GB</th></tr>{reuse}</table>
+<p class="small">复用估计 = 1 − 新计算 token / 窗口内拿到首 token 的请求的输入 token 之和；只在取消少于 10% 的档位给出（否则大量已 prefill 的请求没有首 token，估计无意义）。
+C p128 的 91% 来自粘性路由加上 P 的 KV 足够大，能把会话前缀留在 GPU 上。</p>
+
+<h2>4. 三个问题的回答</h2>
+<h3>A · 目标负载下是否主要排在 P？</h3>
+<p><b>不是。</b>P 确有排队（p128 均值 {a_pq} s），但它主要是 D 的反压：P 的 GPU 只有三成左右在算，P 的 KV 却常年 60–85% 被“已 prefill、等 D 拉取”的请求占着，
+P 的等待原因几乎全是 <code>capacity</code>。真正的大头在 D：D 侧排队均值 {a_dq} s，且两个 D 严重不均——轮询按请求数分配，而请求的上下文长度差别很大，
+D₁ 被写满并开始抢占重算，D₀ 却只用了约四分之一的 KV。</p>
+<h3>B · 把一台 D 改成 P，是否缓解 P 排队、暴露 D 接纳瓶颈？</h3>
+<p><b>两者都是，而且后者压倒前者。</b>P 排队降到 {b_pq} s（p128），三台 P 大部分时间空闲；唯一的 D（0.85M token）同时只能装下约 10 条请求，
+等待队列常驻 70–100 条、D 排队 {b_dq} s、抢占 {b_dpre} 次，吞吐比 A 低约四分之三。固定 32 卡时，对这种长上下文负载应当增加 D 的 KV 容量，而不是 P 的算力。</p>
+<h3>C · 只改并行与放置，性能与 KV 容量变了多少？</h3>
+<p><b>KV 容量约 3.6 倍（D 3.08M token），p128 吞吐比 A 高约 13%、TTFT 从 {a_ttft} s 降到 {c_ttft} s、几乎无取消；</b>ITL 从 {a_itl} ms 升到 {c_itl} ms
+（PP4 每步串行 4 段，且批更大）。p128 下 D 的 KV 占用逐步升到 0.9 以上但未溢出；p256 下在约第 5 分钟写满，随即一次抢占 103 条，此后 NIXL 拉取计数冻结、D 只在本地缓慢重算，
+吞吐塌陷。C 把“悬崖”推后了，但没有消除。</p>
+
+<h2>5. 关键机制：C p256 的塌陷过程</h2>
+<div class="warn">
+<p>D₀ 引擎日志（26.15，<code>runs12n/formal/C/C_p256/parts/d0_r0.log</code>）：03:49:17 KV 99.9%、在跑 100 条 → 下一条统计行在跑 1 条、等待 112 条、KV 7.1%，
+同时首次出现 prefill 元数据内核的 Triton JIT（D 开始在本地做 prefill）。此后 25 分钟：生成吞吐 0.2–4 tok/s，NIXL 成功传输计数停在 3,904 不再增长，
+KV 每分钟约增长 0.8%（≈2.5 万 token/min 的本地重算），等待队列升到 ~208 条，P 侧却几乎空闲。A、B 的 TP8 D 也经历同样的抢占重算（58–77 次 / 窗口），只是容量更小、更早进入、持续发生。</p>
+</div>
+
+<h2>6. 建议</h2>
+<ul>
+<li><b>先让 D 不抢占</b>：把 D 的接纳限制在 KV 能装下的范围（例如按 KV token 数而非条数限流：TP8 的 D 实际只能驻留约 10 条，<code>max-num-seqs 128</code> 远超容量），
+宁可让请求在 P 侧或代理侧排队，也不要进入“抢占 → 本地重算”。这一项不改变布局，单独重跑 A / C 即可看到差别。</li>
+<li><b>D 路由按负载而非轮询</b>：A 的两个 D 一个满一个空；按 D 的 KV 占用 / 在途 token 数选 D 能直接改善 A。</li>
+<li><b>固定 32 卡时优先给 D 容量</b>：C 的同机 PP4×TP2 比 TP8 多 3.6 倍 KV；S1 那样跨两机 PP2-TP8 的 D 有 10.4M token，在 p256 下仍只用到 29%。
+2P2D 若把两个 D 合成一个 PP2-TP8（跨两机），容量会是 A 的约 6 倍。</li>
+<li>本轮 p256 的三组数据只说明“都已越过悬崖”，不适合拿来比较布局优劣；比较布局请以 p128 为准，或在上述限流之后重测 p256。</li>
+</ul>
+
+<h2>7. 口径与偏差</h2>
+<ul>
+<li>与 S1 不同的项：分块 8192（S1 为 4096）、窗口 1800 s（S1 为 1200 s）、D <code>max-num-seqs</code> 128（S1 为 256）、P 间粘性路由（S1 只有一个 P）。</li>
+<li>A 的 p128 晚启动约 11 分钟：store 的 pool owner 首次启动后 1 s 自行退出（S1 记录过的偶发问题），脚本重试后正常。</li>
+<li>AIPerf warmup 是串行的：p128 / p256 分别 131 / 247 条，每条约 26 s（A）、22 s（B）、18 s（C，长 prompt 的 prefill 更快）；
+三组的计时窗口起点因此不同步，但每组内部的口径一致。</li>
+<li>A、B 的 TP8 D 在 KV 92–98% 时 19–21 条在跑、生成只有 5–10 tok/s，日志中同样出现 D 本地 prefill 内核的 JIT，说明它们也在抢占后本地重算。</li>
+<li>粘性路由下，各 P 的会话数接近（A p128 121 / 122，B p128 65 / 68 / 63），但请求数与输入 token 并不均衡（C p128 的 P₂ 只拿到约 2/3 的请求），这是按会话数均衡的固有代价。</li>
+</ul>
+</body></html>

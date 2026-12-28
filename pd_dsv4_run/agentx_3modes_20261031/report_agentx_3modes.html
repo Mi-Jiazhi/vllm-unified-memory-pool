@@ -1,0 +1,135 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<title>双机完整 DSv4 Pro：三种 P/D 布局的 AgentX p64 / p128</title>
+<style>
+body{font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1200px;margin:24px auto;padding:0 20px;color:#1f2328}
+h1{font-size:22px} h2{font-size:18px;border-bottom:1px solid #d0d7de;padding-bottom:4px;margin-top:32px} h3{font-size:15px}
+table{border-collapse:collapse;margin:10px 0;font-size:13px} th,td{border:1px solid #d0d7de;padding:4px 8px;text-align:right}
+th{background:#f6f8fa} td:first-child,td:nth-child(2){text-align:left}
+.charts{display:grid;grid-template-columns:1fr 1fr;gap:12px} .chart{width:100%;background:#fff;border:1px solid #eaeef2}
+.ct{font-size:13px;font-weight:600} .ax{font-size:11px;fill:#57606a} .bv{font-size:10px;fill:#1f2328} .grid{stroke:#eaeef2}
+.legend span{display:inline-block;margin-right:16px} .legend i{display:inline-block;width:12px;height:12px;margin-right:4px;vertical-align:-1px}
+.box{background:#f6f8fa;border-left:4px solid #0969da;padding:8px 14px;margin:12px 0} code{background:#f6f8fa;padding:1px 4px;border-radius:3px}
+</style></head><body>
+<h1>双机完整 DeepSeek V4 Pro：三种 P/D 布局的 AgentX p64 / p128</h1>
+<p>AgentX 256K（AIPerf 0.12.0 <code>inferencex-agentx-mvp</code>，seed 42，thinking=high，1800 s 发送窗口 + 600 s grace，每档全栈重启、store 清空）·
+Mooncake store 全局 600 GB · chunked prefill 8192 · 模式 1/2 用 <code>headrb1_fix</code>（<code>headrb1</code> + 调度器死锁修复），模式 3 用 <code>headrb1</code> · 2026-10-31 / 11-01</p>
+<div class="box">
+<p><b>结论。</b>同样 16 张 H20、同一套参数下，<b>原生 PP2×TP4（模式 2）在 p64 和 p128 都是最好的</b>：
+输出 334.8 / 383.2 tok/s（发送窗口内估计 407 / 456），TTFT 均值 11.8 / 104 s；p64 是 unified KV（模式 3）的 2.2 倍、原生 TP8 1P1D（模式 1）的 1.6 倍。</p>
+<ul>
+<li><b>模式 1（TP8）受 D 的 KV 容量限制，p128 不稳定。</b>TP8 的 P、D 每卡 KV 只有 PP2 的一半（约 99 万 / 85 万 token）。p64：211.9 tok/s、0 取消，D 的 GPU 98%、KV 81%、抢占 28 次。
+p128：一波异步 store 加载就能占满 P 的 KV，P 调度器进入循环等待（原代码两次永久死锁）；加修复后不再死锁，但反复强制释放、重新加载，输出只有 70.2 tok/s、103 条取消，没有稳定的工作点（表中标 †）。</li>
+<li><b>模式 3（unified KV）受 P 限制</b>：P 的 GPU 100%、KV 占用 82%，门外因 KV 不足排队 17 / 73，抢占 11 / 18 次。P 本地前缀命中只有 1–2%，每个 prompt 要新算 26–28% 的 token（模式 2 为 6–8%），
+P 每秒只能处理约 2 万 prompt token（模式 2 约 4.3 万）。D 有余量（GPU 75%），ITL 63.7 / 69.5 ms 最低。</li>
+<li><b>调度器缺陷（已修复，影响模式 1）</b>：队首请求分配失败即退出调度循环，加载已完成、占着显存的请求得不到放行也不能被抢占。修复后模式 1 p64 从 133.7 提到 211.9 tok/s（+58%），
+模式 2 两档变化在 2% 以内（修复没有触发）。</li>
+<li>T0：chunked prefill 4096 让每卡 KV 多 8–10%，但 TP8 的 prefill 慢 7.6–10.8%、PP2 的 128K 冷 prefill 慢 7.0%，保持 8192。600 GB store 从未成为瓶颈（峰值 115–235 GB）。</li>
+</ul></div>
+
+<div class="legend"><span><i style="background:#4e79a7"></i>模式 1 · 原生 1P1D TP8</span><span><i style="background:#59a14f"></i>模式 2 · 原生 PP2×TP4</span><span><i style="background:#e15759"></i>模式 3 · unified KV PP2×TP4</span></div>
+<div class="charts"><svg viewBox="0 0 520 230" class="chart"><text x="46" y="16" class="ct">输出吞吐（AIPerf，含 grace）</text><line x1="46" x2="510" y1="26.0" y2="26.0" class="grid"/><text x="40" y="30.0" class="ax" text-anchor="end">452</text><line x1="46" x2="510" y1="68.5" y2="68.5" class="grid"/><text x="40" y="72.5" class="ax" text-anchor="end">339</text><line x1="46" x2="510" y1="111.0" y2="111.0" class="grid"/><text x="40" y="115.0" class="ax" text-anchor="end">226</text><line x1="46" x2="510" y1="153.5" y2="153.5" class="grid"/><text x="40" y="157.5" class="ax" text-anchor="end">113</text><line x1="46" x2="510" y1="196.0" y2="196.0" class="grid"/><text x="40" y="200.0" class="ax" text-anchor="end">0</text><text x="162.0" y="218" class="ax" text-anchor="middle">p64</text><rect x="75.0" y="116.3" width="49.9" height="79.7" fill="#4e79a7"/><text x="99.9" y="112.3" class="bv" text-anchor="middle">211.9</text><rect x="133.0" y="70.1" width="49.9" height="125.9" fill="#59a14f"/><text x="157.9" y="66.1" class="bv" text-anchor="middle">334.8</text><rect x="191.0" y="137.8" width="49.9" height="58.2" fill="#e15759"/><text x="215.9" y="133.8" class="bv" text-anchor="middle">154.9</text><text x="394.0" y="218" class="ax" text-anchor="middle">p128</text><rect x="307.0" y="169.6" width="49.9" height="26.4" fill="#4e79a7"/><text x="331.9" y="165.6" class="bv" text-anchor="middle">70.2</text><rect x="365.0" y="51.9" width="49.9" height="144.1" fill="#59a14f"/><text x="389.9" y="47.9" class="bv" text-anchor="middle">383.2</text><rect x="423.0" y="129.0" width="49.9" height="67.0" fill="#e15759"/><text x="447.9" y="125.0" class="bv" text-anchor="middle">178.3</text><text x="510" y="16" class="ax" text-anchor="end">tok/s</text></svg><svg viewBox="0 0 520 230" class="chart"><text x="46" y="16" class="ct">发送窗口内输出吞吐（估计）</text><line x1="46" x2="510" y1="26.0" y2="26.0" class="grid"/><text x="40" y="30.0" class="ax" text-anchor="end">538</text><line x1="46" x2="510" y1="68.5" y2="68.5" class="grid"/><text x="40" y="72.5" class="ax" text-anchor="end">404</text><line x1="46" x2="510" y1="111.0" y2="111.0" class="grid"/><text x="40" y="115.0" class="ax" text-anchor="end">269</text><line x1="46" x2="510" y1="153.5" y2="153.5" class="grid"/><text x="40" y="157.5" class="ax" text-anchor="end">135</text><line x1="46" x2="510" y1="196.0" y2="196.0" class="grid"/><text x="40" y="200.0" class="ax" text-anchor="end">0</text><text x="162.0" y="218" class="ax" text-anchor="middle">p64</text><rect x="75.0" y="113.1" width="49.9" height="82.9" fill="#4e79a7"/><text x="99.9" y="109.1" class="bv" text-anchor="middle">262.6</text><rect x="133.0" y="67.6" width="49.9" height="128.4" fill="#59a14f"/><text x="157.9" y="63.6" class="bv" text-anchor="middle">406.8</text><rect x="191.0" y="138.6" width="49.9" height="57.4" fill="#e15759"/><text x="215.9" y="134.6" class="bv" text-anchor="middle">181.8</text><text x="394.0" y="218" class="ax" text-anchor="middle">p128</text><rect x="307.0" y="167.4" width="49.9" height="28.6" fill="#4e79a7"/><text x="331.9" y="163.4" class="bv" text-anchor="middle">90.5</text><rect x="365.0" y="51.9" width="49.9" height="144.1" fill="#59a14f"/><text x="389.9" y="47.9" class="bv" text-anchor="middle">456.3</text><rect x="423.0" y="135.2" width="49.9" height="60.8" fill="#e15759"/><text x="447.9" y="131.2" class="bv" text-anchor="middle">192.7</text><text x="510" y="16" class="ax" text-anchor="end">tok/s</text></svg><svg viewBox="0 0 520 230" class="chart"><text x="46" y="16" class="ct">TTFT 均值</text><line x1="46" x2="510" y1="26.0" y2="26.0" class="grid"/><text x="40" y="30.0" class="ax" text-anchor="end">480</text><line x1="46" x2="510" y1="68.5" y2="68.5" class="grid"/><text x="40" y="72.5" class="ax" text-anchor="end">360</text><line x1="46" x2="510" y1="111.0" y2="111.0" class="grid"/><text x="40" y="115.0" class="ax" text-anchor="end">240</text><line x1="46" x2="510" y1="153.5" y2="153.5" class="grid"/><text x="40" y="157.5" class="ax" text-anchor="end">120</text><line x1="46" x2="510" y1="196.0" y2="196.0" class="grid"/><text x="40" y="200.0" class="ax" text-anchor="end">0</text><text x="162.0" y="218" class="ax" text-anchor="middle">p64</text><rect x="75.0" y="173.1" width="49.9" height="22.9" fill="#4e79a7"/><text x="99.9" y="169.1" class="bv" text-anchor="middle">64.6</text><rect x="133.0" y="191.8" width="49.9" height="4.2" fill="#59a14f"/><text x="157.9" y="187.8" class="bv" text-anchor="middle">11.8</text><rect x="191.0" y="139.9" width="49.9" height="56.1" fill="#e15759"/><text x="215.9" y="135.9" class="bv" text-anchor="middle">158.5</text><text x="394.0" y="218" class="ax" text-anchor="middle">p128</text><rect x="307.0" y="90.0" width="49.9" height="106.0" fill="#4e79a7"/><text x="331.9" y="86.0" class="bv" text-anchor="middle">299.3</text><rect x="365.0" y="159.3" width="49.9" height="36.7" fill="#59a14f"/><text x="389.9" y="155.3" class="bv" text-anchor="middle">103.5</text><rect x="423.0" y="51.9" width="49.9" height="144.1" fill="#e15759"/><text x="447.9" y="47.9" class="bv" text-anchor="middle">406.8</text><text x="510" y="16" class="ax" text-anchor="end">s</text></svg><svg viewBox="0 0 520 230" class="chart"><text x="46" y="16" class="ct">ITL 均值</text><line x1="46" x2="510" y1="26.0" y2="26.0" class="grid"/><text x="40" y="30.0" class="ax" text-anchor="end">226</text><line x1="46" x2="510" y1="68.5" y2="68.5" class="grid"/><text x="40" y="72.5" class="ax" text-anchor="end">170</text><line x1="46" x2="510" y1="111.0" y2="111.0" class="grid"/><text x="40" y="115.0" class="ax" text-anchor="end">113</text><line x1="46" x2="510" y1="153.5" y2="153.5" class="grid"/><text x="40" y="157.5" class="ax" text-anchor="end">57</text><line x1="46" x2="510" y1="196.0" y2="196.0" class="grid"/><text x="40" y="200.0" class="ax" text-anchor="end">0</text><text x="162.0" y="218" class="ax" text-anchor="middle">p64</text><rect x="75.0" y="133.1" width="49.9" height="62.9" fill="#4e79a7"/><text x="99.9" y="129.1" class="bv" text-anchor="middle">83.8</text><rect x="133.0" y="144.5" width="49.9" height="51.5" fill="#59a14f"/><text x="157.9" y="140.5" class="bv" text-anchor="middle">68.6</text><rect x="191.0" y="148.2" width="49.9" height="47.8" fill="#e15759"/><text x="215.9" y="144.2" class="bv" text-anchor="middle">63.7</text><text x="394.0" y="218" class="ax" text-anchor="middle">p128</text><rect x="307.0" y="51.9" width="49.9" height="144.1" fill="#4e79a7"/><text x="331.9" y="47.9" class="bv" text-anchor="middle">191.8</text><rect x="365.0" y="135.8" width="49.9" height="60.2" fill="#59a14f"/><text x="389.9" y="131.8" class="bv" text-anchor="middle">80.1</text><rect x="423.0" y="143.8" width="49.9" height="52.2" fill="#e15759"/><text x="447.9" y="139.8" class="bv" text-anchor="middle">69.5</text><text x="510" y="16" class="ax" text-anchor="end">ms</text></svg></div>
+<h2>主结果</h2>
+<table><thead><tr><th>模式</th><th>档位</th><th>输出 tok/s（含 grace）</th><th>窗口内估计 tok/s</th><th>每卡 tok/s</th><th>TTFT 均值 / p90（s）</th><th>ITL 均值（ms）</th><th>完成 / 取消 / 错误</th><th>客户端在途均值</th><th>warmup</th><th>输入均值</th></tr></thead><tbody><tr><td>模式 1 · 原生 1P1D TP8</td><td>p64</td><td>211.9</td><td>262.6</td><td>13.24</td><td>64.6 / 195.9</td><td>83.8</td><td>479 / 0 / 0</td><td>35.6</td><td>46 min</td><td>98.3K</td></tr><tr><td>模式 1 · 原生 1P1D TP8</td><td>p128 †</td><td>70.2</td><td>90.5</td><td>4.39</td><td>299.3 / 921.1</td><td>191.8</td><td>207 / 103 / 0</td><td>47.4</td><td>82 min</td><td>91.7K</td></tr><tr><td>模式 2 · 原生 PP2×TP4</td><td>p64</td><td>334.8</td><td>406.8</td><td>20.93</td><td>11.8 / 25.0</td><td>68.6</td><td>781 / 1 / 0</td><td>32.6</td><td>37 min</td><td>98.6K</td></tr><tr><td>模式 2 · 原生 PP2×TP4</td><td>p128</td><td>383.2</td><td>456.3</td><td>23.95</td><td>103.5 / 160.9</td><td>80.1</td><td>948 / 4 / 0</td><td>88.0</td><td>65 min</td><td>84.4K</td></tr><tr><td>模式 3 · unified KV PP2×TP4</td><td>p64</td><td>154.9</td><td>181.8</td><td>9.68</td><td>158.5 / 287.4</td><td>63.7</td><td>323 / 0 / 0</td><td>38.2</td><td>54 min</td><td>99.5K</td></tr><tr><td>模式 3 · unified KV PP2×TP4</td><td>p128</td><td>178.3</td><td>192.7</td><td>11.14</td><td>406.8 / 562.1</td><td>69.5</td><td>397 / 21 / 0</td><td>93.2</td><td>98 min</td><td>88.7K</td></tr></tbody></table>
+<p>每卡吞吐按两台机器 16 张卡计。取消数为 grace 结束时仍未完成而被 AIPerf 取消的请求，不计入 TTFT/ITL，取消多的档位 TTFT 是下界。</p>
+<h2>容量、占用与瓶颈</h2>
+<table><thead><tr><th>模式</th><th>档位</th><th>P 每卡 KV（启动，各阶段）</th><th>D 每卡 KV（启动，各阶段）</th><th>P KV 占用 均值/峰值</th><th>D KV 占用 均值/峰值</th><th>P 运行 / 容量排队 / 等 store</th><th>D 运行 / 容量排队 / 等 KV</th><th>抢占 P / D</th><th>GPU 利用率 P / D</th></tr></thead><tbody><tr><td>模式 1 · 原生 1P1D TP8</td><td>p64</td><td>20.98 GiB · 0.99M</td><td>18.03 GiB · 0.85M</td><td>43% / 84%</td><td>81% / 100%</td><td>1.0 / 2.5 / 1.4</td><td>18.3 / 11.3 / 0.1</td><td>0 / 28</td><td>54% / 98%</td></tr><tr><td>模式 1 · 原生 1P1D TP8</td><td>p128 †</td><td>20.98 GiB · 0.99M</td><td>18.03 GiB · 0.85M</td><td>82% / 100%</td><td>68% / 100%</td><td>0.5 / 44.8 / 4.8</td><td>12.9 / 36.1 / 0.1</td><td>4 / 75</td><td>25% / 100%</td></tr><tr><td>模式 2 · 原生 PP2×TP4</td><td>p64</td><td>22.38/23.88 GiB · 2.04/2.07M</td><td>19.51/21.01 GiB · 1.78/1.81M</td><td>10% / 32%</td><td>49% / 67%</td><td>1.4 / 2.0 / 0.2</td><td>27.8 / 0.0 / 0.1</td><td>0 / 0</td><td>77% / 100%</td></tr><tr><td>模式 2 · 原生 PP2×TP4</td><td>p128</td><td>22.38/23.88 GiB · 2.04/2.07M</td><td>19.51/21.01 GiB · 1.78/1.81M</td><td>23% / 60%</td><td>60% / 98%</td><td>2.5 / 40.4 / 6.1</td><td>39.4 / 0.0 / 0.1</td><td>0 / 0</td><td>95% / 100%</td></tr><tr><td>模式 3 · unified KV PP2×TP4</td><td>p64</td><td>22.38/23.88 GiB · 1.50/1.52M</td><td>18.88/20.38 GiB · 1.27/1.28M</td><td>82% / 100%</td><td>31% / 63%</td><td>1.5 / 17.4 / 6.2</td><td>11.2 / 0.0 / 0.6</td><td>11 / 0</td><td>100% / 75%</td></tr><tr><td>模式 3 · unified KV PP2×TP4</td><td>p128</td><td>22.38/23.88 GiB · 1.50/1.52M</td><td>18.88/20.38 GiB · 1.27/1.28M</td><td>82% / 100%</td><td>35% / 60%</td><td>1.5 / 72.8 / 4.7</td><td>14.4 / 0.0 / 0.6</td><td>18 / 0</td><td>100% / 75%</td></tr></tbody></table>
+<p>KV token 数是 vLLM 启动日志的 <code>GPU KV cache size</code>，unified KV 的分块布局与原生不同，token 数只在同一模式内可比，GiB 可跨模式比较。
+队列与占用均为 30 分钟发送窗口内的 1 Hz 采样均值。</p>
+<h2>前缀复用与 store</h2>
+<table><thead><tr><th>模式</th><th>档位</th><th>P GPU 前缀命中 %</th><th>P store 命中 %</th><th>P 新计算 %</th><th>P 新计算 tok/s</th><th>store 读 GB（窗口）</th><th>store 写 GB（窗口）</th><th>store 峰值 GB</th></tr></thead><tbody><tr><td>模式 1 · 原生 1P1D TP8</td><td>p64</td><td>34.1</td><td>59.0</td><td>6.9</td><td>1,813</td><td>1,273.3</td><td>43.8</td><td>124.6</td></tr><tr><td>模式 1 · 原生 1P1D TP8</td><td>p128 †</td><td>前缀计数失真（安全阀反复释放与重查）</td><td></td><td></td><td></td><td></td><td></td><td>185.1</td></tr><tr><td>模式 2 · 原生 PP2×TP4</td><td>p64</td><td>87.1</td><td>7.4</td><td>5.5</td><td>2,370</td><td>130.1</td><td>61.8</td><td>141.9</td></tr><tr><td>模式 2 · 原生 PP2×TP4</td><td>p128</td><td>30.9</td><td>61.3</td><td>7.8</td><td>3,339</td><td>1,082.9</td><td>79.2</td><td>235.5</td></tr><tr><td>模式 3 · unified KV PP2×TP4</td><td>p64</td><td>1.8</td><td>72.5</td><td>25.6</td><td>5,188</td><td>619.1</td><td>30.5</td><td>115.2</td></tr><tr><td>模式 3 · unified KV PP2×TP4</td><td>p128</td><td>1.3</td><td>70.8</td><td>28.0</td><td>5,735</td><td>627.6</td><td>30.9</td><td>195.0</td></tr></tbody></table>
+<h2>T0：chunked prefill 分块 8192 vs 4096（单请求，直发 P）</h2>
+<table><thead><tr><th>布局</th><th>负载</th><th>8192（s）</th><th>4096（s）</th><th>变化</th></tr></thead><tbody><tr><td>PP2×TP4</td><td>冷 prefill 16K</td><td>5.04</td><td>4.69</td><td>-6.9%</td></tr><tr><td>PP2×TP4</td><td>冷 prefill 64K</td><td>15.87</td><td>16.61</td><td>+4.7%</td></tr><tr><td>PP2×TP4</td><td>冷 prefill 128K</td><td>31.59</td><td>33.79</td><td>+7.0%</td></tr><tr><td>PP2×TP4</td><td>热前缀 64K + 6K</td><td>2.94</td><td>2.74</td><td>-6.6%</td></tr><tr><td>PP2×TP4</td><td>P 每卡 KV GiB（最小阶段）</td><td>22.38</td><td>24.14</td><td>+7.9%</td></tr><tr><td>PP2×TP4</td><td>D 每卡 KV GiB（最小阶段）</td><td>19.51</td><td>21.27</td><td>+9.0%</td></tr><tr><td>TP8</td><td>冷 prefill 16K</td><td>4.83</td><td>5.26</td><td>+9.0%</td></tr><tr><td>TP8</td><td>冷 prefill 64K</td><td>20.55</td><td>22.27</td><td>+8.4%</td></tr><tr><td>TP8</td><td>冷 prefill 128K</td><td>44.16</td><td>47.53</td><td>+7.6%</td></tr><tr><td>TP8</td><td>热前缀 64K + 6K</td><td>2.22</td><td>2.46</td><td>+11.0%</td></tr><tr><td>TP8</td><td>P 每卡 KV GiB（最小阶段）</td><td>20.98</td><td>22.83</td><td>+8.8%</td></tr><tr><td>TP8</td><td>D 每卡 KV GiB（最小阶段）</td><td>18.03</td><td>19.88</td><td>+10.3%</td></tr></tbody></table>
+<h2>1 通用原理</h2>
+<ul>
+<li><b>张量并行与流水线并行的 KV 容量。</b>MLA 类注意力的 latent KV 在张量并行的各 rank 上是复制的，TP 不降低每卡每 token 的 KV 字节；流水线并行按层切分，每卡只存一半层的 KV。
+两者每卡权重相同（都是 1/8 模型），所以同样的显存余量下，PP2×TP4 每个实例容纳的 token 约是 TP8 的 2 倍。代价是单个请求要串行经过两个阶段，并且每步有一次跨机激活传输。</li>
+<li><b>交接路径。</b>分机布局把整段 prompt KV 经 RDMA 跨机交给解码实例；对称分段让同一阶段的 prefill 与 decode 同机，交接走机内 NVLink，跨机只剩每步的激活与控制面。</li>
+<li><b>部分驻留 + 按需远端取数（unified KV）。</b>解码端只常驻部分 KV 页，其余页留在 prefill 端显存、每步按稀疏注意力的 top-k 远端读取，两端页总数守恒。
+解码端因此装得下更长的上下文，代价是 prefill 端显存被解码中请求的冷页长期占用，直到请求结束才归还。</li>
+<li><b>分层前缀缓存与重算代价。</b>多轮 agent 会话约 90% 的 prompt 是历史前缀。prefill 端每个请求的代价 ≈ 新计算 token + 二级缓存加载；本地缓存留不住、二级缓存只在检查点边界命中时，
+新计算比例上升，prefill 吞吐（以 prompt token 计）不变的情况下能服务的请求数随之下降。</li>
+<li><b>闭环负载的瓶颈传递。</b>AgentX 每条通道的下一轮要等上一轮完成，任一阶段饱和都会以排队的形式体现在 TTFT 上，并压低整体完成数与输出吞吐。</li>
+</ul>
+
+<h2>2 部署映射</h2>
+<table><thead><tr><th>机器对</th><th>A（头节点）</th><th>B</th><th>模式</th><th>P / D</th></tr></thead><tbody>
+<tr><td>甲</td><td>28.12.25.181</td><td>28.12.128.166</td><td>3 · <code>ukv-store</code></td><td>各 PP2×TP4，阶段 k 在第 k 台：GPU0–3 为 P、GPU4–7 为 D</td></tr>
+<tr><td>乙</td><td>28.12.129.209</td><td>28.12.129.234</td><td>1 · <code>native-tp8-store</code></td><td>P 为 A 整机 TP8，D 为 B 整机 TP8（NIXL 经 UCX/RoCE 跨机）</td></tr>
+<tr><td>丙</td><td>28.12.25.81</td><td>28.12.131.87</td><td>2 · <code>native-pp2-store</code></td><td>同甲，<code>UNIFIED_KV=0</code></td></tr>
+</tbody></table>
+<ul>
+<li>代码：模式 3 加载冻结树 <code>headrb1</code>（<code>ukv/rebased</code>，rebase 到 <code>transfer_opt</code>）；模式 1、2 加载 <code>headrb1_fix</code>，即 <code>headrb1</code> 只改
+<code>vllm/v1/core/sched/scheduler.py</code>（见 3.3）。模式 2 在原树上的两档（327.6 / 377.8 tok/s）与修复树（334.8 / 383.2）相差 ≤ 2%，修复在模式 2 中从未触发。
+新机器的 venv、扩展与 AIPerf 环境从 166 原样拷贝（torch / nixl / mooncake 二进制 md5 与 181 相同）。</li>
+<li>共同参数：<code>--kv-cache-dtype fp8</code>、<code>--max-model-len 262144</code>、<code>--max-num-batched-tokens 8192</code>、<code>--max-num-seqs 128</code>、D CUDA graph 上限 128（<code>FULL_AND_PIECEWISE</code>）、
+P 显存 0.92 / D 0.90、P <code>--enforce-eager --enable-prefix-caching</code>（retention interval 4096）、D 关前缀缓存、FP8 O 投影 + P/D DeepGEMM linear、MoE 自动选 Marlin、<code>PYTHONHASHSEED=0</code>。</li>
+<li>P 连接器 <code>MultiConnector[NixlConnector kv_producer, MooncakeStoreConnector kv_both]</code>；store 为 A 上 standalone pool owner，600 GB，每档新起。
+unified KV 的 store 用 <code>save_on_finalize</code> 与 handoff 导出；原生模式 P 每算完一块就写。代理为 NIXL 串行代理（先 P 后 D），注入 thinking-high。</li>
+<li>模式 3 的 unified KV 参数与 R6 相同（token buffer 256 槽、restore 超时 60 s、handoff 导出、tail segments 2）；相对 R6 改了 <code>max-num-seqs</code> 64→128、store 256→600 GB、AIPerf 请求超时 3600→10800 s。
+p64 结果 154.9 tok/s 与 R6 的 157.1 / 155.0 相差 ≤ 1.4%，说明这些改动没有改变模式 3 的工作点。</li>
+<li>机器一致性：丙对与甲对在同布局（原生 PP2）下的启动 KV 容量逐位相同、T0 单请求 prefill 时延相差 &lt; 0.5%。</li>
+</ul>
+
+<h2>3 结果分析</h2>
+<h3>3.1 模式 2（原生 PP2×TP4）：p64 受 D 限制，p128 两端都饱和</h3>
+<ul>
+<li>PP 把 P、D 的 KV 容量都翻倍：P 每卡 22.4–23.9 GiB 约 204 万 token、D 19.5–21.0 GiB 约 178 万 token（TP8 为 99 万 / 85 万）。</li>
+<li>原生 P 在交接完成后立即释放 KV，前缀缓存留得住：p64 时 P 的 GPU 前缀命中 87%、store 7%，只需新算 5.5%；P 的 GPU 77%，有余量。
+D 的 GPU 100%、平均 28 条在跑、ITL 68.6 ms，是 p64 的瓶颈。</li>
+<li>p128 时 D 平均 39 条在跑（ITL 80.1 ms），P 的 GPU 升到 95%、门外 KV 不足排队 40；前缀工作集超过 P 本地容量，GPU 命中降到 31%、store 61%、新算 7.8%。
+吞吐只比 p64 高 14%，TTFT 从 12 s 升到 104 s。</li>
+</ul>
+<h3>3.2 模式 3（unified KV PP2×TP4）：P 被 D 的冷页占满，重算比例翻了 3–4 倍</h3>
+<ul>
+<li>静态容量与模式 2 相同（P 每卡 KV 22.4–23.9 GiB），但守恒池让 D 上每个解码中请求的大部分页留在 P：发送窗口内 P 的 KV 占用 82%（模式 2 为 10–23%），本地前缀命中只剩 1–2%。</li>
+<li>复用几乎全靠 store（71–73%），而 store 只在检查点边界与导出完成的前缀上命中，于是 P 每个 prompt 要新算 25.6% / 28.0%（模式 2 为 5.5% / 7.8%）。
+P 的 GPU 100%、新计算 5.2–5.7k tok/s，但折合每秒处理的 prompt token 约 2.0 万，只有模式 2（约 4.3 万）的一半。</li>
+<li>结果是 P 门外排队 17 / 73、抢占 11 / 18 次，TTFT 159 / 407 s；D 只用到 75% 的 GPU、31–35% 的 KV，平均 11–14 条在跑，ITL 63.7 / 69.5 ms 是三者中最低的——D 的部分驻留确实省了 D，但 P 先成了瓶颈。</li>
+<li>模式 3 的数据来自原树 <code>headrb1</code>。修复针对的循环等待在模式 3 中没有出现过（P 一直有请求在运行），修复对它的影响预计很小，但未实测。</li>
+</ul>
+<h3>3.3 模式 1（原生 TP8 1P1D）：D 的 KV 不够；p128 下 P 端没有稳定工作点</h3>
+<ul>
+<li><b>p64（修复树）</b>：211.9 tok/s、0 取消、TTFT 65 s。D 只有约 85 万 token 的 KV，窗口内 KV 平均 81%，GPU 98%，抢占 28 次，是瓶颈；P 的 GPU 54%。
+ITL 中位 41.4 ms 正常、p99 1.18 s，均值 83.8 ms 由 D 抢占后的停顿拉高。原树上同一档只有 133.7 tok/s、30 条取消：其中有几分钟 P 的 GPU 降到 1–5%，那是下面所述的 P 端循环等待，而不只是 D 的停顿。</li>
+<li><b>p128 的循环等待（原树，两次永久死锁）</b>。原理：调度器对“异步加载外部 KV”的请求在加载开始时就为整段已命中前缀分配显存；加载完成后请求回到等待队列，按先来先服务被调度去算剩下的尾部。
+如果队首请求分配失败，调度循环立即退出，排在后面、加载已完成的请求既不被放行也不被调度；它们不是“运行中”请求，抢占机制回收不了它们占着的显存。当这些请求占满显存、又没有运行中的请求时，就形成永久的循环等待。
+映射到代码：<code>Scheduler.schedule()</code> 等待队列循环中 <code>allocate_slots()</code> 返回 <code>None</code> 时的 <code>break</code>；加载完成的请求只有在循环走到它时才经 <code>_try_promote_blocked_waiting_request()</code> 放行；
+<code>_inflight_prefill_reserved_blocks()</code> 只约束新的异步加载，普通 prefill 与被抢占后重新加载的请求都会吃掉为别人预留的余量。
+带观测日志的复现（<code>runs3m/repro_m1p128_trace_1031_1334/</code>）：15:09:44–49 的 5 秒内 P 准入了 30 个异步 store 加载（各 27K–225K token），15:09:58 前全部完成；两个刚加载完的请求被抢占后重新加载；
+15:10:16 之后 P 运行数为 0：队首请求分配不到下一步的显存，排在后面的三个请求加载完成信号已到调度器（<code>in_finished=True</code>，8 个 rank 的上报全部汇总），却一直停在等待外部加载的状态。
+两次正式运行中 D 空闲、没有外部释放，于是永久死锁（现场 <code>formal_yi_tp8_1031_0627/p128_freeze{1,2}/</code>）。TP8 的 P 每卡 KV 只有 PP2 的一半，一波异步加载就能占满，所以只在模式 1 出现。</li>
+<li><b>修复（<code>headrb1_fix</code>，只改 <code>scheduler.py</code>）</b>：① 队首请求分配失败时，如果它已经持有已加载前缀的显存，把它挪到本轮跳过队列、继续检查后面的请求，而不是退出循环；
+② 安全阀：P 连续 10 s 没有运行中请求、也没有调度任何 token，且存在加载已完成、占着显存的等待请求时，释放其中持有最多的一个，让它之后重新查询、重新加载（<code>VLLM_SCHED_STALL_EVICT_S</code>，0 关闭）。
+单测 <code>tests/v1/kv_connector/unit/test_stalled_load_eviction.py</code>（4 项）；调度器与连接器相关测试在原树与修复树上的失败集合相同（46 个，均为离线环境无法加载测试模型等既有原因）。
+第一版安全阀把从未在 worker 上运行过的请求标成 PREEMPTED，worker 因不认识它而 <code>KeyError</code>（22:11，现场 <code>fix_yi_tp8_1031_1900/p128_valvecrash/</code>），已改为退回 WAITING。</li>
+<li><b>p128（修复树，表中 †）</b>：不再死锁，但也没有稳定的工作点：70.2 tok/s、207 条完成、103 条取消，TTFT 均值 299 s。P 的 KV 平均 82%、GPU 只有 25%；安全阀在 00:09–00:23 几乎每 10 s 触发一次（共 84 次），
+被释放的请求重新加载后很快又把显存占满。00:24–00:40 另有约 16 分钟的停顿：调用栈显示调度器卡在同步的 store 前缀查询上，rank 0 的查询线程一直在用 Python 计算 block 可达性掩码，推测与 worker 主线程忙等争抢 GIL 有关，未证实。
+被反复释放与重查的请求让 P 的前缀计数失真，所以这一档不列前缀复用数据。<b>结论：在本栈与本参数下，TP8 1P1D 在 AgentX p128 下不稳定</b>；根本解决需要对异步 store 加载做准入上限（为已加载请求的尾部计算留足显存），并把前缀查询改为异步，本次未做。</li>
+</ul>
+<h3>3.4 与已有报告的对照（只作参照）</h3>
+<ul>
+<li>R6（同一冻结树、同一对机器、unified KV p64）：157.1 / 155.0 tok/s，本次 154.9，复现。</li>
+<li>10-26 报告的 1P1D（evalscope 框架，<code>bbc4ddeca9</code> 栈，MooncakeConnector 并发代理、embedded store 每台 1.5 TiB、D 写回 decode KV）p64 为 389.5 tok/s、ITL 41.6 ms，
+本次模式 1 为 211.9 tok/s、ITL 中位 41.4 ms。两者代码、连接器、代理时序、KV dtype 与 D 参数都不同，正常解码步相当，差距主要来自本次 TP8 D 的 KV 占满后的抢占与停顿；不能据此比较布局本身。</li>
+</ul>
+
+<h2>4 注意事项与遗留</h2>
+<ul>
+<li>每档只跑一次；R6 两次 p64 相差约 1.3%，模式 2 原树与修复树相差 ≤ 2%，可作噪声参考。</li>
+<li>三种模式分别在三对机器上并行运行，机器差异会混入对比；同布局的启动容量与 T0 时延在甲、丙两对上一致，硬件、驱动、网卡相同，判断机器差异很小。</li>
+<li>模式 3 用原树、模式 1/2 用修复树；模式 3 另有一组重跑在进行，结果出来后可替换本报告中的模式 3。</li>
+<li>T0 是串行单请求测试，PP 下单请求的相邻分块不能跨阶段重叠，会放大 4096 在 PP 下的代价；4096 在 PP2 的短 prompt 与热前缀上反而快约 7%，KV 多约 9%，若看重这一项可补跑 4096。</li>
+<li>服务名与 AIPerf tokenizer 沿用 R6 的 <code>dsv4-flash</code> / <code>sgl-project/DeepSeek-V4-Flash-FP8</code>（与 Pro 同一 tokenizer 族），统计口径用服务端 token 数。</li>
+</ul>
+
+<h2>5 产物</h2>
+<ul>
+<li>计划：<code>pd_dsv4_run/PLAN_agentx_pro_3modes_2node.md</code>；框架：<code>/dockerdata/agentx_repro/scripts3m/</code>（六台机器同一份，新机器在 <code>/dockerdata/ukv3m/agentx_repro/scripts3m/</code>）。</li>
+<li>代码：原树 <code>trees/headrb1</code>；修复树 <code>trees/headrb1_fix</code>；观测树 <code>trees/headrb1_dbg</code>（<code>VLLM_STORE_LOAD_TRACE=1</code>）。单测 <code>tests/v1/kv_connector/unit/test_stalled_load_eviction.py</code>（仓库工作区，未提交）。</li>
+<li>本报告采用的运行：模式 3 <code>28.12.25.181:/dockerdata/agentx_repro/runs3m/formal_jia_ukv_1031_0627/</code>；
+模式 1 <code>28.12.129.209:/dockerdata/ukv3m/agentx_repro/runs3m/fix_yi_tp8_1031_1900/</code>；
+模式 2 <code>28.12.25.81:/dockerdata/ukv3m/agentx_repro/runs3m/fix_bing_pp2_1031_1900/</code>（各含 <code>summary.json</code>、<code>store_report.json</code>、每档日志与冻结现场）。</li>
+<li>原树上的模式 1/2 运行（对照）：<code>formal_yi_tp8_1031_0627/</code>、<code>formal_bing_pp2_1031_0627/</code>；冒烟与 T0：各机器 <code>runs3m/smoke_*</code>、<code>t0_*</code>；本报告数据与生成脚本：<code>pd_dsv4_run/agentx_3modes_20261031/</code>。</li>
+</ul>
+
+</body></html>

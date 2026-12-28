@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>讨论稿：限制 P 端“握块但不运行”的显存，把省下的空间借给 D</title>
+<style>
+body{font:14.5px/1.7 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1100px;margin:28px auto;padding:0 22px;color:#1f2328}
+h1{font-size:23px;margin-bottom:4px} h2{font-size:18.5px;border-bottom:1px solid #d0d7de;padding-bottom:5px;margin-top:42px}
+h3{font-size:15.5px;margin-top:24px}
+.sub{color:#57606a;font-size:13px}
+.tldr{background:#f0f7ff;border-left:4px solid #0969da;padding:10px 16px;margin:16px 0}
+.warn{background:#fff8e6;border-left:4px solid #d4a72c;padding:10px 16px;margin:16px 0}
+.ok{background:#effaf1;border-left:4px solid #2da44e;padding:10px 16px;margin:16px 0}
+.idea{background:#fbefff;border-left:4px solid #8250df;padding:10px 16px;margin:16px 0}
+table{border-collapse:collapse;margin:10px 0;font-size:13.5px}
+th,td{border:1px solid #d0d7de;padding:5px 10px;text-align:right;vertical-align:top}
+th{background:#f6f8fa} td.l,th.l{text-align:left}
+code{background:#f6f8fa;padding:1px 5px;border-radius:3px;font-size:12.5px}
+svg text{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+.fig{border:1px solid #eaeef2;border-radius:6px;padding:12px;margin:14px 0;background:#fff}
+.cap{color:#57606a;font-size:12.5px;margin-top:6px}
+.eq{background:#f6f8fa;padding:8px 14px;border-radius:6px;font-family:ui-monospace,Menlo,monospace;font-size:13.5px;margin:8px 0}
+.legend span{display:inline-block;margin-right:14px;font-size:12px} .legend i{display:inline-block;width:11px;height:11px;margin-right:4px;vertical-align:-1px;border-radius:2px}
+ol li,ul li{margin:3px 0}
+</style>
+</head>
+<body>
+
+<h1>讨论稿：限制 P 端“握块但不运行”的显存，把省下的空间借给 D</h1>
+<div class="sub">背景系统：DeepSeek V4 Pro，P/D 分离，PP2×TP4，unified KV（部分驻留 + 守恒池：D 只常驻部分 KV 页，其余页留在 P 上按需远程读取），外部 KV 缓存为分布式内存池（Mooncake store），负载为 AgentX p64（多轮 agent 会话，约 90% 的 prompt 是历史前缀）· 数据：2026-10-31 至 11-01 的诊断运行、块普查与修复验证</div>
+
+<div class="tldr">
+<b>一页结论</b>
+<ol>
+<li><b>想法</b>：P 端有一类请求“已经为整段前缀占好显存，但还不能计算”（正在从外部缓存加载，或加载完在等调度）。如果只让刚好够填满接下来几步计算的那几个请求处于这种状态，就能少占显存，并把省下的显存借给 D 保管冷页。</li>
+<li><b>现状</b>：这类请求平均占 P 显存池 14.8%（约 6 个请求），而且调度器会成批准入加载，10 秒内最多准入过 20 个，前缀合计约占池子 48%。原因是每个请求从被接纳到开始计算平均要 31.5 秒，其中真正读数据只有 0.34 秒。</li>
+<li><b>可达到的程度（估算）</b>：前提是先把加载链路的控制时延从约 31 秒压到约 5 秒，并改为“快轮到了才加载”。这样这部分可以降到平均约 3–5%、峰值约 8–10%，Prefill 不会因此等待：读数据每 10 万 token 只要约 0.3 秒，提前一步加载完全来得及。</li>
+<li><b>收益上限（估算）</b>：连同其它可优化项，P 池里约 38% 可以腾出来借给 D，按每个 10 万 token 的请求算，P 侧可多保管约 30 个解码请求的冷页（现在约 11 个）。</li>
+<li><b>但当前的吞吐收益接近于零</b>：D 不缺显存（KV 占用 31–35%），系统瓶颈是 P 的计算速度。实测腾出 16 个百分点的 P 显存，吞吐只变化 1.5%。这个方案应排在“P 提速”和“缩短加载链路时延”之后；在那之前，它主要价值是作为安全上限（防止成批准入占满显存）。</li>
+<li><b>借出目前不受控、也收不回</b>：P 每交出一个请求就自动替 D 保管冷页，约 83 秒内无法收回。实测 P 的空闲（含可驱逐的前缀缓存）在 18% 的时间里装不下一个主会话的前缀，39% 的时间里装不下一个长冷 prompt。所以“借出预算 / 回收路径”应与本方案一起设计（§4.4）。</li>
+</ol>
+</div>
+
+<!-- ============================================================ -->
+<h2>1. 问题与想法</h2>
+<h3>1.1 什么是“握块但不运行”</h3>
+<p>prefill 实例遇到前缀命中外部缓存的请求时，为了让数据搬运和其它请求的计算重叠，会在搬运开始前就为整段前缀分配好显存，然后请求进入“等外部 KV”状态；搬完以后回到等待队列，等下一次被调度时再为尾部申请显存并计算。从“分配显存”到“开始计算”这段时间，请求占着整段前缀的显存（10 万 token 约占 P 池 2.4%），却不参与计算。</p>
+
+<h3>1.2 最初的想法</h3>
+<div class="idea">同一时刻只允许 n 个请求处于“握块但不运行”的状态，n 取最小值，使这 n 个请求的待算 token 之和超过一步的预算（8192），而去掉任意一个就不够。这样下一步一定有足够的就绪请求，显存也不会被近期不参与计算的请求占着。</div>
+
+<h3>1.3 为什么值得做</h3>
+<p>在部分驻留方案里，P 的显存有两个用途：自己算 prefill，以及替 D 保管正在解码的请求的冷页。“握块但不运行”的显存既不在计算、也不在借给 D，是一笔纯粹的周转占用。省下来，就能借给 D 更多，D 能同时容纳的长上下文请求也就更多。</p>
+
+<!-- ============================================================ -->
+<h2>2. 原理：握块显存由什么决定</h2>
+<p>排队论的 Little 定律：稳态下，系统中的平均件数 = 到达速率 × 每件的停留时间（L = λ × W），不依赖分布假设。用在这里：</p>
+<div class="eq">握块请求的平均个数 = store 命中请求的到达速率 × 每个请求的握块时长
+<br>实测：0.154 个/秒 × 31.5 秒 ≈ 4.85 个（另一次同配置运行的普查实测 4.6 个）</div>
+<p>由此得到两个推论：</p>
+<ol>
+<li><b>不能直接把 n 压小。</b>如果握块时长 W 不变，硬性限到 2 个，每秒只能准备好约 2 ÷ 31.5 ≈ 0.06 个请求，不到需要的 0.154 个的一半，P 会空转。要支撑 n = 2，W 必须先降到约 13 秒以下。</li>
+<li><b>真正要做的是缩短 W。</b>当 P 很忙时，请求总要排队；关键是让它们不握块地排队、快轮到时才加载，这样握块时长只剩“加载时长 + 少量提前量”。</li>
+</ol>
+<div class="fig">
+<svg id="whatif" viewBox="0 0 1000 290" width="100%"></svg>
+<div class="cap">图 1 · 到达速率不变（0.154 个/秒）时，握块请求数与显存占用随握块时长 W 的变化。每个请求按约 2.5% 的 P 池计（普查实测：加载中的请求平均每个约 2.6%）。</div>
+</div>
+
+<!-- ============================================================ -->
+<h2>3. 相关数据</h2>
+
+<h3>3.1 这 31.5 秒花在哪里</h3>
+<div class="fig">
+<svg id="gantt" viewBox="0 0 1000 210" width="100%"></svg>
+<div class="legend"><span><i style="background:#f28e2b"></i>等模型步边界</span><span><i style="background:#bab0ac"></i>排队与汇总</span><span><i style="background:#59a14f"></i>真正读数据</span><span><i style="background:#e15759"></i>在调度器里等</span></div>
+<div class="cap">图 2 · 一个 store 命中请求从被接纳到开始计算的平均时间线（277 个请求的均值）。a 下发要等 worker 执行这一步；b 接收线程排队；c 读数据；d 读完要等下一个模型步才回报；e 跨 worker 汇总；f 等调度循环走到它才提升；g 等尾部的显存块和 token 预算。负载下 P 的步间隔约 4.8 秒。</div>
+</div>
+<table>
+<tr><th class="l">原因</th><th>秒</th><th>占比</th><th class="l">能否通过改控制路径省掉</th></tr>
+<tr><td class="l">等模型步边界（a 下发 + d 回报）</td><td>5.73</td><td>18%</td><td class="l">能：到达即下发，读完立即回报</td></tr>
+<tr><td class="l">排队与汇总（b + e）</td><td>2.38</td><td>8%</td><td class="l">部分能：多接收线程、汇总不跟步走</td></tr>
+<tr><td class="l">真正读数据（c）</td><td>0.34</td><td>1%</td><td class="l">不需要省</td></tr>
+<tr><td class="l">在调度器里等（f 认领 + g 尾部块与预算）</td><td>23.07</td><td>73%</td><td class="l">认领能（收到完成即提升）；等算力是真实排队，但可以改成“不握块地等”</td></tr>
+</table>
+
+<h3>3.2 加载本身很快，且与大小成正比</h3>
+<div class="fig">
+<svg id="read" viewBox="0 0 1000 220" width="100%"></svg>
+<div class="cap">图 3 · 按前缀长度分组的读取耗时（取 8 个 worker 中最慢者，两个流水线阶段合并）与“读完到回报”的时间。读取约每 10 万 token 0.32 秒（每个 worker 约 1 GB/s），最长不到 1 秒；“读完到回报”无论大小都约 3–4 秒，是在等模型步。</div>
+</div>
+
+<h3>3.3 不同请求的前缀差距</h3>
+<table>
+<tr><th class="l">请求类型</th><th>占比</th><th>要加载的前缀 中位数</th><th>p90</th><th>最大</th><th>中位数占 P 池</th><th>尾部（要算的新 token）中位数 / p90</th></tr>
+<tr><td class="l">主会话</td><td>53%</td><td>110K</td><td>199K</td><td>249K</td><td>2.7%</td><td>2.1K / 8.6K</td></tr>
+<tr><td class="l">subagent</td><td>34%</td><td>57K</td><td>111K</td><td>161K</td><td>1.4%</td><td>1.7K / 14.1K</td></tr>
+<tr><td class="l">flat</td><td>14%</td><td>97K</td><td>177K</td><td>227K</td><td>2.4%</td><td>2.0K / 13.6K</td></tr>
+</table>
+<div class="fig">
+<svg id="pairs" viewBox="0 0 1000 250" width="100%"></svg>
+<div class="cap">图 4 · 相邻两个被准入的 store 命中请求（298 对）的组合比例，以及两者前缀合计占 P 池的中位数（误差线为 p10–p90）。两个主会话与两个 subagent 都常见，典型相差约 2.2 倍，极端相差约 5–6 倍。</div>
+</div>
+<ul>
+<li>subagent 并不短：前缀中位数 57K，约为主会话的一半，p10 也有 25K。</li>
+<li>尾部普遍很短（中位数约 2K token）：要凑满一步 8192 的预算，往往需要约 4 个 store 命中请求。实际中，每一步主要由冷启动的长 prompt 分块和少数长尾部填满，store 命中请求只是补位。</li>
+</ul>
+
+<h3>3.4 现在的调度器会成批准入加载</h3>
+<div class="fig">
+<svg id="burst" viewBox="0 0 1000 170" width="100%"></svg>
+<div class="cap">图 5 · 准入加载的节奏与到达节奏对比。请求平均每 6.5 秒到一个，但准入是“一有空余显存就成批准入”：相邻两次准入的间隔中位数只有 0.4 秒，10 秒内最多准入 20 个，前缀合计约 196 万 token，约占 P 池 48%。</div>
+</div>
+
+<h3>3.5 P 显存池的整体构成（修复泄漏后，30 分钟窗口均值）</h3>
+<div class="fig">
+<svg id="pool" viewBox="0 0 1000 84" width="100%"></svg>
+<div class="legend" id="poolLegend"></div>
+<div class="cap">图 6 · P 池（每个 worker 80,239 个块）的平均构成。紫色是真正借给 D 的部分（D 正在解码的请求的 C4A 冷页）；橙色就是本文要压缩的“握块但不运行”。</div>
+</div>
+
+<!-- ============================================================ -->
+<h2>4. 收益估算</h2>
+<h3>4.1 “握块但不运行”能降到多少</h3>
+<table>
+<tr><th class="l">情形</th><th>平均占 P 池</th><th>峰值</th><th class="l">说明</th></tr>
+<tr><td class="l">现在（实测）</td><td>14.8%</td><td>约 48%（突发）</td><td class="l">W = 31.5 秒，成批准入</td></tr>
+<tr><td class="l">只缩短控制时延到 W ≈ 5 秒</td><td>约 2.3%</td><td>—</td><td class="l">Little 定律的平均值</td></tr>
+<tr><td class="l">再加“覆盖下两步 + 余量”（推荐口径）</td><td>约 3–5%</td><td>约 8–10%</td><td class="l">PP2 下两步在途；平均每步约 0.74 个 store 命中请求；突发时要多准备</td></tr>
+</table>
+
+<h3>4.2 P 池里总共能腾出多少借给 D</h3>
+<table>
+<tr><th class="l">P 池里的占用</th><th>现在</th><th>可腾出</th><th class="l">怎么省</th></tr>
+<tr><td class="l">握块但不运行</td><td>14.8%</td><td>约 12.5</td><td class="l">本文的方案（前提是缩短 W）</td></tr>
+<tr><td class="l">已完成、等交接（还握着非 C4A 组）</td><td>7.7%</td><td>约 5</td><td class="l">交接确认同样跟着模型步走，粗估</td></tr>
+<tr><td class="l">只剩 C4A：restore 进行中</td><td>约 8.4%</td><td>约 7.5</td><td class="l">restore 平均 20–30 秒，同样是按步对齐的多跳控制路径</td></tr>
+<tr><td class="l">只剩 C4A：bundle 粒度浪费</td><td>约 22.1% 中的一部分</td><td>约 7.5</td><td class="l">每个请求留着 91% 的 C4A 块，理想是 60%（重排冷页）</td></tr>
+<tr><td class="l">干净空闲</td><td>5.5%</td><td>5.5</td><td class="l">本来就空</td></tr>
+<tr><td class="l"><b>合计</b></td><td></td><td><b>约 38</b></td><td class="l">若再让出前缀缓存（14.7%）则约 53</td></tr>
+</table>
+<div class="fig">
+<svg id="lend" viewBox="0 0 1000 170" width="100%"></svg>
+<div class="cap">图 7 · 现在 vs 理论上限：P 池里可借给 D 的比例。“理论上限”保留运行中的 prefill（26.2%）和前缀缓存（14.7%），其余可省项全部省掉。</div>
+</div>
+<p><b>换算成 D 的容量</b>：一个 10 万 token 的请求，理想情况下（60% 冷页、无 bundle 浪费）在 P 上需要约 940 块，约占 P 池 1.2%。约 38 个百分点 ÷ 1.2% ≈ <b>多保管约 30 个解码请求的冷页</b>；现在约 11 个。如果不修 bundle 浪费（每个请求约 1.8%），约多 20 个。只有 C4A 层的冷页可以借出，其它层按现有设计全部放在 D。</p>
+
+<h3>4.3 为什么当前吞吐收益接近于零</h3>
+<div class="warn">
+<ul>
+<li><b>D 不缺显存。</b>D 的 KV 占用 31–35%、GPU 75%，平均只跑 11 个请求；单看 D 自己的显存，要到约 30 个请求才会顶满。</li>
+<li><b>瓶颈在 P 的计算速度。</b>P 每个 token 比原生慢 47%，原因是 copy engine 在 P 卡上常驻、空闲时也在忙等的 kernel（已用模仿 kernel 做了因果验证）。另外还有约 20% 与显存无关的空转。</li>
+<li><b>已有反证。</b>修复一个泄漏、腾出 16 个百分点的 P 显存后，吞吐只从 153.5 提到 155.8 tok/s（+1.5%，噪声范围内）。</li>
+</ul>
+因此本方案的吞吐价值要等两件事完成之后才会显现：P 提速以后，进入 D 的请求变多，D 的并发和 P 上保管的冷页都随之增长，显存会重新成为约束；缩短加载链路时延之后，压缩握块显存才不会导致 P 空转。
+</div>
+
+<h3>4.4 借出不可回收：P 自身需求突发时会不会撞满</h3>
+<p><b>问题</b>：设想 P 有 100 单位显存，自身运行和加载用 30，借给 D 60，剩 10；这时一批长前缀请求到达，需要再分配 20，就不够了。这种情况会发生吗？</p>
+<p><b>原理</b>：一个池子同时满足两类需求，一类是自己的、会突发的（P 的计算与加载），一类是借出去、长期占用且不可回收的（D 的冷页）。只要借出部分不设上限、也不能回收，自身需求一突发就会撞满。现在的设计正是这样：P 交出请求时自动保管它的冷页，直到 D 解码结束（约 83 秒），借出不经过任何准入判断，P 也没有办法要回来。</p>
+<p><b>实测</b>（丙对块普查，每约 7.5 秒一个样本，30 分钟窗口；修复泄漏前 238 个样本、修复后 245 个样本）：</p>
+<table>
+<tr><th class="l">指标（占 P 池）</th><th>修复前 均值 / p90 / 最大</th><th>修复后 均值 / p90 / 最大</th></tr>
+<tr><td class="l">P 自身需求（运行中 + 握块但不运行 + 等交接）</td><td>39.4 / 57.9 / 90.4%</td><td>48.7 / 69.5 / 90.4%</td></tr>
+<tr><td class="l">借给 D（只剩 C4A 块，含 restore 中；修复前含泄漏）</td><td>46.5 / 59.9 / 77.3%</td><td>30.5 / 45.9 / 58.0%</td></tr>
+<tr><td class="l">空闲（含可驱逐的前缀缓存）p10 / p50</td><td>1.1 / 10.9%</td><td>1.1 / 19.8%</td></tr>
+</table>
+<div class="fig">
+<svg id="contend" viewBox="0 0 1000 270" width="100%"></svg>
+<div class="cap">图 9 · 空闲装不下一次新分配的时间占比（灰：修复泄漏前；绿：修复后）。深色：把前缀缓存也算作可用（驱逐它会降低本地命中）；浅色：只算干净空闲。三个需求档分别是一个主会话前缀的中位数（2.7%）、相邻两个请求前缀合计的中位数（5.0%）、一个长冷 prompt 在跑时的占用（约 14%）。</div>
+</div>
+<ul>
+<li><b>撞满确实经常发生。</b>修复泄漏后，空闲（含前缀缓存）有 18% 的时间装不下一个主会话的前缀、23% 的时间装不下两个请求、39% 的时间装不下一个长冷 prompt。如果不允许驱逐前缀缓存，这三个比例变成 49%、60%、84%。</li>
+<li><b>撞满的后果落在 P 一侧</b>：新请求在门外等（TTFT 变长）、运行中的 prefill 被抢占重算、前缀缓存被冲掉后更多请求要走 store 加载。借出去的冷页不会被收回，D 的解码不受影响。</li>
+<li><b>当前排队并不主要由借出决定。</b>修复后，借出 &lt; 25% 的时段（占 32%）P 空闲均值 25.3%，借出 ≥ 40% 的时段（占 22%）空闲均值 13.7%；但门外排队反而是前者更多（21.0 个对 14.2 个）。这与“当前瓶颈在 P 的计算速度”一致：显存紧张会让 TTFT 和抢占变差，但还没有成为吞吐的主约束。</li>
+</ul>
+<div class="ok"><b>对设计的含义</b>：
+<ol>
+<li><b>借出要有预算。</b>例如借出不超过 P 池的 X%，或者始终为 P 自身需求留出约等于其 p90 的余量（修复后 p90 约 70%）。超出时限制进入 D 的速度，或者提高新请求在 D 上的常驻比例，而不是让 P 被挤满。</li>
+<li><b>最好有回收路径。</b>P 需要空间时，把部分冷页迁到 D 自己的显存（D 的 KV 只用了 31–35%），或下沉到 store / 主机内存，D 需要时再读回。借出从“不可回收”变成“可弹性收回”。</li>
+<li><b>与本方案互补。</b>“握块但不运行”的预算能削掉成批准入那种约 48% 的突发；长冷 prompt 的计算占用（每个约 14%）仍会突发，需要借出预算或回收路径来兜底。</li>
+</ol></div>
+
+<!-- ============================================================ -->
+<h2>5. 前提条件与改进后的设计</h2>
+<div class="fig">
+<svg id="flow" viewBox="0 0 1000 250" width="100%"></svg>
+<div class="cap">图 8 · 现在与改进后的请求流转对比。改进后，排队发生在“不握块”的阶段；只有预计在下两步内会被调度的请求才开始加载。</div>
+</div>
+<ol>
+<li><b>先缩短控制时延（前提）。</b>加载请求到达即下发，读完立即回报，不等下一个模型步；调度器收到“加载完成”时立即提升请求，而不是等调度循环走到它。</li>
+<li><b>“快轮到了才加载”。</b>维护一个预测：下两步（PP2 下的在途深度）会用到哪些 store 命中请求，只为这些请求启动加载。</li>
+<li><b>按块数设上限，而不是按请求个数。</b>两个请求的前缀可能相差 2–6 倍；用“握块但不运行”的总块数上限兜底（例如 8–10% 的池子）。</li>
+<li><b>准入时一并预留尾部。</b>启动加载时就把尾部计算和本分块的窗口/状态槽要用的块预留出来，提升后不必再排队，也从根上避免“握着块却拿不到尾部块”的死锁。</li>
+<li><b>不要求握块请求自己凑满 8192。</b>尾部中位数只有约 2K，强行凑满需要约 4 个请求、约 10% 的池子。每步的预算主要由冷启动长 prompt 的分块填满，store 命中请求按到达补位。</li>
+</ol>
+
+<h2>6. 风险与权衡</h2>
+<ul>
+<li><b>预测失误会让 P 空转一步。</b>如果下一步突然要用的请求还没加载好，P 会少算一步。提前一步加载的余量（读数据不到 1 秒，步间隔约 4.8 秒）通常够用，但突发（例如 subagent 成批派生）需要额外余量。</li>
+<li><b>TTFT。</b>改为“不握块地排队”不会延长总排队时间；但如果预测偏保守，加载会多一次落在关键路径上（约 0.3–1 秒）。</li>
+<li><b>与本地前缀缓存的关系。</b>省出的显存若留给前缀缓存而不是借给 D，会提高本地命中、减少 store 加载；两种用途需要权衡。</li>
+<li><b>估算口径。</b>第 4 节的数字基于单次运行的平均值和 Little 定律；“等交接”和“restore”能缩到多短，要等控制路径改完后实测。</li>
+</ul>
+
+<h2>7. 想和导师讨论的问题</h2>
+<ol>
+<li><b>目标是什么？</b>如果目标是吞吐，现阶段应先解决 P 的计算速度；如果目标是 D 的容量（更长上下文、更高并发），本方案和“降低 D 的常驻比例”是一组配套手段，值得提前设计。</li>
+<li><b>预测与调度策略。</b>如何预测下两步要用的请求（FCFS、短尾部优先、按块数装箱）？要不要考虑公平性和饥饿？</li>
+<li><b>省下的显存给谁？</b>借给 D、留给本地前缀缓存，还是两者动态分配？是否存在一个统一的“显存租用”模型来描述 P 的三种用途（计算、周转、借出）？</li>
+<li><b>借出该如何管理？</b>借出预算、回收路径（迁回 D 或下沉到主机/store）、提高 D 的常驻比例，三者各有代价；P 的显存应如何在“计算、周转、借出”之间动态划分？</li>
+<li><b>通用性。</b>这是任何“带外部 KV 层的 prefill 实例”都会遇到的问题（预取深度 = 消耗速率 × 准备时延），是否值得作为一般性的设计原则来写？</li>
+<li><b>评估方法。</b>除了吞吐和 TTFT，用什么指标衡量“借出能力”，例如在 D 显存受限的负载下，可支持的最大并发或最长上下文？</li>
+</ol>
+
+<h2>8. 验证计划</h2>
+<table>
+<tr><th class="l">步骤</th><th class="l">内容</th><th class="l">衡量</th></tr>
+<tr><td class="l">1</td><td class="l">修 copy engine 的常驻忙等（空闲退避或按需驻留），重测 P 的单 token 速度与 M3 吞吐</td><td class="l">P 计算速度、吞吐、P 显存是否重新成为约束</td></tr>
+<tr><td class="l">2</td><td class="l">缩短加载链路控制时延（即时下发、即时回报、即时提升）</td><td class="l">W（目标约 5 秒）、握块请求数</td></tr>
+<tr><td class="l">3</td><td class="l">加“快轮到才加载” + 块数上限 + 准入时预留尾部</td><td class="l">握块显存均值 / 峰值、P 空转比例、TTFT</td></tr>
+<tr><td class="l">4</td><td class="l">在 D 显存受限的负载下（更长上下文或更低常驻比例）测借出能力</td><td class="l">D 可支持的最大并发与吞吐</td></tr>
+</table>
+
+<h2>附：原始数据与复现</h2>
+<p>文中所有数字都可以从同目录的 <code>data_staged_kv/</code>（约 28 MB）复现，只需要 Python 标准库：</p>
+<div class="eq">cd pd_dsv4_run/agentx_3modes_20261031/data_staged_kv
+<br>python scripts/analyze_staged_kv.py            # P 池构成、撞满频率、请求类型、相邻组合、准入突发、读取耗时 → derived.json
+<br>python scripts/timeline_diag.py diag2_2141/hostA_stage0 diag2_2141/hostB_stage1 --window 1793457553.988 1793459353.988   # 31.5 秒分段
+<br>python scripts/census_report.py &lt;含 diag/ 与 p64/ 的运行目录&gt;   # 原始运行目录上的普查汇总（需要 AIPerf 日志）</div>
+<table>
+<tr><th class="l">路径（相对 data_staged_kv/）</th><th class="l">内容</th><th class="l">来源运行</th><th class="l">文中用途</th></tr>
+<tr><td class="l"><code>census_before/hostA_stage0/census_*.jsonl</code></td><td class="l">P 块普查，每约 7.5 秒一条：按持有者分类的块数、请求数、prompt token、空闲、空闲带哈希、无主 pin、队列长度</td><td class="l">丙对 <code>runs3m/census_m3_p64_1101</code>（修复泄漏前，<code>headrb1_fix</code>）</td><td class="l">§3.5、§4.2、§4.4</td></tr>
+<tr><td class="l"><code>census_after/hostA_stage0/census_*.jsonl</code></td><td class="l">同上</td><td class="l">丙对 <code>runs3m/leakfix_m3_p64_1101</code>（修复泄漏后，<code>headrb1_leakfix</code>）</td><td class="l">§3.5、§4.2、§4.4</td></tr>
+<tr><td class="l"><code>census_*/hostA_stage0/step_*.jsonl</code></td><td class="l">P 每一步：调度耗时、token 数、请求数、等待/运行队列、往返时延</td><td class="l">同上</td><td class="l">背景（步间隔、预算填充率）</td></tr>
+<tr><td class="l"><code>census_*/host{A,B}_stage{0,1}/exec_*.jsonl</code></td><td class="l">每个 worker 每次执行：GPU 区间、CPU 时间、空闲、连接器耗时</td><td class="l">同上（A 机 stage0、B 机 stage1）</td><td class="l">背景（空转比例）</td></tr>
+<tr><td class="l"><code>census_*/profile_export.jsonl</code>、<code>profiling_window.txt</code></td><td class="l">AIPerf 逐请求记录（含请求类型、prompt token、时延）；计时窗口起止</td><td class="l">同上</td><td class="l">窗口截取</td></tr>
+<tr><td class="l"><code>diag_1145/decomp.json</code></td><td class="l">逐请求拆解：prompt、可复用长度、首次准入时本地命中与 store 加载 token、实际调度量、准入时刻</td><td class="l">甲对 <code>runs3m/diag_m3_p64_1031_1145</code>（M3 p64）</td><td class="l">§3.3、§3.4</td></tr>
+<tr><td class="l"><code>diag_1145/profile_export.jsonl</code></td><td class="l">AIPerf 逐请求记录（<code>source_kind</code>：main / subagent / flat）</td><td class="l">同上</td><td class="l">与 decomp 配对得出请求类型</td></tr>
+<tr><td class="l"><code>diag2_2141/hostA_stage0/sched_*.jsonl</code></td><td class="l">调度器侧逐请求时间戳：查询、准入、提升、首次计算、完成</td><td class="l">甲对 <code>runs3m/diag2_m3_p64_1031_2141</code>（修复调度器后的树）</td><td class="l">§3.1 的 31.5 秒分段</td></tr>
+<tr><td class="l"><code>diag2_2141/host{A,B}_stage{0,1}/load_*.jsonl</code></td><td class="l">每个 worker 的每次 store 读取：入队、开始、结束、回报时刻、key 数、字节数、token 数</td><td class="l">同上</td><td class="l">§3.1、§3.2</td></tr>
+<tr><td class="l"><code>metrics_1hz/*.jsonl.gz</code></td><td class="l">从原始 <code>metrics.jsonl</code>（每份 110 MB 以上）抽取的 1 Hz 精简列：P/D 显存占用、运行、等待（按原因）、前缀缓存计数、两台机器的 GPU 利用率</td><td class="l">普查前、修复后、diag2 三次运行</td><td class="l">背景（D 显存占用、P 排队等）</td></tr>
+<tr><td class="l"><code>derived.json</code></td><td class="l"><code>analyze_staged_kv.py</code> 的输出，即文中表格的数值</td><td class="l">—</td><td class="l">核对用</td></tr>
+<tr><td class="l"><code>scripts/</code></td><td class="l"><code>analyze_staged_kv.py</code>（本文复现）、<code>timeline_diag.py</code>（31.5 秒分段）、<code>decomp_diag.py</code>（逐请求拆解）、<code>census_report.py</code>（普查汇总）、两个诊断 hook：<code>hook_census_sitecustomize.py</code>（块普查 + 单步计时）、<code>hook_load_timeline_sitecustomize.py</code>（加载时间线）</td><td class="l">—</td><td class="l">复现与再次采集</td></tr>
+</table>
+<ul>
+<li>换算口径：P 第 1 阶段每个 worker 80,239 个块；长程组每 256 token 用 5 个块（组 0 一块 + C4A bundle 四块），所以 10 万 token 约占 P 池 2.4%。</li>
+<li>原始运行目录仍保留在各机器上：丙对 28.12.25.81 / 28.12.131.87 的 <code>/dockerdata/ukv3m/agentx_repro/runs3m/</code>，甲对 28.12.25.181 / 28.12.128.166 的 <code>/dockerdata/agentx_repro/runs3m/</code>。</li>
+<li>相关文档：P 计算速度归因与泄漏修复 <code>REPORT_P_attribution_20261101.html</code>；31.5 秒的详细解释 <code>EXPLAIN_store_load_31s.html</code>；P 调度逻辑 <code>EXPLAIN_P_scheduler_kv.html</code>。</li>
+</ul>
+
+<script>
+const NS='http://www.w3.org/2000/svg';
+function el(svg,name,attrs,text){const e=document.createElementNS(NS,name);for(const k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;svg.appendChild(e);return e;}
+function S(id){return document.getElementById(id);}
+function marker(svg,id,color){const d=el(svg,'defs',{});const m=document.createElementNS(NS,'marker');[['id',id],['viewBox','0 0 10 10'],['refX','9'],['refY','5'],['markerWidth','7'],['markerHeight','7'],['orient','auto']].forEach(a=>m.setAttribute(a[0],a[1]));const p=document.createElementNS(NS,'path');p.setAttribute('d','M0,0 L10,5 L0,10 z');p.setAttribute('fill',color);m.appendChild(p);d.appendChild(m);}
+
+/* Fig 1 W vs L */
+(function(){const svg=S('whatif');const x0=80,x1=880,base=240,top=40,lam=0.154,Wmax=35,Lmax=5.5;
+  const X=w=>x0+(x1-x0)*w/Wmax,Y=l=>base-(base-top)*l/Lmax;
+  el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'握块时长 W 与握块请求数 L = 0.154 × W');
+  for(let l=0;l<=5;l++){el(svg,'line',{x1:x0,x2:x1,y1:Y(l),y2:Y(l),stroke:'#eaeef2'});el(svg,'text',{x:x0-8,y:Y(l)+4,'font-size':11,'text-anchor':'end',fill:'#57606a'},l+' 个');el(svg,'text',{x:x1+8,y:Y(l)+4,'font-size':11,fill:'#57606a'},'≈'+(l*2.5).toFixed(0)+'% 池');}
+  for(let w=0;w<=35;w+=5)el(svg,'text',{x:X(w),y:base+18,'font-size':11,'text-anchor':'middle',fill:'#57606a'},w+' s');
+  el(svg,'line',{x1:X(0),y1:Y(0),x2:X(Wmax),y2:Y(lam*Wmax),stroke:'#e15759','stroke-width':2.5});
+  el(svg,'line',{x1:X(0),x2:X(Wmax),y1:Y(2),y2:Y(2),stroke:'#0969da','stroke-dasharray':'5,3'});
+  el(svg,'text',{x:X(0.5),y:Y(2)-6,'font-size':11.5,fill:'#0969da'},'若硬限 n = 2：W 必须 ≤ 13 秒');
+  [[31.5,'现在：31.5 s → 4.85 个（约 12% 池）',-10,'end'],[5,'目标：5 s → 0.8 个（约 2% 池）',22,'start']].forEach(p=>{const x=X(p[0]),y=Y(lam*p[0]);el(svg,'circle',{cx:x,cy:y,r:5,fill:'#cf222e'});el(svg,'text',{x:p[3]=='end'?x-8:x+10,y:y+p[2],'font-size':12,'text-anchor':p[3]},p[1]);});
+})();
+
+/* Fig 2 gantt */
+(function(){const svg=S('gantt');const SEG=[['a',2.13,'#f28e2b'],['b',0.88,'#bab0ac'],['c',0.34,'#59a14f'],['d',3.60,'#f28e2b'],['e',1.50,'#bab0ac'],['f',8.82,'#e15759'],['g',14.25,'#e15759']];
+  const x0=40,sc=28;let t=0;el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'从被接纳到开始计算：平均 31.5 秒');
+  SEG.forEach(s=>{const x=x0+t*sc,w=s[1]*sc;el(svg,'rect',{x:x,y:50,width:w,height:40,fill:s[2],stroke:'#fff'});if(w>16)el(svg,'text',{x:x+w/2,y:75,'font-size':13,'font-weight':600,'text-anchor':'middle',fill:'#fff'},s[0]);t+=s[1];});
+  t=0;SEG.forEach(s=>{const cx=x0+(t+s[1]/2)*sc,row=(s[0]=='b'||s[0]=='e')?1:(s[0]=='c'?2:0),y=114+row*18;el(svg,'line',{x1:cx,x2:cx,y1:90,y2:y-12,stroke:'#8c959f'});el(svg,'text',{x:cx,y:y,'font-size':11.5,'text-anchor':'middle'},s[0]+' '+s[1]+'s');t+=s[1];});
+  for(let s=0;s<=30;s+=5){el(svg,'text',{x:x0+s*sc,y:190,'font-size':11,'text-anchor':'middle',fill:'#57606a'},s+' s');}
+  el(svg,'line',{x1:x0,x2:x0+32*sc,y1:175,y2:175,stroke:'#8c959f'});
+})();
+
+/* Fig 3 read */
+(function(){const svg=S('read');const g=[['<32K',0.09,3.71],['32–64K',0.16,3.46],['64–128K',0.31,3.53],['128–192K',0.54,3.84],['192–300K',0.68,2.83]];
+  const x0=110,base=180,sc=32,gw=170;el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'读取耗时（绿）vs 读完到回报（灰），单位秒');
+  for(let v=0;v<=4;v++){const y=base-v*sc;el(svg,'line',{x1:x0-6,x2:x0+5*gw,y1:y,y2:y,stroke:'#eaeef2'});el(svg,'text',{x:x0-10,y:y+4,'font-size':11,'text-anchor':'end',fill:'#57606a'},v+' s');}
+  g.forEach((r,i)=>{const x=x0+i*gw+30;el(svg,'rect',{x:x,y:base-r[1]*sc,width:45,height:r[1]*sc,fill:'#59a14f'});el(svg,'text',{x:x+22,y:base-r[1]*sc-4,'font-size':11,'text-anchor':'middle'},r[1].toFixed(2));
+    el(svg,'rect',{x:x+52,y:base-r[2]*sc,width:45,height:r[2]*sc,fill:'#bab0ac'});el(svg,'text',{x:x+74,y:base-r[2]*sc-4,'font-size':11,'text-anchor':'middle'},r[2].toFixed(1));
+    el(svg,'text',{x:x+48,y:base+18,'font-size':12,'text-anchor':'middle'},r[0]+' token');});
+})();
+
+/* Fig 4 pairs */
+(function(){const svg=S('pairs');const rows=[['主会话 + subagent',39,4.2,2.4,6.8],['主会话 + 主会话',28,6.3,3.9,8.4],['flat + 主会话',12,6.4,3.5,8.7],['subagent + subagent',12,2.9,1.5,4.6],['flat + subagent',6,4.4,2.9,7.3],['flat + flat',2,6.5,4.4,9.1]];
+  const xl=180,x0=420,sc=40;el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'相邻两个被准入的请求：出现比例（左）与两者前缀合计占 P 池（右）');
+  rows.forEach((r,i)=>{const y=44+i*32;el(svg,'text',{x:xl-8,y:y+16,'font-size':12.5,'text-anchor':'end'},r[0]);
+    el(svg,'rect',{x:xl,y:y+4,width:r[1]*5,height:18,fill:'#8c959f'});el(svg,'text',{x:xl+r[1]*5+6,y:y+18,'font-size':11.5},r[1]+'%');
+    el(svg,'rect',{x:x0,y:y+4,width:r[2]*sc,height:18,fill:r[0].indexOf('主会话 + 主会话')==0?'#e15759':(r[0].indexOf('subagent + subagent')==0?'#59a14f':'#4e79a7')});
+    el(svg,'line',{x1:x0+r[3]*sc,x2:x0+r[4]*sc,y1:y+13,y2:y+13,stroke:'#1f2328'});el(svg,'line',{x1:x0+r[3]*sc,x2:x0+r[3]*sc,y1:y+8,y2:y+18,stroke:'#1f2328'});el(svg,'line',{x1:x0+r[4]*sc,x2:x0+r[4]*sc,y1:y+8,y2:y+18,stroke:'#1f2328'});
+    el(svg,'text',{x:x0+r[4]*sc+8,y:y+18,'font-size':11.5},'中位 '+r[2]+'%（'+r[3]+'–'+r[4]+'%）');});
+})();
+
+/* Fig 5 burst */
+(function(){const svg=S('burst');el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'到达节奏 vs 准入节奏（示意，横轴 0–60 秒）');
+  const x0=150,sc=13;el(svg,'text',{x:x0-8,y:62,'font-size':12.5,'text-anchor':'end'},'请求到达');el(svg,'text',{x:x0-8,y:122,'font-size':12.5,'text-anchor':'end'},'准入加载');
+  el(svg,'line',{x1:x0,x2:x0+60*sc,y1:58,y2:58,stroke:'#d0d7de'});el(svg,'line',{x1:x0,x2:x0+60*sc,y1:118,y2:118,stroke:'#d0d7de'});
+  for(let t=1;t<60;t+=6.5)el(svg,'circle',{cx:x0+t*sc,cy:58,r:5,fill:'#4e79a7'});
+  [[14,6],[44,8]].forEach(b=>{for(let k=0;k<b[1];k++)el(svg,'rect',{x:x0+(b[0]+k*0.45)*sc,y:106,width:5,height:24,fill:'#e15759'});});
+  el(svg,'text',{x:x0+14*sc,y:150,'font-size':11.5,fill:'#cf222e'},'一有空余显存就成批准入');
+  el(svg,'text',{x:x0+44*sc-60,y:150,'font-size':11.5,fill:'#cf222e'},'实测最多 10 秒 20 个 ≈ 48% 池');
+  el(svg,'text',{x:x0+60*sc-4,y:44,'font-size':11.5,fill:'#4e79a7','text-anchor':'end'},'平均每 6.5 秒一个');
+})();
+
+/* stacked bar helper */
+function stack(id,rows,cats,opt){const svg=S(id),x0=opt.label,x1=980,h=opt.rowH;
+  rows.forEach((r,i)=>{const y=(opt.top||14)+i*h;let x=x0;const tot=r[1].reduce((a,b)=>a+b,0);el(svg,'text',{x:x0-8,y:y+h*0.55,'font-size':12.5,'text-anchor':'end'},r[0]);
+    r[1].forEach((v,j)=>{const w=(x1-x0)*v/tot;el(svg,'rect',{x:x,y:y+4,width:w,height:h-12,fill:cats[j][1]});if(w>36)el(svg,'text',{x:x+w/2,y:y+h*0.55,'font-size':10.5,'text-anchor':'middle',fill:cats[j][2]||'#fff'},v.toFixed(1)+'%');x+=w;});});
+  if(opt.legend)S(opt.legend).innerHTML=cats.map(c=>`<span><i style="background:${c[1]}"></i>${c[0]}</span>`).join('');}
+
+/* Fig 6 pool */
+stack('pool',[['修复泄漏后',[26.2,14.8,7.7,8.4,22.1,0.5,14.7,5.5]]],
+ [['运行中 prefill','#4e79a7'],['握块但不运行','#f28e2b'],['等交接','#76b7b2'],['restore 进行中','#b48ef0'],['借给 D（解码中冷页）','#8250df'],['无主 pin','#57606a'],['前缀缓存','#9fd39a','#1f2328'],['干净空闲','#d0d7de','#1f2328']],
+ {label:110,rowH:56,legend:'poolLegend',top:20});
+
+/* Fig 7 lend */
+(function(){const svg=S('lend');const x0=150,sc=7.5;el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'P 池中可借给 D 的比例');
+  const rows=[['现在',[[22.1,'#8250df','实际借出 22.1%（约 11 个请求）']]],['理论上限',[[14.6,'#8250df','同样 11 个请求 14.6%'],[38,'#c9b3f5','可新增借出约 38%（约 30 个请求）']]]];
+  rows.forEach((r,i)=>{const y=44+i*52;el(svg,'text',{x:x0-8,y:y+22,'font-size':12.5,'text-anchor':'end'},r[0]);let x=x0;
+    r[1].forEach((s,j)=>{const w=s[0]*sc;el(svg,'rect',{x:x,y:y+6,width:w,height:26,fill:s[1]});el(svg,'text',{x:j?x+w+70:x+6,y:j?y+24:y+48,'font-size':11.5,fill:'#57606a'},s[2]);x+=w;});
+    el(svg,'text',{x:x+8,y:y+24,'font-size':12,'font-weight':600},(r[1].reduce((a,b)=>a+b[0],0)).toFixed(1)+'%');});
+  el(svg,'text',{x:x0+75*sc,y:70,'font-size':11.5,fill:'#57606a'},'保留：运行中 prefill 26.2%、前缀缓存 14.7%');
+})();
+
+/* Fig 9 contention */
+(function(){const svg=S('contend');el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'空闲装不下一次新分配的时间占比');
+  const groups=[['一个主会话前缀（2.7%）',[21.0,67.6],[18.4,49.4]],['两个请求（5.0%）',[31.1,79.0],[22.9,59.6]],['一个长冷 prompt（14%）',[60.9,93.3],[38.8,84.1]]];
+  const x0=70,base=220,sc=1.7,gw=300;
+  for(let v=0;v<=100;v+=25){const y=base-v*sc;el(svg,'line',{x1:x0-6,x2:x0+3*gw,y1:y,y2:y,stroke:'#eaeef2'});el(svg,'text',{x:x0-10,y:y+4,'font-size':11,'text-anchor':'end',fill:'#57606a'},v+'%');}
+  groups.forEach((g,i)=>{const gx=x0+i*gw+30;el(svg,'text',{x:gx+110,y:base+18,'font-size':12,'text-anchor':'middle'},g[0]);
+    [[g[1],'#8c959f','#d0d7de','修复前'],[g[2],'#59a14f','#bfe3b8','修复后']].forEach((s,j)=>{const x=gx+j*120;
+      el(svg,'rect',{x:x,y:base-s[0][1]*sc,width:46,height:s[0][1]*sc,fill:s[2]});el(svg,'text',{x:x+23,y:base-s[0][1]*sc-4,'font-size':10.5,'text-anchor':'middle',fill:'#57606a'},s[0][1].toFixed(0)+'%');
+      el(svg,'rect',{x:x+50,y:base-s[0][0]*sc,width:46,height:s[0][0]*sc,fill:s[1]});el(svg,'text',{x:x+73,y:base-s[0][0]*sc-4,'font-size':11,'text-anchor':'middle'},s[0][0].toFixed(0)+'%');
+      el(svg,'text',{x:x+48,y:base+34,'font-size':10.5,'text-anchor':'middle',fill:'#57606a'},s[3]);});});
+  el(svg,'rect',{x:620,y:12,width:11,height:11,fill:'#59a14f'});el(svg,'text',{x:636,y:22,'font-size':11.5},'含前缀缓存');
+  el(svg,'rect',{x:730,y:12,width:11,height:11,fill:'#bfe3b8'});el(svg,'text',{x:746,y:22,'font-size':11.5},'只算干净空闲');
+})();
+
+/* Fig 8 flow */
+(function(){const svg=S('flow');marker(svg,'af','#57606a');
+  function row(y,label,boxes){el(svg,'text',{x:10,y:y+24,'font-size':13,'font-weight':600},label);let x=130;
+    boxes.forEach((b,i)=>{el(svg,'rect',{x:x,y:y,width:b[1],height:40,rx:6,fill:b[2],stroke:'#8c959f'});el(svg,'text',{x:x+b[1]/2,y:y+18,'font-size':12,'text-anchor':'middle'},b[0]);el(svg,'text',{x:x+b[1]/2,y:y+33,'font-size':11,'text-anchor':'middle',fill:'#57606a'},b[3]);
+      if(i<boxes.length-1)el(svg,'line',{x1:x+b[1],x2:x+b[1]+28,y1:y+20,y2:y+20,stroke:'#57606a','marker-end':'url(#af)'});x+=b[1]+30;});}
+  row(30,'现在',[['到达，查到 store 命中',170,'#f6f8fa','不握块'],['立即准入：分配整段前缀',200,'#ffe0cc','开始握块'],['加载 + 等认领 + 等尾部块',230,'#ffcccc','握块约 31 秒'],['计算尾部',110,'#ddf4ff','']]);
+  row(130,'改进后',[['到达，查到 store 命中',170,'#f6f8fa','不握块'],['在队列里等（不握块）',200,'#f6f8fa','真实排队发生在这里'],['预计下两步会调度：才准入并加载',230,'#ffe0cc','握块约 1–5 秒'],['计算尾部',110,'#ddf4ff','']]);
+  el(svg,'text',{x:130,y:205,'font-size':12,fill:'#1a7f37'},'改进后：读数据 < 1 秒，提前一步（约 4.8 秒）就够；准入时同时预留尾部的块；握块总量受块数上限约束。');
+  el(svg,'text',{x:130,y:225,'font-size':12,fill:'#57606a'},'前提：加载即时下发、读完即时回报、完成即时提升（不再等模型步和调度循环）。');
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,33 @@
+<h2>1 通用原理</h2>
+<ul>
+<li><b>流水线并行 × 张量并行的容量算术。</b>MLA 类注意力的 latent KV 在张量并行的各 rank 上复制，TP 不降低每卡每 token 的 KV 字节；
+流水线并行按层切分，每卡只存一半层的 KV，同时权重也被摊到 2 倍的卡上。PP2-TP8 因此同时拿到两份收益：每卡权重约为单机 TP8 的一半，
+腾出的显存全部变成 KV，而每 token 的 KV 字节也减半，实例的 token 容量约为单机 TP8 的 10 倍以上。代价是每步串行经过两段，并多一次跨机激活传输。</li>
+<li><b>MoE 张量并行与专家并行。</b>专家并行按专家切分，prefill 时路由倾斜会让持有热门专家的 rank 成为拖尾；张量并行让每个 rank 对同一批 token 计算所有专家的一个切片，
+负载天然均衡，通信是 NVLink 上可预测的规约。代价是每个专家的 GEMM 维度被切小（这里每卡中间维 384），小批次下的算子效率下降。</li>
+<li><b>闭环负载下的瓶颈传递。</b>AgentX 每条通道的下一轮要等上一轮完成，任一阶段饱和都会以排队的形式体现在 TTFT 上，并压低完成数与输出吞吐。
+多轮 agent 会话约 90% 的 prompt 是历史前缀，prefill 端的真实负载是“新计算 token + 二级缓存加载”，所以前缀工作集能否留在 P 本地 / store 内决定 P 的有效吞吐。</li>
+<li><b>快照式 warmup 是串行的。</b>负载生成器在计时前把每条通道采样时刻之前的最后一个请求重放一次，以把缓存状态预热到采样时刻；这些请求逐条发出、间隔约 10 s，
+总时长 ≈ 通道数 × (单条冷 prefill + 10 s)，与服务端的并发吞吐无关。</li>
+<li><b>跨机 RoCE 的可达性判定。</b>RoCEv2 是三层可路由的；通信库在建立连接前会用主机路由表判断“从这个端口能否到达对端地址”。
+多 rail 网络里各端口在独立子网、主机缺少逐端口的策略路由时，这个用户态检查会误判不可达，而硬件路径本身是通的。</li>
+</ul>
+
+<h2>2 部署映射</h2>
+<table><thead><tr><th>角色</th><th>stage 0（API / 头节点）</th><th>stage 1（headless）</th><th>并行</th></tr></thead><tbody>
+<tr><td>P</td><td>28.12.129.209（API 8100、store master + pool owner、编排器 / 代理 / AIPerf / 采样器）</td><td>28.12.129.234（p512 的第二个 pool owner）</td>
+<td>PP2-TP8，MoE-TP8，eager，前缀缓存（retention 4096），显存 0.92，<code>max-num-seqs</code> 128</td></tr>
+<tr><td>D</td><td>28.12.25.81（API 8200）</td><td>28.12.131.87</td>
+<td>PP2-TP8，MoE-TP8，<code>FULL_AND_PIECEWISE</code> capture 256，无前缀缓存，显存 0.90，<code>max-num-seqs</code> 256</td></tr>
+</tbody></table>
+<ul>
+<li>代码与参数沿用 10-31 的 M1 / M2：树 <code>headrb1_fix</code>（四台 <code>scheduler.py</code> 统一为纠正过 stall valve 的版本），Pro b5968e91（MXFP4 专家走 Marlin），
+<code>--kv-cache-dtype fp8</code>、<code>--max-model-len 262144</code>、FP8 O 投影 + DeepGEMM dense linear、<code>PYTHONHASHSEED=0</code>、AIPerf 请求超时 10800 s、每档全栈重启。
+与 M1 / M2 不同：分块 4096（M1 / M2 为 8192）、P / D 去掉 <code>--enable-expert-parallel</code>、D 并发与 capture 256、发送窗口 1200 s（M1 / M2 为 1800 s）。</li>
+<li>P 连接器 <code>MultiConnector[NixlConnector kv_producer, MooncakeStoreConnector kv_both]</code>；P 每算完一块就写 store。D 只用 NIXL consumer。
+P stage k 的 KV 由 D stage k 经 UCX/RoCE 跨对拉取（209→81、234→87），两端 <code>pp_layer_split</code> 相同。</li>
+<li>NIXL 握手：PP 下各 stage 的握手元数据由引擎头节点的 EngineCore 统一发布，所以 P 两台的 <code>VLLM_NIXL_SIDE_CHANNEL_HOST</code> 都是 129.209，D 两台都是 25.81。</li>
+<li>跨对 RoCE：每台机器的 bond2–8 各在独立 /25 子网，主机到 <code>28.0.0.0/8</code> 的路由走 bond1，UCX 默认的 <code>route</code> 可达性检查因此拒绝 bond2–8（首次冒烟 0 次交接成功）；
+设 <code>UCX_IB_ROCE_REACHABILITY_MODE=all</code> 后 8 条 rail 全部可用，单 worker 交接约 19 GB/s。逐 rail 的 NCCL 实测证实硬件路径可达（send/recv 21–34 GB/s）。</li>
+<li>框架：<code>/dockerdata/ukv3m/agentx_repro/scripts4n/</code>（<code>scripts3m</code> 的四机扩展，部署名 <code>blog-s1</code>，布局 <code>UKV_LAYOUT=quad</code>），驱动 <code>blog_formal.sh</code>。</li>
+</ul>

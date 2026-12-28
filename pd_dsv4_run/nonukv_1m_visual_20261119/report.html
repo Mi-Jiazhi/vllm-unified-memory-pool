@@ -1,0 +1,2055 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>AgentX 1M · Non-UKV E8m 双修复深度可视化报告</title>
+    <style>
+      :root {
+        --ink: #222c3a;
+        --muted: #6a7687;
+        --line: #e0e6ef;
+        --bg: #f5f7fa;
+        --blue: #3276bf;
+        --green: #168879;
+        --red: #d65a52;
+        color-scheme: light;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        scroll-behavior: smooth;
+        scroll-padding-top: 86px;
+      }
+      body {
+        margin: 0;
+        color: var(--ink);
+        background: var(--bg);
+        font-family:
+          "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui,
+          sans-serif;
+        font-size: 14px;
+        line-height: 1.65;
+      }
+      header {
+        background: #1f2532;
+        color: #edf2fa;
+        padding: 34px max(24px, calc((100vw - 1260px) / 2));
+        border-bottom: 4px solid var(--green);
+      }
+      h1 {
+        font-size: 26px;
+        line-height: 1.45;
+        margin: 8px 0 10px;
+        font-weight: 650;
+      }
+      header p {
+        margin: 4px 0;
+        color: #b6c2d5;
+        font-size: 13px;
+      }
+      .eyebrow {
+        letter-spacing: 2px;
+        text-transform: uppercase;
+        color: #85d3c2;
+        font-size: 11px;
+        font-weight: 700;
+      }
+      .badge {
+        display: inline-block;
+        padding: 3px 10px;
+        border-radius: 20px;
+        background: #364457;
+        color: #dfeafb;
+        font-size: 12px;
+        margin: 10px 5px 0 0;
+      }
+      nav {
+        position: sticky;
+        top: 0;
+        z-index: 10;
+        background: rgba(255, 255, 255, 0.97);
+        border-bottom: 1px solid var(--line);
+        padding: 10px 20px;
+        display: flex;
+        gap: 15px;
+        justify-content: center;
+        flex-wrap: wrap;
+        box-shadow: 0 2px 8px #182e5010;
+      }
+      nav a {
+        font-size: 12px;
+        color: #345472;
+        text-decoration: none;
+      }
+      nav a:hover {
+        color: var(--green);
+      }
+      main {
+        max-width: 1300px;
+        margin: auto;
+        padding: 22px 24px 50px;
+      }
+      section {
+        margin-bottom: 30px;
+      }
+      h2 {
+        font-size: 19px;
+        margin: 22px 0 5px;
+      }
+      h2 small {
+        font-size: 12px;
+        font-weight: 400;
+        color: var(--muted);
+        margin-left: 8px;
+      }
+      h3 {
+        font-size: 15px;
+        margin: 10px 0 4px;
+      }
+      p {
+        margin: 6px 0 10px;
+      }
+      .small,
+      .unit {
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 16px;
+      }
+      .card,
+      .box {
+        background: white;
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 16px;
+        box-shadow: 0 2px 5px #182e5005;
+      }
+      .card h3 {
+        font-size: 14px;
+        margin: 0 0 2px;
+      }
+      .card svg {
+        display: block;
+        width: 100%;
+        height: auto;
+      }
+      .unit {
+        margin-bottom: 8px;
+      }
+      .kpis {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 12px;
+        margin: 16px 0;
+      }
+      .kpi {
+        background: white;
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 17px;
+      }
+      .kpi strong {
+        font-size: 27px;
+        display: block;
+        font-weight: 650;
+        letter-spacing: -1px;
+      }
+      .kpi span {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .callout {
+        padding: 12px 16px;
+        border-radius: 9px;
+        font-size: 13px;
+        margin: 12px 0;
+        border: 1px solid #eadfae;
+        background: #fff8e8;
+      }
+      .blue {
+        border-color: #cbdced;
+        background: #eff6ff;
+      }
+      .red {
+        border-color: #edc5c1;
+        background: #fff3f1;
+      }
+      .green {
+        border-color: #b7d8cf;
+        background: #eff8f5;
+      }
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 9px;
+        margin: 12px 0;
+      }
+      .controls label {
+        font-size: 12px;
+        color: #53667d;
+      }
+      .controls select,
+      .controls button {
+        font: inherit;
+        font-size: 12px;
+        background: white;
+        border: 1px solid #cdd6e2;
+        border-radius: 7px;
+        padding: 6px 10px;
+        color: #344b67;
+        cursor: pointer;
+      }
+      .controls button:hover {
+        border-color: var(--green);
+      }
+      .controls input[type="range"] {
+        max-width: 260px;
+        flex: 1;
+      }
+      .legend {
+        display: flex;
+        gap: 8px 14px;
+        flex-wrap: wrap;
+        font-size: 12px;
+        margin: 6px 0 10px;
+      }
+      .legend span {
+        display: inline-flex;
+        gap: 5px;
+        align-items: center;
+      }
+      .legend i {
+        width: 10px;
+        height: 10px;
+        border-radius: 3px;
+        display: inline-block;
+      }
+      .legend.toggle span {
+        cursor: pointer;
+        padding: 2px 5px;
+        border-radius: 5px;
+      }
+      .legend.toggle span:hover {
+        background: #eef2f6;
+      }
+      .legend .off {
+        opacity: 0.35;
+        text-decoration: line-through;
+      }
+      .legend button {
+        background: white;
+        border: 1px solid #ccd6e0;
+        border-radius: 5px;
+        font: inherit;
+        font-size: 11px;
+        cursor: pointer;
+      }
+      .legend em {
+        font-style: normal;
+      }
+      .scroll {
+        overflow-x: auto;
+        border-radius: 10px;
+        border: 1px solid var(--line);
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        background: white;
+        font-size: 12px;
+      }
+      th,
+      td {
+        padding: 7px 9px;
+        border-bottom: 1px solid var(--line);
+        text-align: right;
+        white-space: nowrap;
+      }
+      th {
+        background: #eff3f8;
+        color: #52647b;
+        font-weight: 600;
+      }
+      th:first-child,
+      td:first-child {
+        text-align: left;
+      }
+      tr:hover td {
+        background: #f7faff;
+      }
+      tr:last-child td {
+        border-bottom: 0;
+      }
+      .best,
+      .good {
+        color: #167960;
+        font-weight: 650;
+      }
+      .bad {
+        color: #b34c41;
+        font-weight: 650;
+      }
+      .chip {
+        display: inline-block;
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        margin-right: 6px;
+      }
+      .pairs {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 10px;
+      }
+      .pair {
+        border: 1px solid var(--line);
+        border-radius: 9px;
+        background: #fafcff;
+        padding: 12px;
+        font-size: 12px;
+      }
+      .pair b {
+        display: block;
+        margin-bottom: 7px;
+      }
+      .pair .role {
+        padding: 4px 7px;
+        background: #e7eff9;
+        color: #315881;
+        border-radius: 5px;
+        margin: 4px 0;
+      }
+      .pair .role.d {
+        background: #e6f4ee;
+        color: #18725f;
+      }
+      .chart-tip {
+        position: fixed;
+        display: none;
+        background: #1f2532ed;
+        color: white;
+        font-size: 12px;
+        padding: 8px 11px;
+        max-width: 360px;
+        border-radius: 8px;
+        pointer-events: none;
+        z-index: 30;
+        white-space: pre-line;
+        box-shadow: 0 4px 20px #0003;
+      }
+      .zoom-svg {
+        cursor: crosshair;
+        touch-action: pan-y;
+      }
+      .zoom-svg text {
+        user-select: none;
+      }
+      .heat td {
+        padding: 8px 5px;
+        font-size: 11px;
+        color: #263343;
+      }
+      .heat th {
+        font-size: 11px;
+      }
+      .heat td[data-case] {
+        cursor: pointer;
+      }
+      .heat td[data-case]:hover {
+        outline: 2px solid var(--blue);
+        outline-offset: -2px;
+      }
+      .heat .na {
+        background: #eef0f3;
+        color: #8892a1;
+      }
+      .code {
+        font:
+          11px/1.6 ui-monospace,
+          SFMono-Regular,
+          Consolas,
+          monospace;
+        background: #202838;
+        color: #dbe4f3;
+        padding: 12px;
+        border-radius: 9px;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        max-height: 360px;
+        overflow: auto;
+      }
+      code {
+        font-size: 12px;
+        background: #eaf0f7;
+        border-radius: 4px;
+        padding: 1px 4px;
+      }
+      ul {
+        padding-left: 21px;
+      }
+      li {
+        margin: 5px 0;
+      }
+      .two {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 15px;
+      }
+      .subheading {
+        font-size: 12px;
+        letter-spacing: 0.5px;
+        text-transform: uppercase;
+        color: var(--muted);
+      }
+      details {
+        margin: 10px 0;
+      }
+      summary {
+        cursor: pointer;
+        color: #315b8b;
+      }
+      a {
+        color: #3276bf;
+      }
+      .missing {
+        color: #9aa3b1;
+      }
+      .status-pill {
+        padding: 2px 7px;
+        border-radius: 12px;
+        background: #e5f4ed;
+        color: #17765b;
+      }
+      .status-pill.fail {
+        background: #fbe7e4;
+        color: #b34b40;
+      }
+      footer {
+        font-size: 12px;
+        color: var(--muted);
+        margin-top: 25px;
+        border-top: 1px solid var(--line);
+        padding-top: 15px;
+      }
+      .noscript {
+        margin: 20px;
+        padding: 20px;
+        background: #fff3f1;
+      }
+      button:focus-visible,
+      select:focus-visible,
+      a:focus-visible {
+        outline: 3px solid #70a3d5;
+        outline-offset: 2px;
+      }
+      @media (max-width: 800px) {
+        header {
+          padding: 24px 18px;
+        }
+        h1 {
+          font-size: 21px;
+        }
+        main {
+          padding: 16px 14px;
+        }
+        .grid,
+        .two {
+          grid-template-columns: 1fr;
+        }
+        .kpis {
+          grid-template-columns: 1fr 1fr;
+        }
+        .pairs {
+          grid-template-columns: 1fr 1fr;
+        }
+        nav {
+          gap: 7px 12px;
+          padding: 8px;
+        }
+        .kpi strong {
+          font-size: 23px;
+        }
+      }
+      @media print {
+        nav,
+        .controls,
+        .legend.toggle {
+          display: none;
+        }
+        header {
+          background: white;
+          color: #222;
+        }
+        header p {
+          color: #555;
+        }
+        .grid {
+          grid-template-columns: 1fr 1fr;
+        }
+        .card,
+        section {
+          break-inside: avoid;
+        }
+        main {
+          max-width: none;
+          padding: 0;
+        }
+        body {
+          background: white;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="eyebrow">64 GPU · EXPERIMENT ANALYSIS / 2026.11.19</div>
+      <h1>AgentX 1M：Non-UKV E8m 双修复深度可视化报告</h1>
+      <p>
+        DeepSeek-V4-Pro · PP2 × TP4 · 4P4D · 完整 traces · P128 / P256 / P320
+        与原始失败 P320
+      </p>
+      <span class="badge">Graph pool 生命周期修复</span
+      ><span class="badge">D watermark 0.08</span
+      ><span class="badge">保留 FULL / PIECEWISE / layout graph</span
+      ><span class="badge">单文件 · 离线交互</span>
+    </header>
+    <nav aria-label="章节导航">
+      <a href="#concl">核心结论</a><a href="#windows">统计窗口</a
+      ><a href="#trend">并发趋势</a><a href="#timeline">时序面板</a
+      ><a href="#latency">时延分解</a><a href="#longtail">长尾分布</a
+      ><a href="#cache">缓存 / MTP</a><a href="#detail">实例账本</a
+      ><a href="#compare">A/B 对比</a><a href="#fault">故障机理</a
+      ><a href="#env">配置 / 归档</a>
+    </nav>
+    <noscript
+      ><div class="noscript">
+        当前显示内嵌静态数据与图表。JavaScript 未启用，交互控件不可用；
+        阅读数据无需联网，也不需要旁边的 JSON 或其他文件。
+      </div></noscript
+    >
+    <main>
+      <div class="callout" id="load-status" role="status">
+        内嵌静态数据已加载。交互尚未启用；即使脚本不可用，以下表格与图表仍可阅读。
+      </div>
+      <script>
+        window.addEventListener("error", function (event) {
+          var status = document.getElementById("load-status");
+          if (status) {
+            status.textContent =
+              "交互初始化失败，仍可阅读内嵌静态数据。浏览器错误：" +
+              event.message;
+          }
+        });
+      </script>
+      <section id="concl">
+        <h2>核心结论 <small>容量准入与动态图正确性是两个独立问题</small></h2>
+        <p>
+          长上下文的过度准入会引发 KV
+          抢占与重复计算；动态图淘汰后还必须正确退役显存池。前者通过水位余量降低压力，后者通过池生命周期修复保证安全。所有双修复运行均保留图加速与
+          probabilistic MTP。
+        </p>
+        <div class="kpis">
+          <div class="kpi">
+            <span>推荐点 · P256 后半窗口吞吐</span
+            ><strong class="good">3,864.49</strong
+            ><span>tok/s · [900,1800) 估算</span>
+          </div>
+          <div class="kpi">
+            <span>双修复三轮成功请求</span><strong id="total-good">—</strong
+            ><span>0 客户端错误 · 0 取消</span>
+          </div>
+          <div class="kpi">
+            <span>双修复 D 累计抢占</span><strong class="good">0</strong
+            ><span>并不等于全系统零抢占</span>
+          </div>
+          <div class="kpi">
+            <span>P320 相比 P256 平均 TTFT</span
+            ><strong class="bad">+71.8%</strong
+            ><span>吞吐趋于平台，等待明显增加</span>
+          </div>
+        </div>
+        <div class="callout">
+          P256 是本次测试点中更好的吞吐—延迟折中。P320 后半窗口约 3,850
+          tok/s，没有明显吞吐增益，P 侧累计抢占由 9 增至
+          57。这里是单次运行对比，不提供置信区间，不分别归因两个修复的增益。
+        </div>
+        <div class="scroll" id="headline-table"></div>
+      </section>
+      <section id="windows">
+        <h2>三统计窗口与全窗口 <small>切换后联动趋势、缓存和实例表</small></h2>
+        <div class="controls">
+          <label for="window-select">统计窗口</label
+          ><select id="window-select">
+            <option value="tail">后半窗口 [900,1800)</option>
+            <option value="steady">发压窗口 [300,1800)</option>
+            <option value="send">全发送窗口 [0,1800)</option>
+            <option value="full">
+              全窗口 [0,请求阶段结束)，含排空
+            </option></select
+          ><span class="small" id="window-note"></span
+          ><button id="download-data" type="button">下载汇总 JSON</button
+          ><button id="print-report" type="button">打印报告</button>
+        </div>
+        <div class="scroll" id="window-table"></div>
+        <div class="callout blue">
+          全窗口吞吐取 AIPerf
+          官方导出；发送窗口吞吐按成功记录的生成区间与窗口重叠进行摊分估算。错误记录不进入成功延迟分布。表内“窗口内发起
+          / 完成”按请求起止时刻分别筛选，不应当相等。
+        </div>
+      </section>
+      <section id="trend">
+        <h2>跨并发趋势与故障对照</h2>
+        <div id="global-legend"></div>
+        <div class="grid" id="trend-grid"></div>
+        <h3>每 5 分钟吞吐演化</h3>
+        <div class="card">
+          <div class="unit">
+            统一 profiling t0；原始 P320 的 d1 / d3 分别在 11.95 / 13.56
+            分钟崩溃，后续仅剩两台 D，不是稳定 4D 性能
+          </div>
+          <div id="five-legend"></div>
+          <div id="five-chart"></div>
+        </div>
+      </section>
+      <section id="timeline">
+        <h2>10 秒时序面板 <small>只呈现实测压力，不冒充因果瓶颈占比</small></h2>
+        <p class="small">
+          各轮按 profiling t0
+          对齐。悬停查看同一时刻读数；拖动选择时间段，滚轮缩放，双击复位。失去遥测的实例留空，不补成零。GPU
+          为该实例 PP2×TP4 八卡利用率均值。
+        </p>
+        <div class="controls">
+          <label for="case-select">运行</label
+          ><select id="case-select"></select
+          ><label for="timeline-view">时段</label
+          ><select id="timeline-view">
+            <option value="send">正式发压 0–30 min</option>
+            <option value="full">含排空 0–40 min</option></select
+          ><button id="zoom-in" type="button">放大</button
+          ><button id="zoom-out" type="button">缩小</button
+          ><button id="zoom-reset" type="button">复位</button
+          ><label for="time-pan">平移</label
+          ><input id="time-pan" type="range" min="0" max="100" value="0" /><span
+            id="range-text"
+            class="small"
+          ></span>
+        </div>
+        <div id="timeline-info" class="callout blue"></div>
+        <div class="grid" id="timeline-grid"></div>
+        <h3>两分钟 D KV 峰值热图</h3>
+        <p class="small">
+          每格取相应 10 秒实例均值中的最大值（不是 1
+          秒绝对峰值）。数字是占用百分比；灰格代表区间没有可用遥测。点击单元格可定位时序区间，颜色只是压力强弱。
+        </p>
+        <div class="scroll" id="heat-table"></div>
+      </section>
+      <section id="latency">
+        <h2>服务端阶段时延分解与交接</h2>
+        <div class="grid" id="latency-grid"></div>
+        <div class="callout">
+          服务端 phase 为窗口内已完成请求 histogram 的 Δsum /
+          Δcount，各阶段与客户端统计人群并不完全相同，堆叠合计不应直接等同于客户端
+          E2E。交接图使用代理 d_end 的首个 chunk 与 p_done 时刻，包含 D 排队 /
+          计算，不是纯 NIXL DMA 时长。代理生成独立
+          ID，因此只在代理日志内部连接两腿， 不将其与客户端独立 ID
+          强行匹配；首块也不保证流最终成功。
+        </div>
+        <div class="callout blue" id="phase-note"></div>
+        <div class="scroll" id="handoff-table"></div>
+        <div class="box">
+          <h3>D 单轮验证耗时</h3>
+          <p>
+            本次归档没有直接的逐轮耗时样本及运行并发配对数据，故不绘制“每轮耗时
+            vs 并发”曲线。不能用客户端 ITL、MTP draft 计数或 GPU
+            吞吐冒充验证步耗时。
+          </p>
+        </div>
+      </section>
+      <section id="longtail">
+        <h2>
+          延迟 CDF 与长输入尾部
+          <small>仅成功 profiling 请求；100 个分位点压缩</small>
+        </h2>
+        <div class="grid" id="cdf-grid"></div>
+        <h3>按实际输入长度分桶</h3>
+        <div class="controls">
+          <label for="length-case">选择运行</label
+          ><select id="length-case"></select>
+        </div>
+        <div class="grid" id="length-grid"></div>
+        <div class="scroll" id="length-table"></div>
+        <p class="small" id="length-note"></p>
+        <p class="small">
+          完整语料有 393 traces / 98,827
+          源请求，不等于时间受限压测全部重放；不同并发的实际请求集合和输入长度分布不同。成功最大输入约
+          951K，不等于验证了精确 1M 极限请求。
+        </p>
+      </section>
+      <section id="cache">
+        <h2>前缀来源、Store、NIXL 与 MTP</h2>
+        <div class="grid" id="cache-grid"></div>
+        <div class="scroll" id="cache-table"></div>
+        <div class="callout blue">
+          P 的 external_kv_transfer 表示该配置的外部 KV 复用，不等同于 D
+          的传输来源；D 的 NIXL 指标为被观察 endpoint
+          发布的累计计数，可能只覆盖局部 PP stage，不能无依据乘 TP/PP
+          外推。传输次数为观测计数，不等于唯一业务请求。
+        </div>
+      </section>
+      <section id="detail">
+        <h2>逐 P/D 实例账本 <small>随统计窗口和运行选择联动</small></h2>
+        <div class="controls">
+          <label for="detail-case">选择运行</label
+          ><select id="detail-case"></select>
+        </div>
+        <div class="scroll" id="instance-table"></div>
+        <div class="small" id="instance-note"></div>
+        <h3>正式发压窗口内代理接收请求的路由</h3>
+        <p class="small">
+          代理生成独立请求
+          ID；路由按代理接收时刻筛选，包含最终错误或取消请求，不按客户端 ID
+          强行匹配。
+        </p>
+        <div class="scroll" id="route-table"></div>
+      </section>
+      <section id="compare">
+        <h2>
+          双运行对比器 <small>零值基线不计算百分比；状态与失败同屏展示</small>
+        </h2>
+        <div class="controls">
+          <label for="compare-a">A 基线</label
+          ><select id="compare-a"></select
+          ><label for="compare-b">B 比较</label
+          ><select id="compare-b"></select
+          ><button id="swap-compare" type="button">交换 A/B</button>
+        </div>
+        <div class="scroll" id="compare-table"></div>
+        <div class="callout">
+          原始 P320 与双修复 P320 是同并发的配置组比较，但原始运行发生 d3
+          崩溃且没有 watermark-only / graphfix-only
+          消融；吞吐提升不能被分别归因两个修复，也不是无故障 4D 的纯算子对比。
+        </div>
+      </section>
+      <section id="fault">
+        <h2>故障与修复机理</h2>
+        <div class="two">
+          <div class="box red">
+            <h3>原始运行：捕获失败 → RNG 二次异常</h3>
+            <p>
+              最后存活 CUDA Graph 淘汰后，仍复用不持有 allocator 生命周期的 pool
+              token，重新 capture_begin 触发 use_count 断言。原异常分支回退
+              eager，后续 MTP bonus-token 的 q.exponential_() 暴露 RNG offset
+              异常。
+            </p>
+            <p>
+              故障上下文为 9×3 + 1×2021 = 2048 tokens，超过最大桶 288，按
+              dispatcher 规则选择 eager。局部 27-token decode 子批次仍能进入
+              indexer layout graph。日志没有逐步 runtime mode；异步流水 dump
+              也不能替代完整调用追踪。
+            </p>
+          </div>
+          <div class="box green">
+            <h3>双修复：正确性与准入分开处理</h3>
+            <p>
+              Graph pool 按设备跟踪存活图弱引用，有图时共享，最后图释放后换新
+              handle；失败保留首错，不带着可能损坏的 RNG 状态继续执行。保留
+              replay / LRU / MTP。
+            </p>
+            <p>
+              D watermark=0.08 在 WAITING/PREEMPTED 准入时留 block 余量，RUNNING
+              增长仍能使用余量，并非持续硬保留 8% 物理显存。三轮零 D 抢占不代表
+              P 零抢占。
+            </p>
+          </div>
+        </div>
+        <details>
+          <summary>展开原始失败日志摘录</summary>
+          <pre class="code" id="failure-log"></pre>
+        </details>
+        <div class="box">
+          <h3>验证边界</h3>
+          <p>
+            图生命周期最小复现：原版失败，修复后 20 项测试通过；八机原环境 CUDA
+            部署测试通过。稳定小图 replay 微基准 5.658 → 5.833
+            μs，不是完整模型速度评估。本报告没有量化主图命中率；NIXL
+            expired/unrecognized
+            日志是否消失和输出语义正确性也未由零客户端错误证明。
+          </p>
+        </div>
+      </section>
+      <section id="env">
+        <h2>环境、拓扑与数据归档</h2>
+        <div class="pairs" id="topology"></div>
+        <div class="scroll" style="margin-top: 16px" id="config-table"></div>
+        <h3>运行时间线与档案索引</h3>
+        <div class="scroll" id="archive-table"></div>
+        <details>
+          <summary>展开数据来源与计算方法</summary>
+          <div class="box">
+            <ul>
+              <li>
+                成功/错误/取消：PhaseRecordsStats 与官方导出相互校验；原始
+                completed 包含错误记录，不能叫成功数。
+              </li>
+              <li>
+                正式 phase 只读取
+                benchmark_phase=profiling。延迟缺值显示缺测，不补零；CDF
+                分位点为线性插值，误差仅来自显示压缩。
+              </li>
+              <li>
+                窗口吞吐：按 request_start + TTFT 到 request_end
+                的区间均匀摊分成功输出 tokens；不具备逐 token
+                时刻。这是估算，不是真实逐 token 速率。
+              </li>
+              <li>
+                遥测：10
+                秒区间内观测均值；服务端累计计数以相邻完整样本差分，间隔超过 3
+                秒或实例缺测则不跨 gap
+                相减。窗口覆盖率随实例表显示；负计数变化不作为流量。
+              </li>
+              <li>
+                失败后原始 d1/d3 的 GPU 低值不能推导实例健康；健康标记是
+                /metrics 非空的响应实例数，不是输出正确性。
+              </li>
+              <li>
+                抢占与 KV 绝对峰值：全采样期间计数器最大值 / 1
+                秒占用最大值，包含 warmup。窗口内抢占则是该窗口相邻样本正增量。
+              </li>
+              <li>
+                阶段分解、前缀来源、Store、MTP 使用已采集 histogram /
+                counter，不虚构缺失的运行并发—step
+                latency。热图不是瓶颈因果归因。
+              </li>
+              <li>
+                完整数据 revision
+                23f152f6f0f9399a85901b89a6458def0ef16729，traces SHA256
+                29b6a19e751ff5230771519aab755f80a0f43a4ba9cf96b72d3a6a437ec99276。输入记录使用块计数，不等同实际
+                tokenizer 长度。
+              </li>
+              <li>
+                每档仅一次运行，无置信区间。原始 warmup
+                部分遥测缺失，正式窗口在恢复之后；其他三轮依赖已补齐。全部任务已结束，报告不会触发服务或网络请求。
+              </li>
+            </ul>
+          </div>
+        </details>
+        <p>
+          <a href="REPORT_nonukv_e8m_1m_full_agentx_graphfix_wm08_20261119.md"
+            >Markdown 总结</a
+          >
+          ·
+          <a
+            href="agentx_12node_20261103/report_agentx_64card_pr53592_nixl_4p4d_p320_detail.html"
+            >参考可视化报告</a
+          >
+        </p>
+      </section>
+      <footer>
+        原生 SVG / JavaScript · 无 CDN 与运行时网络请求 · 图表数据从原始归档重算
+        · <span id="generated-at"></span>
+      </footer>
+    </main>
+    <div class="chart-tip" id="chart-tip"></div>
+    <script id="report-data" type="application/json">
+      __REPORT_DATA__
+    </script>
+    <script>
+      __CHARTS_LIBRARY__;
+    </script>
+    <script>
+      "use strict";
+      const REPORT = JSON.parse(
+          document.getElementById("report-data").textContent,
+        ),
+        RUNS = REPORT.runs,
+        LEVELS = [128, 256, 320];
+      const $ = (id) => document.getElementById(id),
+        num = (v, d = 1) =>
+          v == null || !Number.isFinite(v)
+            ? "—"
+            : v.toLocaleString("en-US", {
+                minimumFractionDigits: d,
+                maximumFractionDigits: d,
+              });
+      const items = RUNS.map((r) => ({
+          key: r.key,
+          name: r.name,
+          color: r.color,
+        })),
+        glyph = (r) => ({
+          __html: `<i class="chip" style="background:${r.color}"></i>${r.name}`,
+        });
+      let win = "tail",
+        active = "p320",
+        range = [0, 30],
+        selectedLength = "p320",
+        detail = "p320";
+      const rowsMetric = (fn) =>
+        RUNS.map((r) => ({
+          key: r.key,
+          name: r.name,
+          color: r.color,
+          v: LEVELS.map((p) => (p === r.concurrency ? fn(r) : null)),
+        }));
+      const global = $("global-legend");
+      global.appendChild(
+        globalLegend(items, [
+          { label: "全部", match: () => true },
+          { label: "双修复", match: (r) => r.key !== "original" },
+          {
+            label: "同并发 P320",
+            match: (r) => ["original", "p320"].includes(r.key),
+          },
+        ]),
+      );
+      function table(id, heads, rows) {
+        $(id).replaceChildren(mkTable(heads, rows));
+      }
+      function w(r) {
+        return r.windows[win];
+      }
+      function sum(r, role, key) {
+        return Object.entries(r.peaks)
+          .filter(([n]) => n[0] === role)
+          .reduce((a, [, p]) => a + (p[key] || 0), 0);
+      }
+      function peak(r) {
+        return Math.max(
+          ...Object.entries(r.peaks)
+            .filter(([n]) => n[0] === "d")
+            .map(([, p]) => p.kv || 0),
+        );
+      }
+      function official(r) {
+        return r.windows.full.throughput_official;
+      }
+      function throughput(r) {
+        return win === "full" ? official(r) : w(r).throughput_est;
+      }
+      function overall(r, key, q = "mean") {
+        return r.overall[key][q];
+      }
+      function fillSelect(id, value) {
+        $(id).replaceChildren();
+        RUNS.forEach((r) => $(id).add(new Option(r.name, r.key)));
+        $(id).value = value;
+      }
+      [
+        "case-select",
+        "length-case",
+        "detail-case",
+        "compare-a",
+        "compare-b",
+      ].forEach((id) => fillSelect(id, id === "compare-a" ? "p256" : "p320"));
+      $("total-good").textContent = num(
+        RUNS.filter((r) => r.fixed).reduce(
+          (a, r) => a + r.counts.success_records,
+          0,
+        ),
+        0,
+      );
+      $("generated-at").textContent = "汇总生成：" + REPORT.generated;
+      table(
+        "headline-table",
+        [
+          "运行",
+          "成功",
+          "错误 / 取消",
+          "全窗 tok/s",
+          "后半 tok/s",
+          "TTFT mean / p50 (s)",
+          "D / P 累计抢占",
+          "状态",
+        ],
+        RUNS.map((r) => [
+          glyph(r),
+          num(r.counts.success_records, 0),
+          `${r.counts.error_records} / ${r.counts.final_requests_cancelled}`,
+          num(official(r), 2),
+          num(r.windows.tail.throughput_est, 2),
+          `${num(overall(r, "ttft"), 2)} / ${num(overall(r, "ttft", "p50"), 2)}`,
+          `${sum(r, "d", "preempt")} / ${sum(r, "p", "preempt")}`,
+          {
+            __html: `<span class="status-pill ${r.fixed ? "" : "fail"}">${r.fixed ? "完成 / 零客户端错误" : "编排完成 / d1、d3 崩溃"}</span>`,
+          },
+        ]),
+      );
+      function addTrend(title, unit, fn, opts = {}) {
+        const series = rowsMetric(fn);
+        $("trend-grid").append(
+          chartCard(
+            title,
+            unit,
+            items,
+            (hidden) => {
+              const connected = {
+                name: "双修复并发趋势",
+                color: "#99a8b7",
+                v: LEVELS.map((p) => {
+                  const run = RUNS.find((r) => r.fixed && r.concurrency === p);
+                  return hidden.has(run.key) ? null : fn(run);
+                }),
+              };
+              return lineChart({
+                series: [
+                  connected,
+                  ...series.filter((s) => !hidden.has(s.key)),
+                ],
+                zeroBase: !!opts.zero,
+                yMax: opts.max,
+                log: !!opts.log,
+                tipFmt: (v) => num(v, 2),
+              });
+            },
+            { linked: true },
+          ),
+        );
+      }
+      function renderWindows() {
+        GLOBAL_LISTENERS.length = 0;
+        global.replaceChildren(
+          globalLegend(items, [
+            { label: "全部", match: () => true },
+            { label: "双修复", match: (r) => r.key !== "original" },
+            {
+              label: "同并发 P320",
+              match: (r) => ["original", "p320"].includes(r.key),
+            },
+          ]),
+        );
+        const label = $("window-select").selectedOptions[0].textContent;
+        $("window-note").textContent = label + " · 时间相对 profiling t0";
+        table(
+          "window-table",
+          [
+            "运行",
+            "覆盖时段 s",
+            "吞吐 tok/s",
+            "窗口发起 / 成功",
+            "窗口完成 成功 / 错误",
+            "TTFT mean / p99 s",
+            "ITL mean ms",
+            "D遥测覆盖",
+          ],
+          RUNS.map((r) => [
+            glyph(r),
+            `${num(w(r).a, 0)}–${num(w(r).b, 0)}`,
+            num(throughput(r), 2),
+            `${w(r).started} / ${w(r).success}`,
+            `${w(r).done_success} / ${w(r).done_errors}`,
+            `${num(w(r).stats.ttft.mean, 2)} / ${num(w(r).stats.ttft.p99, 2)}`,
+            num(w(r).stats.itl.mean, 2),
+            num(w(r).d.coverage_mean * 100, 1) + "%",
+          ]),
+        );
+        $("trend-grid").replaceChildren();
+        addTrend("输出吞吐", "tok/s · 所选统计窗口", throughput, {
+          zero: true,
+        });
+        addTrend(
+          "每卡输出吞吐",
+          "tok/s/GPU · 固定 64 卡",
+          (r) => throughput(r) / 64,
+          { zero: true },
+        );
+        addTrend(
+          "TTFT 均值",
+          "秒 · 所选窗口发起的成功请求",
+          (r) => w(r).stats.ttft.mean,
+        );
+        addTrend("ITL 均值", "ms · 成功请求", (r) => w(r).stats.itl.mean);
+        addTrend("D KV 全周期峰值", "% · 包含 warmup，非所选窗口", peak, {
+          max: 100,
+        });
+        addTrend(
+          "P 侧全周期累计抢占",
+          "次 · 包含 warmup",
+          (r) => sum(r, "p", "preempt"),
+          { zero: true },
+        );
+        addTrend(
+          "D 观测累计生成速率",
+          "tok/s · counter 增量 / 窗口时长",
+          (r) => w(r).d.counters.generated / (w(r).b - w(r).a),
+          { zero: true },
+        );
+        addTrend("MTP 平均接受长度", "1 + accepted_tokens / drafts", (r) => {
+          const c = w(r).d.counters;
+          return c.drafts ? 1 + c.accepted / c.drafts : null;
+        });
+        renderLatency();
+        renderCache();
+        renderDetails();
+        renderCompare();
+      }
+      function xyChart(series, opts = {}) {
+        const W = opts.w || 600,
+          H = opts.h || 270,
+          L = 58,
+          R = 15,
+          T = 15,
+          B = 36;
+        const svg = S("svg", {
+          viewBox: `0 0 ${W} ${H}`,
+          role: "img",
+          "aria-label": opts.title || "数据图",
+        });
+        const vals = series.flatMap((s) =>
+          s.xy
+            .filter((p) => p[1] != null && Number.isFinite(p[1]))
+            .map((p) => p[1]),
+        );
+        if (!vals.length) return emptyChart("该区间没有可用观测");
+        let [xmin, xmax] = opts.xRange || [
+          0,
+          Math.max(...series.flatMap((s) => s.xy.map((p) => p[0]))),
+        ];
+        const log = !!opts.xLog;
+        if (log) xmin = Math.max(xmin, 0.01);
+        const xScale = (v) =>
+          L +
+          (log
+            ? (Math.log10(Math.max(v, xmin)) - Math.log10(xmin)) /
+              (Math.log10(xmax) - Math.log10(xmin))
+            : (v - xmin) / (xmax - xmin)) *
+            (W - L - R);
+        const ax = opts.yMax
+          ? {
+              lo: 0,
+              hi: opts.yMax,
+              ticks: [
+                0,
+                opts.yMax / 4,
+                opts.yMax / 2,
+                (opts.yMax * 3) / 4,
+                opts.yMax,
+              ],
+            }
+          : fitAxis(vals, { includeZero: true });
+        const y = (v) => T + (1 - (v - ax.lo) / (ax.hi - ax.lo)) * (H - T - B);
+        ax.ticks.forEach((v) => {
+          S(
+            "line",
+            { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "#e9edf3" },
+            svg,
+          );
+          S(
+            "text",
+            {
+              x: L - 7,
+              y: y(v) + 4,
+              "text-anchor": "end",
+              "font-size": 10,
+              fill: "#7a8796",
+            },
+            svg,
+          ).textContent = num(v, v >= 100 ? 0 : 1);
+        });
+        const ticks =
+          opts.xTicks ||
+          (log
+            ? niceTicks(xmin, xmax, true)
+            : [0, 1, 2, 3, 4, 5].map((i) => xmin + ((xmax - xmin) * i) / 5));
+        ticks.forEach((v) => {
+          S(
+            "text",
+            {
+              x: xScale(v),
+              y: H - 13,
+              "text-anchor": "middle",
+              "font-size": 10,
+              fill: "#7a8796",
+            },
+            svg,
+          ).textContent = opts.xFmt ? opts.xFmt(v) : num(v, 1);
+        });
+        S(
+          "line",
+          { x1: L, x2: W - R, y1: H - B, y2: H - B, stroke: "#c5d0de" },
+          svg,
+        );
+        if (opts.hline != null) {
+          S(
+            "line",
+            {
+              x1: L,
+              x2: W - R,
+              y1: y(opts.hline),
+              y2: y(opts.hline),
+              stroke: "#b68537",
+              "stroke-dasharray": "6 4",
+            },
+            svg,
+          );
+          S(
+            "text",
+            {
+              x: W - R - 3,
+              y: y(opts.hline) - 5,
+              "text-anchor": "end",
+              "font-size": 9,
+              fill: "#a07a36",
+            },
+            svg,
+          ).textContent = "92% 参考线（非硬上限）";
+        }
+        const events = opts.events || [];
+        events.forEach((event, index) => {
+          if (event.minute < xmin || event.minute > xmax) return;
+          S(
+            "line",
+            {
+              x1: xScale(event.minute),
+              x2: xScale(event.minute),
+              y1: T,
+              y2: H - B,
+              stroke: "#d65a52",
+              "stroke-dasharray": "4 3",
+            },
+            svg,
+          );
+          S(
+            "text",
+            {
+              x: xScale(event.minute) + 4,
+              y: T + 10 + index * 12,
+              "font-size": 9,
+              fill: "#b64d44",
+            },
+            svg,
+          ).textContent = event.instance + " 崩溃";
+        });
+        series.forEach((s) => {
+          let path = "",
+            moving = false;
+          s.xy.forEach(([a, b]) => {
+            if (a < xmin || a > xmax || b == null || !Number.isFinite(b)) {
+              moving = false;
+              return;
+            }
+            path += `${moving ? "L" : "M"}${xScale(a).toFixed(2)},${y(b).toFixed(2)} `;
+            moving = true;
+          });
+          S(
+            "path",
+            {
+              d: path,
+              fill: "none",
+              stroke: s.color,
+              "stroke-width": 1.9,
+              "stroke-dasharray": s.dash ? "5 4" : "none",
+            },
+            svg,
+          );
+          if (opts.dots)
+            s.xy.forEach(([a, b]) => {
+              if (b == null || a < xmin || a > xmax) return;
+              const c = S(
+                "circle",
+                { cx: xScale(a), cy: y(b), r: 3, fill: s.color },
+                svg,
+              );
+              S("title", {}, c).textContent =
+                `${s.name}\n${num(a, 2)} : ${num(b, 2)}`;
+            });
+        });
+        const cross = S(
+          "line",
+          {
+            x1: L,
+            x2: L,
+            y1: T,
+            y2: H - B,
+            stroke: "#8a98aa",
+            "stroke-dasharray": "3 3",
+            visibility: "hidden",
+          },
+          svg,
+        );
+        let drag = null;
+        svg.addEventListener("mousemove", (e) => {
+          const rect = svg.getBoundingClientRect();
+          const xx = ((e.clientX - rect.left) / rect.width) * W;
+          const ratio = Math.max(0, Math.min(1, (xx - L) / (W - L - R)));
+          const t = log
+            ? 10 **
+              (Math.log10(xmin) + ratio * (Math.log10(xmax) - Math.log10(xmin)))
+            : xmin + ratio * (xmax - xmin);
+          cross.setAttribute("x1", xScale(t));
+          cross.setAttribute("x2", xScale(t));
+          cross.setAttribute("visibility", "visible");
+          const text = [
+            opts.xLabel ? `${opts.xLabel} ${num(t, 2)}` : `t ${num(t, 2)} min`,
+          ];
+          series.forEach((s) => {
+            let nearest = s.xy.reduce(
+              (a, p) => (Math.abs(p[0] - t) < Math.abs(a[0] - t) ? p : a),
+              s.xy[0],
+            );
+            if (nearest) text.push(s.name + "：" + num(nearest[1], 2));
+          });
+          const tip = $("chart-tip");
+          tip.textContent = text.join("\n");
+          tip.style.display = "block";
+          tip.style.left = Math.min(e.clientX + 12, innerWidth - 285) + "px";
+          tip.style.top =
+            Math.max(5, Math.min(e.clientY + 12, innerHeight - 190)) + "px";
+        });
+        svg.addEventListener("mouseleave", () => {
+          cross.setAttribute("visibility", "hidden");
+          $("chart-tip").style.display = "none";
+        });
+        if (opts.zoom) {
+          svg.classList.add("zoom-svg");
+          const timeOf = (e) => {
+            const r = svg.getBoundingClientRect();
+            return (
+              xmin +
+              Math.max(
+                0,
+                Math.min(
+                  1,
+                  (((e.clientX - r.left) / r.width) * W - L) / (W - L - R),
+                ),
+              ) *
+                (xmax - xmin)
+            );
+          };
+          svg.addEventListener("mousedown", (e) => {
+            drag = timeOf(e);
+          });
+          svg.addEventListener("mouseup", (e) => {
+            if (drag == null) return;
+            const t = timeOf(e);
+            if (Math.abs(t - drag) > 0.15) {
+              range = [Math.min(t, drag), Math.max(t, drag)];
+              renderTimeline();
+            }
+            drag = null;
+          });
+          svg.addEventListener("dblclick", resetZoom);
+          svg.addEventListener(
+            "wheel",
+            (e) => {
+              e.preventDefault();
+              zoom(e.deltaY > 0 ? 1.35 : 0.75, timeOf(e));
+            },
+            { passive: false },
+          );
+        }
+        return svg;
+      }
+      const fiveSeries = RUNS.map((r) => ({
+        key: r.key,
+        name: r.name,
+        color: r.color,
+        xy: r.five.map((b) => [(b.a + b.b) / 2, b.throughput_est]),
+      }));
+      $("five-legend").append(
+        toggleLegend(items, "line", (h) =>
+          $("five-chart").replaceChildren(
+            xyChart(
+              fiveSeries.filter((s) => !h.has(s.key)),
+              {
+                xRange: [0, 30],
+                dots: true,
+                events: RUNS[0].fatal_events,
+                title: "每5分钟吞吐",
+              },
+            ),
+          ),
+        ).el,
+      );
+      $("five-chart").replaceChildren(
+        xyChart(fiveSeries, {
+          xRange: [0, 30],
+          dots: true,
+          events: RUNS[0].fatal_events,
+        }),
+      );
+      function zoom(f, center = (range[0] + range[1]) / 2) {
+        const max = $("timeline-view").value === "full" ? 40 : 30;
+        const span = Math.max(0.5, Math.min(max, (range[1] - range[0]) * f));
+        let lo = Math.max(0, Math.min(max - span, center - span / 2));
+        range = [lo, lo + span];
+        renderTimeline();
+      }
+      function resetZoom() {
+        range = [0, $("timeline-view").value === "full" ? 40 : 30];
+        renderTimeline();
+      }
+      function renderTimeline() {
+        const r = RUNS.find((r) => r.key === active);
+        $("range-text").textContent =
+          `${num(range[0], 2)}–${num(range[1], 2)} min`;
+        $("timeline-info").textContent =
+          `${r.name} · ${r.time.profiling} 开始 · 全周期 D/P 抢占 ${sum(r, "d", "preempt")}/${sum(r, "p", "preempt")} · D 绝对 KV 峰值 ${num(peak(r), 2)}% · ${r.fixed ? "无所查图异常" : "11.95 / 13.56 min d1 / d3 崩溃；缺失遥测留空"}`;
+        $("timeline-grid").replaceChildren();
+        const ins = Object.keys(r.windows.send.instances),
+          charts = [
+            [
+              "输出吞吐",
+              "tok/s · 客户端成功区间估算与D计数器增量",
+              [
+                ["thr", "客户端估算", "#3276bf"],
+                ["server_thr", "D计数器（观测实例总和）", "#168879"],
+              ],
+            ],
+            [
+              "P/D 总运行与排队",
+              "条 · 全角色响应时才计总和",
+              [
+                ["prun", "P running", "#d65a52"],
+                ["pwait", "P waiting", "#db9b40"],
+                ["drun", "D running", "#3276bf"],
+                ["dwait", "D waiting", "#7b61a8"],
+              ],
+            ],
+            [
+              "各 D KV 使用率",
+              "% · 10秒均值 / 缺测留空",
+              ins
+                .filter((n) => n[0] === "d")
+                .map((n, i) => [
+                  "inst." + n + ".kv",
+                  n,
+                  ["#3276bf", "#168879", "#7b61a8", "#db9b40"][i],
+                ]),
+            ],
+            [
+              "P/D GPU 利用率",
+              "% · 各实例八卡观测均值",
+              [
+                ["pgpu", "P GPU", "#d65a52"],
+                ["dgpu", "D GPU", "#3276bf"],
+              ],
+            ],
+            [
+              "每10秒抢占增量",
+              "次 · 只差分连续有效样本",
+              [
+                ["ppre", "P", "#d65a52"],
+                ["dpre", "D", "#3276bf"],
+              ],
+            ],
+            [
+              "成功请求 TTFT",
+              "秒 · 按10秒区间内发起的成功请求分组",
+              [["ttft", "TTFT（s）", "#d65a52"]],
+            ],
+            [
+              "成功请求 ITL",
+              "毫秒 · 按10秒区间内发起的成功请求分组",
+              [["itl", "ITL（ms）", "#3276bf"]],
+            ],
+            [
+              "容量 / Deferred 队列",
+              "条 · P/D总和",
+              [
+                ["pcapacity", "P capacity", "#db9b40"],
+                ["pdeferred", "P deferred", "#d65a52"],
+                ["dcapacity", "D capacity", "#3276bf"],
+                ["ddeferred", "D deferred", "#7b61a8"],
+              ],
+            ],
+            [
+              "D 遥测响应实例数",
+              "实例 · 完整四台响应应为4",
+              [["dhealthy", "D响应实例数", "#168879"]],
+            ],
+            [
+              "错误记录完成数",
+              "请求 · 每10秒区间完成的错误记录",
+              [["errors", "错误记录数", "#d65a52"]],
+            ],
+          ];
+        charts.forEach(([title, unit, spec], i) => {
+          const series = spec.map(([key, name, color]) => ({
+            key,
+            name,
+            color,
+            xy: r.timeline.map((row) => [
+              row.t,
+              key.split(".").reduce((v, k) => v?.[k], row),
+            ]),
+          }));
+          const box = chartCard(title, unit, series, (h) =>
+            xyChart(
+              series.filter((s) => !h.has(s.key)),
+              {
+                xRange: range,
+                yMax: [2, 3].includes(i) ? 100 : null,
+                events: r.fatal_events,
+                hline: i === 2 && r.fixed ? 92 : null,
+                zoom: true,
+                title,
+              },
+            ),
+          );
+          $("timeline-grid").append(box);
+        });
+        const max = $("timeline-view").value === "full" ? 40 : 30;
+        $("time-pan").value =
+          max > range[1] - range[0]
+            ? (range[0] / (max - (range[1] - range[0]))) * 100
+            : 0;
+      }
+      function renderHeat() {
+        table(
+          "heat-table",
+          [
+            "运行",
+            ...Array.from({ length: 15 }, (_, i) => `${i * 2}–${i * 2 + 2}m`),
+          ],
+          RUNS.map((r) => [
+            glyph(r),
+            ...Array.from({ length: 15 }, (_, i) => {
+              const xs = r.timeline
+                .filter((b) => b.t >= i * 2 && b.t < (i + 1) * 2)
+                .flatMap((b) =>
+                  Object.entries(b.inst)
+                    .filter(([n, v]) => n[0] === "d" && v.kv != null)
+                    .map(([, v]) => v.kv),
+                );
+              if (!xs.length)
+                return { __html: '<span class="missing">缺测</span>' };
+              const v = Math.max(...xs);
+              return { __html: `<span>${num(v, 1)}</span>` };
+            }),
+          ]),
+        );
+        $("heat-table").querySelector("table").classList.add("heat");
+        Array.from($("heat-table").querySelectorAll("tbody tr")).forEach(
+          (tr, ri) =>
+            Array.from(tr.cells)
+              .slice(1)
+              .forEach((td, i) => {
+                const v = parseFloat(td.textContent);
+                td.style.background = Number.isFinite(v)
+                  ? `hsl(${155 - v * 0.7} 45% ${97 - v * 0.28}%)`
+                  : "#eef0f3";
+                td.dataset.case = RUNS[ri].key;
+                td.title = `${RUNS[ri].name} ${i * 2}–${i * 2 + 2}min · 点击定位；显示局部观测最大值，不是完整4D同步峰值`;
+                td.onclick = () => {
+                  active = RUNS[ri].key;
+                  $("case-select").value = active;
+                  range = [i * 2, (i + 1) * 2];
+                  renderTimeline();
+                  $("timeline").scrollIntoView({ behavior: "smooth" });
+                };
+              }),
+        );
+      }
+      function renderLatency() {
+        $("latency-grid").replaceChildren();
+        const a = RUNS.find((r) => r.key === "p256"),
+          b = RUNS.find((r) => r.key === "p320");
+        $("phase-note").textContent =
+          `所选窗口的完成请求分解：P256 → P320，P队列均值 ${num(w(a).p.phases.request_queue_time, 2)} → ${num(w(b).p.phases.request_queue_time, 2)} s，D队列 ${num(w(a).d.phases.request_queue_time, 2)} → ${num(w(b).d.phases.request_queue_time, 2)} s；D decode ${num(w(a).d.phases.request_decode_time, 2)} → ${num(w(b).d.phases.request_decode_time, 2)} s。观察到的主要变化在等待；这些统计不能独立定位某层kernel。`;
+        const defs = [
+          ["P queue", "p", "request_queue_time", "#db9b40"],
+          ["P prefill", "p", "request_prefill_time", "#d65a52"],
+          ["D queue", "d", "request_queue_time", "#3276bf"],
+          ["D decode", "d", "request_decode_time", "#168879"],
+        ];
+        const segs = defs.map(([name, role, key, color]) => ({
+          name,
+          color,
+          v: RUNS.map((r) => w(r)[role].phases[key]),
+        }));
+        const valid = RUNS.filter((r, i) => segs.every((s) => s.v[i] != null));
+        const vals = segs.map((s) => ({
+          ...s,
+          v: valid.map((r) => s.v[RUNS.indexOf(r)]),
+        }));
+        $("latency-grid").append(
+          card(
+            "完成请求的服务端阶段均值",
+            "秒 · Histogram 加权均值；非客户端E2E拆解",
+            stackChart({
+              groups: valid.map((r) => r.name.replace(" · ", " ")),
+              segs: vals,
+              tipFmt: (v) => num(v, 2) + " s",
+            }),
+            legendRow(
+              defs.map((x) => x[0]),
+              defs.map((x) => x[3]),
+            ),
+          ),
+        );
+        const hs = RUNS.map((r) => ({
+          name: r.name,
+          color: r.color,
+          xy: [
+            [0, r.handoff.p_response.mean],
+            [1, r.handoff.after_p.mean],
+            [2, r.handoff.d_stream.mean],
+          ],
+        }));
+        $("latency-grid").append(
+          card(
+            "代理交接时刻账本",
+            "秒 · 发压窗内接收、P返回200且有D首chunk的代理记录",
+            xyChart(hs, {
+              xRange: [0, 2],
+              xTicks: [0, 1, 2],
+              xLabel: "阶段索引",
+              dots: true,
+              xFmt: (v) => ["P返回", "P后首块", "D流区间"][Math.round(v)],
+            }),
+            legendRow(
+              items.map((x) => x.name),
+              items.map((x) => x.color),
+            ),
+          ),
+        );
+        table(
+          "handoff-table",
+          [
+            "运行",
+            "匹配记录数",
+            "P返回 mean s",
+            "P后首chunk mean / p99 s",
+            "D流区间 mean s",
+            "代理接收 / 客户端成功",
+          ],
+          RUNS.map((r) => [
+            glyph(r),
+            num(r.handoff.after_p.count, 0),
+            num(r.handoff.p_response.mean, 2),
+            `${num(r.handoff.after_p.mean, 2)} / ${num(r.handoff.after_p.p99, 2)}`,
+            num(r.handoff.d_stream.mean, 2),
+            `${Object.values(r.routes.p).reduce((a, b) => a + b, 0)} / ${r.counts.success_records}`,
+          ]),
+        );
+      }
+      function renderCdf() {
+        $("cdf-grid").replaceChildren();
+        [
+          ["ttft", "TTFT CDF", "s"],
+          ["itl", "ITL CDF", "ms"],
+          ["input", "输入长度 CDF", "tokens"],
+          ["e2e", "E2E CDF", "s"],
+        ].forEach(([key, title, unit]) => {
+          const series = RUNS.map((r) => ({
+            key: r.key,
+            name: r.name,
+            color: r.color,
+            xy: r.cdfs[key],
+          }));
+          const xmax = Math.max(
+            ...series.flatMap((s) => s.xy.map((p) => p[0] || 0)),
+          );
+          $("cdf-grid").append(
+            chartCard(
+              title,
+              `横轴 ${unit}（对数） · 纵轴累计百分位% · 全成功记录`,
+              items,
+              (h) =>
+                xyChart(
+                  series.filter((s) => !h.has(s.key)),
+                  {
+                    xLog: true,
+                    xRange: [
+                      key === "input" ? 100 : key === "itl" ? 0.5 : 0.1,
+                      xmax * 1.02,
+                    ],
+                    yMax: 100,
+                    xLabel: unit,
+                    xFmt: (v) =>
+                      v >= 1000 ? num(v / 1000, 0) + "k" : num(v, 0),
+                  },
+                ),
+            ),
+          );
+        });
+      }
+      function renderLength() {
+        const r = RUNS.find((r) => r.key === selectedLength);
+        const count = r.length_groups.reduce(
+          (sum, group) => sum + group.count,
+          0,
+        );
+        $("length-note").textContent =
+          `${r.name}：可用输入长度 ${count} 条 / 成功 ${r.counts.success_records} 条；缺少输入计数的 ${r.counts.success_records - count} 条不入长度分桶或输入CDF。`;
+        table(
+          "length-table",
+          [
+            "输入桶",
+            "成功数",
+            "TTFT mean / p99 s",
+            "ITL mean ms",
+            "E2E mean / p99 s",
+          ],
+          r.length_groups.map((b) => [
+            b.label,
+            b.count,
+            `${num(b.ttft.mean, 2)} / ${num(b.ttft.p99, 2)}`,
+            num(b.itl.mean, 2),
+            `${num(b.e2e.mean, 2)} / ${num(b.e2e.p99, 2)}`,
+          ]),
+        );
+        $("length-grid").replaceChildren();
+        [
+          ["count", "成功记录分布", "请求"],
+          ["ttft", "不同输入长度的 TTFT", "秒 · 桶内均值"],
+        ].forEach(([key, title, unit]) => {
+          $("length-grid").append(
+            card(
+              title,
+              unit,
+              xyChart(
+                [
+                  {
+                    name: r.name,
+                    color: r.color,
+                    xy: r.length_groups.map((b, i) => [
+                      i,
+                      key === "count" ? b.count : b.ttft.mean,
+                    ]),
+                  },
+                ],
+                {
+                  xRange: [0, 5],
+                  xTicks: [0, 1, 2, 3, 4, 5],
+                  xLabel: "输入桶索引",
+                  dots: true,
+                  xFmt: (v) => r.length_groups[Math.round(v)]?.label || "",
+                },
+              ),
+            ),
+          );
+        });
+      }
+      function renderCache() {
+        $("cache-grid").replaceChildren();
+        const names = [
+            "local_cache_hit",
+            "external_kv_transfer",
+            "local_compute",
+          ],
+          colors = ["#3276bf", "#168879", "#db9b40"];
+        const segs = names.map((n, i) => ({
+          name: ["P本地KV", "P外部KV", "P新计算"][i],
+          color: colors[i],
+          v: RUNS.map((r) => {
+            const s = w(r).p.sources,
+              total = Object.values(s).reduce((a, b) => a + b, 0);
+            return total ? (100 * s[n]) / total : 0;
+          }),
+        }));
+        $("cache-grid").append(
+          card(
+            "P 前缀来源",
+            "% · 窗口 token-source 累计增量",
+            stackChart({
+              groups: RUNS.map((r) => r.name.replace(" · ", " ")),
+              segs,
+              yUnit: "%",
+              tipFmt: (v) => num(v, 1) + "%",
+            }),
+            legendRow(
+              segs.map((s) => s.name),
+              colors,
+            ),
+          ),
+        );
+        const series = rowsMetric((r) => {
+          const c = w(r).d.counters;
+          return c.draft_tokens ? (100 * c.accepted) / c.draft_tokens : null;
+        });
+        $("cache-grid").append(
+          chartCard(
+            "MTP Draft token 接受率",
+            "% · D accepted / draft_tokens · 不是每轮时长",
+            items,
+            (h) =>
+              lineChart({
+                series: series.filter((s) => !h.has(s.key)),
+                yMax: 100,
+                tipFmt: (v) => num(v, 2) + "%",
+              }),
+          ),
+        );
+        table(
+          "cache-table",
+          [
+            "运行",
+            "P load_get 次 / GB",
+            "load_get 均值 ms",
+            "P save_put GB",
+            "D NIXL 次 / GB",
+            "D xfer 均值 ms",
+            "MTP接受长度",
+            "P/D counter覆盖",
+          ],
+          RUNS.map((r) => {
+            const p = w(r).p.counters,
+              d = w(r).d.counters;
+            return [
+              glyph(r),
+              `${num(p.store_load_get_count, 0)} / ${num(p.store_load_get_bytes / 1e9, 1)}`,
+              p.store_load_get_count
+                ? num(
+                    (p.store_load_get_seconds / p.store_load_get_count) * 1000,
+                    2,
+                  )
+                : "—",
+              num(p.store_save_put_bytes / 1e9, 1),
+              `${num(d.nixl_count, 0)} / ${num(d.nixl_bytes / 1e9, 1)}`,
+              d.nixl_count ? num((d.nixl_time / d.nixl_count) * 1000, 2) : "—",
+              d.drafts ? num(1 + d.accepted / d.drafts, 2) : "—",
+              `${num(w(r).p.coverage_mean * 100, 1)}% / ${num(w(r).d.coverage_mean * 100, 1)}%`,
+            ];
+          }),
+        );
+      }
+      function renderDetails() {
+        const r = RUNS.find((r) => r.key === detail);
+        table(
+          "instance-table",
+          [
+            "实例",
+            "主机对 / GPUs",
+            "逻辑KV最小(M)",
+            "run mean / max",
+            "capacity / deferred均值",
+            "KV mean / max %",
+            "GPU mean %",
+            "窗口抢占",
+            "全周期抢占",
+            "队列 s",
+            "prefill s",
+            "decode s",
+            "phase完成数",
+            "Store get GB",
+            "生成 tok/s",
+            "counter覆盖",
+          ],
+          Object.values(w(r).instances).map((x) => {
+            const c = x.counters,
+              g = x.gauges;
+            return [
+              x.name,
+              `${x.hosts.map((h) => h.split(".").slice(2).join(".")).join("+")} / ${x.gpus}`,
+              num(r.startup[x.name].kv_tokens_min / 1e6, 2),
+              `${num(g.run.mean, 1)} / ${num(g.run.max, 0)}`,
+              `${num(g.capacity.mean, 1)} / ${num(g.deferred.mean, 1)}`,
+              `${num(g.kv.mean, 1)} / ${num(g.kv.max, 1)}`,
+              num(g.gpu.mean, 1),
+              num(c.preempt, 1),
+              num(r.peaks[x.name].preempt, 0),
+              num(x.phases.request_queue_time, 2),
+              num(x.phases.request_prefill_time, 2),
+              num(x.phases.request_decode_time, 2),
+              num(c.request_decode_time_count, 0),
+              num(c.store_load_get_bytes / 1e9, 1),
+              num(c.generated / (w(r).b - w(r).a), 1),
+              num(x.coverage * 100, 1) + "%",
+            ];
+          }),
+        );
+        $("instance-note").textContent =
+          `${r.name} · ${$("window-select").selectedOptions[0].textContent} · 逻辑KV为启动日志派生容量，不是固定物理token槽；“phase完成数”是decode histogram增量，不是客户端去重成功数。缺测实例的均值只覆盖响应期间。`;
+        table(
+          "route-table",
+          ["角色", "实例0", "实例1", "实例2", "实例3", "代理接收总数"],
+          ["p", "d"].map((role) => [
+            role === "p" ? "P路由" : "D路由",
+            ...[0, 1, 2, 3].map((i) => r.routes[role][i] || 0),
+            Object.values(r.routes[role]).reduce((a, b) => a + b, 0),
+          ]),
+        );
+      }
+      function renderCompare() {
+        const a = RUNS.find((r) => r.key === $("compare-a").value),
+          b = RUNS.find((r) => r.key === $("compare-b").value);
+        const defs = [
+          ["所选窗口吞吐 tok/s", throughput, true],
+          ["TTFT mean s", (r) => w(r).stats.ttft.mean, false],
+          ["TTFT p99 s", (r) => w(r).stats.ttft.p99, false],
+          ["ITL mean ms", (r) => w(r).stats.itl.mean, false],
+          ["E2E mean s", (r) => w(r).stats.e2e.mean, false],
+          ["全阶段成功请求", (r) => r.counts.success_records, true],
+          ["全阶段错误记录", (r) => r.counts.error_records, false],
+          ["全阶段取消", (r) => r.counts.final_requests_cancelled, false],
+          ["D全周期抢占", (r) => sum(r, "d", "preempt"), false],
+          ["P全周期抢占", (r) => sum(r, "p", "preempt"), false],
+          ["D绝对KV峰值 %", peak, null],
+          ["Warmup耗时 s", (r) => r.time.warmup_seconds, false],
+        ];
+        table(
+          "compare-table",
+          ["指标", a.name, b.name, "B − A", "相对变化"],
+          defs.map(([label, fn, better]) => {
+            const x = fn(a),
+              y = fn(b),
+              delta = x != null && y != null ? y - x : null;
+            const cls =
+              better == null || delta === 0
+                ? ""
+                : (better ? delta > 0 : delta < 0)
+                  ? "good"
+                  : "bad";
+            return [
+              label,
+              num(x, 2),
+              num(y, 2),
+              {
+                __html: `<span class="${cls}">${delta > 0 ? "+" : ""}${num(delta, 2)}</span>`,
+              },
+              x
+                ? {
+                    __html: `<span class="${cls}">${delta > 0 ? "+" : ""}${num((delta / x) * 100, 1)}%</span>`,
+                  }
+                : "—（基线为0）",
+            ];
+          }),
+        );
+      }
+      $("failure-log").textContent = RUNS[0].failure_lines
+        .map((x) => `${x.instance} / PP${x.rank}\n${x.line}`)
+        .join("\n\n");
+      const hostPairs = [
+        ["28.12.27.89", "28.12.130.156"],
+        ["28.12.25.24", "28.12.131.237"],
+        ["28.12.131.123", "28.12.24.176"],
+        ["28.12.129.138", "28.12.26.16"],
+      ];
+      $("topology").replaceChildren();
+      hostPairs.forEach((hosts, i) => {
+        const e = document.createElement("div");
+        e.className = "pair";
+        e.innerHTML = `<b>PAIR ${i} · PP2 × TP4</b><div>${hosts.join("<br>")}</div><div class="role">P${i} · GPU 0–3 / 两台</div><div class="role d">D${i} · GPU 4–7 / 两台</div><div class="small">A机 Store 450GB × 8NIC</div>`;
+        $("topology").append(e);
+      });
+      table(
+        "config-table",
+        ["维度", "共同配置"],
+        [
+          [
+            "模型",
+            "DeepSeek-V4-Pro · max_position_embeddings 1048576 · YaRN factor 16",
+          ],
+          ["引擎树", "hg15 + hg15_ext；P128独立修复树，P256/P320链接复用"],
+          [
+            "运行 / 投机",
+            "V1 · MTP k2 probabilistic · seed42 · FULL_AND_PIECEWISE",
+          ],
+          ["显存 / 批", "P/D u90；P8192tokens/128seq；D2048tokens/256seq"],
+          [
+            "传输 / Store",
+            "NIXL Pull + MooncakeStore；4×450GB；mlx5_bond_1..8",
+          ],
+          ["水位", "双修复：D 0.08 / P 0.0；reserve_full_isl开启"],
+          ["数据", "393traces，98,827源请求；客户端加载全部，时间受限重放"],
+          [
+            "图池补丁SHA",
+            "0d4dec892f415c8575e146fb1d2d758e3cb4f8669071fc467d55ad83b6f5fc3d",
+          ],
+        ],
+      );
+      table(
+        "archive-table",
+        [
+          "运行",
+          "warmup开始",
+          "warmup秒",
+          "profiling开始",
+          "发压结束",
+          "排空结束",
+          "拆机完成",
+        ],
+        RUNS.map((r) => [
+          glyph(r),
+          r.time.warmup,
+          num(r.time.warmup_seconds, 0),
+          r.time.profiling,
+          r.time.send_end,
+          r.time.end,
+          r.time.teardown,
+        ]),
+      );
+      const arch = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = "展开原始档案目录与官方导出SHA256";
+      arch.append(summary);
+      const pre = document.createElement("pre");
+      pre.className = "code";
+      pre.textContent = RUNS.map(
+        (r) =>
+          `${r.name}\n${r.path}\nprofile_export_aiperf.json SHA256: ${r.record_hash}`,
+      ).join("\n\n");
+      arch.append(pre);
+      $("env").append(arch);
+      $("window-select").onchange = (e) => {
+        win = e.target.value;
+        renderWindows();
+      };
+      $("case-select").onchange = (e) => {
+        active = e.target.value;
+        renderTimeline();
+      };
+      $("timeline-view").onchange = resetZoom;
+      $("zoom-in").onclick = () => zoom(0.5);
+      $("zoom-out").onclick = () => zoom(2);
+      $("zoom-reset").onclick = resetZoom;
+      $("time-pan").oninput = (e) => {
+        const max = $("timeline-view").value === "full" ? 40 : 30,
+          span = range[1] - range[0];
+        const a = ((max - span) * e.target.value) / 100;
+        range = [a, a + span];
+        renderTimeline();
+      };
+      $("length-case").onchange = (e) => {
+        selectedLength = e.target.value;
+        renderLength();
+      };
+      $("detail-case").onchange = (e) => {
+        detail = e.target.value;
+        renderDetails();
+      };
+      $("compare-a").onchange = renderCompare;
+      $("compare-b").onchange = renderCompare;
+      $("swap-compare").onclick = () => {
+        const a = $("compare-a").value;
+        $("compare-a").value = $("compare-b").value;
+        $("compare-b").value = a;
+        renderCompare();
+      };
+      $("print-report").onclick = () => window.print();
+      $("download-data").onclick = () => {
+        const u = URL.createObjectURL(
+          new Blob([JSON.stringify(REPORT, null, 2)], {
+            type: "application/json",
+          }),
+        );
+        const a = document.createElement("a");
+        a.href = u;
+        a.download = "nonukv_1m_analysis_data.json";
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(u), 1000);
+      };
+      renderWindows();
+      renderTimeline();
+      renderHeat();
+      renderCdf();
+      renderLength();
+      document.documentElement.dataset.reportReady = "true";
+      document
+        .querySelectorAll("select, button, input")
+        .forEach(function (control) {
+          control.removeAttribute("disabled");
+        });
+      $("load-status").textContent =
+        "内嵌数据与交互图表已启用 · 单文件离线报告，无需其他数据文件或网络。";
+      $("load-status").className = "callout green";
+    </script>
+  </body>
+</html>

@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8">
+<title>P 端调度死锁：异步外部 KV 加载 + 队首阻塞，以及修复</title>
+<style>
+body{font:14px/1.65 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1120px;margin:24px auto;padding:0 22px;color:#1f2328}
+h1{font-size:22px;margin-bottom:4px} h2{font-size:18px;border-bottom:1px solid #d0d7de;padding-bottom:4px;margin-top:34px} h3{font-size:15px;margin-top:20px}
+.sub{color:#57606a;margin-top:0}
+.box{background:#f6f8fa;border-left:4px solid #0969da;padding:10px 16px;margin:14px 0}
+.warn{background:#fff8c5;border-left:4px solid #bf8700;padding:10px 16px;margin:14px 0}
+table{border-collapse:collapse;margin:10px 0;font-size:13px} th,td{border:1px solid #d0d7de;padding:4px 9px;text-align:left;vertical-align:top} th{background:#f6f8fa}
+td.n{text-align:right}
+code{background:#f6f8fa;padding:1px 4px;border-radius:3px;font-size:12.5px}
+pre{background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;padding:10px 12px;overflow-x:auto;font-size:12.5px;line-height:1.5}
+.add{color:#116329;background:#dafbe1;display:block} .del{color:#82071e;background:#ffebe9;display:block}
+/* queue diagrams */
+.lane{display:flex;align-items:stretch;gap:8px;margin:8px 0 4px}
+.lane .label{width:118px;flex:none;font-size:12px;color:#57606a;padding-top:6px}
+.req{border:2px solid #8c959f;border-radius:6px;padding:5px 8px;font-size:12px;min-width:118px;background:#fff}
+.req b{display:block;font-size:12.5px}
+.req.head{border-color:#cf222e;background:#ffebe9}
+.req.done{border-color:#1a7f37;background:#dafbe1}
+.req.fresh{border-color:#8c959f;background:#f6f8fa}
+.req.run{border-color:#0969da;background:#ddf4ff}
+.arrow{align-self:center;color:#57606a;font-size:18px}
+.mem{display:flex;height:26px;border:1px solid #8c959f;border-radius:4px;overflow:hidden;margin:6px 0 2px;font-size:11px;color:#fff}
+.mem div{display:flex;align-items:center;justify-content:center;white-space:nowrap;overflow:hidden}
+.legend span{display:inline-block;margin-right:14px;font-size:12px} .legend i{display:inline-block;width:11px;height:11px;margin-right:4px;vertical-align:-1px;border-radius:2px}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.card{border:1px solid #d0d7de;border-radius:8px;padding:10px 14px}
+.card h4{margin:0 0 6px;font-size:14px}
+.tl{position:relative;margin:10px 0 10px 8px;border-left:3px solid #d0d7de;padding-left:18px}
+.tl div{margin:0 0 10px;position:relative}
+.tl div::before{content:"";position:absolute;left:-26px;top:5px;width:11px;height:11px;border-radius:50%;background:#8c959f}
+.tl div.bad::before{background:#cf222e} .tl div.ok::before{background:#1a7f37}
+.tl .t{font-family:ui-monospace,monospace;font-size:12px;color:#57606a;margin-right:6px}
+</style></head><body>
+
+<h1>P 端调度死锁：异步外部 KV 加载 + 队首阻塞，以及修复</h1>
+<p class="sub">vLLM V1 调度器 · DeepSeek V4 Pro · 原生 TP8 1P1D + MooncakeStore · AgentX p128 · 2026-10-31</p>
+
+<div class="box">
+<b>一句话：</b>P 一口气为几十个请求“预订”了整段前缀的显存去从 store 异步加载；加载完后它们要排队算剩下的尾部，可排在最前面的那个申请不到显存，调度循环就整轮放弃——
+后面那些加载已完成、只差一点就能跑的请求既不被看一眼，又不算“运行中”请求、抢占也回收不了它们的显存。显存永远不会被释放，P 停摆。
+<br><b>修复：</b>队首如果已经握着显存，就把它挪到一边、继续往后看（主修复）；再加一个兜底：P 完全停摆超过 10 秒时，强制释放一个已加载请求的显存。
+<br><b>来源：</b>这是 vLLM 原生调度器的行为（本地 <code>main</code> 分支逐环相同），不是 unified KV 引入的；只是 TP8 的小 KV 池 + AgentX 的长上下文高复用负载才把它触发出来。
+</div>
+
+<h2>1 通用原理</h2>
+
+<h3>1.1 异步外部 KV 加载的生命周期</h3>
+<p>带二级缓存（这里是分布式内存池 store）的 prefill 实例，对一个命中了外部前缀的请求要做两件事：先把前缀 KV 从 store 搬进 GPU，再计算前缀之后没命中的“尾部”。
+为了让搬运与计算重叠，调度器在<b>搬运开始前</b>就为整段前缀分配好显存块，请求进入“等待外部 KV”状态；搬完之后它回到等待队列，下次被调度时再为尾部申请显存并计算。</p>
+<div class="lane">
+  <div class="label">一个请求的状态</div>
+  <div class="req fresh"><b>WAITING</b>新到达</div><div class="arrow">→</div>
+  <div class="req done" style="background:#fff8c5;border-color:#bf8700"><b>WAITING_FOR_REMOTE_KVS</b>已为整段前缀分配显存<br>store 正在搬运</div><div class="arrow">→</div>
+  <div class="req done"><b>加载完成</b>仍在等待队列<br>握着前缀显存</div><div class="arrow">→</div>
+  <div class="req run"><b>RUNNING</b>为尾部再申请显存<br>计算尾部</div>
+</div>
+<p>关键点：第二、三格的请求<b>握着大量显存，但不是“运行中”请求</b>。调度器的抢占（preemption）只会从运行队列里挑受害者，碰不到它们。</p>
+
+<h3>1.2 死锁的四个条件在这里如何同时成立</h3>
+<table>
+<tr><th>条件</th><th>在本问题中的体现</th></tr>
+<tr><td>互斥</td><td>显存块一次只能属于一个请求。</td></tr>
+<tr><td>持有并等待</td><td>加载完成的请求握着整段前缀的显存，还在等待被调度去算尾部（需要更多显存）。</td></tr>
+<tr><td>不可剥夺</td><td>它们不在运行队列里，抢占机制不会回收它们的显存。</td></tr>
+<tr><td>循环等待</td><td>队首请求等显存 → 显存被后面的请求握着 → 后面的请求等调度循环走到自己 → 调度循环被队首挡住。</td></tr>
+</table>
+
+<h3>1.3 队首阻塞（head-of-line blocking）</h3>
+<p>调度器按先来先服务（FCFS）逐个看等待队列，<b>只要当前这个分配失败就结束本轮</b>。对“新请求”这是合理的公平性策略（后来的不能插队）；
+但当排在后面的请求<b>已经握着显存、只差一点就能跑</b>时，这个策略把它们和队首捆在了一起。</p>
+
+<div class="cols">
+<div class="card"><h4>修复前：队首卡住，整队停摆</h4>
+<div class="lane">
+  <div class="req head"><b>X（队首）</b>加载完成 · 被抢占过<br>申请尾部显存 ✗</div>
+  <div class="req done"><b>A</b>加载完成<br>尾部 2.2K token</div>
+  <div class="req done"><b>B</b>加载完成<br>尾部 2.3K token</div>
+  <div class="req done"><b>C</b>加载完成<br>尾部 2.5K token</div>
+</div>
+<p style="font-size:12.5px;margin:4px 0">X 分配失败 → <code>break</code> → A、B、C 从未被看到。运行中请求数 = 0，没有任何东西会释放显存。</p>
+<div class="mem"><div style="width:22%;background:#cf222e">X</div><div style="width:20%;background:#1a7f37">A</div><div style="width:24%;background:#1a7f37">B</div><div style="width:17%;background:#1a7f37">C</div><div style="width:17%;background:#d0d7de;color:#57606a">空闲 17%</div></div>
+<p style="font-size:12px;color:#57606a;margin:2px 0">P 的显存（示意）：88% 被这四个“不运行也不可抢占”的请求握着</p>
+</div>
+<div class="card"><h4>修复后：握着显存的队首被跳过，后面的先跑</h4>
+<div class="lane">
+  <div class="req head" style="opacity:.55"><b>X</b>挪到一边<br>下一轮再试</div>
+  <div class="req run"><b>A</b>分配尾部 ✓<br>RUNNING</div>
+  <div class="req run"><b>B</b>分配尾部 ✓<br>RUNNING</div>
+  <div class="req done"><b>C</b>本轮显存不够<br>继续等</div>
+</div>
+<p style="font-size:12.5px;margin:4px 0">A、B 算完尾部交给 D，D 拉走 KV 后 P 释放它们的显存 → X、C 下一轮就能分配。</p>
+<div class="mem"><div style="width:22%;background:#cf222e;opacity:.6">X</div><div style="width:20%;background:#0969da">A（运行）</div><div style="width:24%;background:#0969da">B（运行）</div><div style="width:17%;background:#1a7f37">C</div><div style="width:17%;background:#d0d7de;color:#57606a">空闲</div></div>
+<p style="font-size:12px;color:#57606a;margin:2px 0">只要有请求在运行，就一定有显存会被释放，系统能自我恢复</p>
+</div>
+</div>
+<div class="legend"><span><i style="background:#cf222e"></i>卡住的队首</span><span><i style="background:#1a7f37"></i>加载完成、等待调度</span><span><i style="background:#0969da"></i>运行中</span><span><i style="background:#d0d7de"></i>空闲</span></div>
+
+<h3>1.4 为什么只在 TP8 的 P 上触发</h3>
+<p>MLA 类注意力的 latent KV 在张量并行各 rank 上是复制的，PP 按层切分。同样每卡约 20 GiB 的 KV 显存，TP8 的 P 只能装约 99 万 token，PP2×TP4 约 204 万。
+AgentX 的多轮会话 store 复用率高、单个前缀 6–20 万 token，一波几十个异步加载在 PP2 下只占一半显存、留有余地；在 TP8 下直接把池子塞到 ~88%，才会走到“有人被抢占 → 回到队首 → 申请不到 → 全队卡住”。</p>
+
+<h2>2 映射到代码</h2>
+
+<h3>2.1 调度循环（<code>vllm/v1/core/sched/scheduler.py</code>，<code>Scheduler.schedule()</code>）</h3>
+<pre>
+while (self.waiting or self.skipped_waiting) and token_budget &gt; 0:
+    request_queue = self._select_waiting_queue_for_scheduling()   # FCFS：skipped_waiting 优先
+    request = request_queue.peek_request()
+
+    # 加载完成的请求只有在循环走到它时，才会经此放行回 WAITING / PREEMPTED
+    if self._is_blocked_waiting_status(request.status) and \
+       not self._try_promote_blocked_waiting_request(request):
+        request_queue.pop_request(); step_skipped_waiting.prepend_request(request); continue
+    ...
+    reserved_blocks = 0
+    if load_kv_async:                       # 防死锁预留：只约束“新的异步加载”
+        reserved_blocks = self._inflight_prefill_reserved_blocks()
+    new_blocks = self.kv_cache_manager.allocate_slots(
+        ..., full_sequence_must_fit=self.scheduler_reserve_full_isl,  # 默认 True：剩余整段序列须放得下
+        reserved_blocks=reserved_blocks, ...)
+    if new_blocks is None:
+        break                                # ← 无论这个请求是否已握着显存，整轮放弃
+</pre>
+<ul>
+<li><code>_inflight_prefill_reserved_blocks()</code> 的注释写着 “to avoid deadlock”，作者已经意识到这类问题，但它只在准入<b>新的</b>异步加载时扣除别人的预留；普通 prefill、被抢占后重新加载的请求都不受约束，会吃掉为别人预留的余量。</li>
+<li>被抢占的请求经 <code>_preempt_request()</code> 放回 <code>self.waiting</code> 的<b>最前面</b>，所以它重新加载完后天然排在队首。</li>
+<li>MooncakeStore 的调度器侧默认 <code>load_async=True</code>：<code>get_num_new_matched_tokens()</code> 返回 <code>(need_to_allocate, True)</code>，请求进入 <code>WAITING_FOR_REMOTE_KVS</code>。</li>
+</ul>
+
+<h3>2.2 是不是 unified KV 引入的：对照本地 <code>main</code>（vLLM 原生，<code>cc1d020</code>）</h3>
+<table>
+<tr><th>环节</th><th>main（原生）</th><th>headrb1（本次测试用）</th></tr>
+<tr><td>等待队列分配失败即 <code>break</code></td><td>有（第 919–926 行）</td><td>相同</td></tr>
+<tr><td>加载完成请求靠循环走到时才放行（<code>skipped_waiting</code> + <code>_try_promote_blocked_waiting_request</code>）</td><td>有</td><td>相同</td></tr>
+<tr><td>防死锁预留只约束新异步加载</td><td>有（标量）</td><td>相同（按 KV 池分开计，逻辑不变）</td></tr>
+<tr><td><code>full_sequence_must_fit</code> 默认开启</td><td>有</td><td>相同</td></tr>
+<tr><td>被抢占请求放回等待队列最前面</td><td>有</td><td>相同</td></tr>
+<tr><td>MooncakeStore 默认异步加载</td><td>有</td><td>相同</td></tr>
+</table>
+<p>出问题的那组跑的是 <code>UNIFIED_KV=0</code>，守恒池、peer fetch 等都没开；<code>headrb1</code> 里 unified KV 新增的调度器代码在原生模式下不生效，不在这条路径上。
+本地 <code>main</code> 停在 2026-07 初，更新的上游是否已修过需要另查。</p>
+
+<h2>3 复现证据（带观测日志，<code>runs3m/repro_m1p128_trace_1031_1334/</code>）</h2>
+<p>在 <code>headrb1_dbg</code>（只加日志、由 <code>VLLM_STORE_LOAD_TRACE=1</code> 控制）里给“进入等待外部加载 → 下发元数据 → worker 入队 → 读取完成 → 8 个 rank 上报汇总 → 调度器收到”每一环打点，并每 60 秒列出等待超过 1 分钟的请求：</p>
+<div class="tl">
+<div><span class="t">15:09:44–49</span>5 秒内 P 准入 <b>30 个</b>异步 store 加载，每个 27K–225K token，都在加载开始时为整段前缀分配了显存。</div>
+<div><span class="t">15:09:49–58</span>30 个加载全部完成，8 个 rank 的完成上报全部汇总（汇总器全程 <code>pending n=0</code>）。</div>
+<div class="bad"><span class="t">~15:10</span>这些请求开始算尾部，显存不够，调度器抢占了两个正在运行的（<code>df3f9e84</code>、<code>bfe9488c</code>，<code>preempt=1</code>），它们被放回等待队列最前面。</div>
+<div><span class="t">15:10:12–13</span>两个被抢占的请求重新查 store、<b>第二次</b>发起加载；同时又准入了两个新加载。</div>
+<div class="bad"><span class="t">15:10:16</span>四个加载全部完成。<code>df3f9e84</code> 被放行、位于队首，但申请不到下一步的显存 → 循环 <code>break</code>。</div>
+<div class="bad"><span class="t">15:10:44–15:14:44</span>P 运行数 0、空闲块恒为 2,589（空载约 15,254）；另外 3 个请求 <code>status=WAITING_FOR_REMOTE_KVS in_finished=True</code>——完成信号早已到达调度器，却从未被放行。</div>
+<div class="ok"><span class="t">15:15 以后</span>这次靠客户端超时/取消释放了显存而部分恢复；两次正式运行中 D 空闲、无外部释放，于是<b>永久死锁</b>（P 运行 0、32 个停在 deferred、KV 88.3%，两次逐位相同）。</div>
+</div>
+<p>由此排除了“完成信号丢失”“store 读取失败”“worker 漏报”等猜测：每一个加载都完成了，信号都到了，只是调度循环走不到它们。</p>
+<div class="warn">尚未坐实的一点：队首 <code>df3f9e84</code> 具体缺多少块、是哪个 KV 池先满（DSv4 的 KV 分滑窗、压缩等多个池，2,589 是总空闲数），日志里没有记录。
+若要坐实，可在下次复现中加一条“分配失败时各池需求与剩余”的明细。</div>
+
+<h2>4 修复（<code>trees/headrb1_fix</code>，只改 <code>vllm/v1/core/sched/scheduler.py</code>，72 行）</h2>
+
+<h3>4.1 主修复：握着显存的队首不再挡住整队</h3>
+<pre><span class="del">                if new_blocks is None:
+                    ...
+                    if request.has_encoder_inputs:
+                        self.encoder_cache_manager.free(request)
+                    break</span><span class="add">                if new_blocks is None:
+                    ...
+                    if request.has_encoder_inputs:
+                        self.encoder_cache_manager.free(request)
+                    if request.num_computed_tokens &gt; 0:
+                        # It already holds the KV of its loaded prefix. Stopping
+                        # here would also strand the loaded requests queued
+                        # behind it, whose blocks nothing else can reclaim.
+                        request_queue.pop_request()
+                        step_skipped_waiting.prepend_request(request)
+                        continue
+                    break</span></pre>
+<ul>
+<li><b>只在分配失败的分支上改变行为</b>；分配成功的正常路径逐字节不变。</li>
+<li>还没算过任何 token 的新请求（手里没有已加载 KV）仍然 <code>break</code>，保持 FCFS：后来的不能插队到它前面。</li>
+<li>已握着前缀显存的请求（<code>num_computed_tokens &gt; 0</code>，即加载完成并被放行的）本轮让路，后面加载完成的请求得以被放行和调度；它们跑起来、交接给 D、释放显存后，队首下一轮自然能分配。</li>
+</ul>
+
+<h3>4.2 兜底：停摆超过 10 秒时释放一个已加载请求的显存</h3>
+<pre><span class="add">        if not num_scheduled_tokens and not self.running:
+            evicted = self._maybe_evict_stalled_loaded_request()
+            if evicted is not None:
+                preempted_reqs.append(evicted)     # 进入本步 preempted_req_ids，连接器按正常抢占清理状态
+        else:
+            self._stalled_since = None</span></pre>
+<ul>
+<li>触发条件：本步一个 token 都没调度、运行队列为空，且存在“加载已完成、握着显存”的等待请求，持续超过 <code>VLLM_SCHED_STALL_EVICT_S</code>（默认 10 秒，设 0 关闭）。</li>
+<li>候选只包括加载<b>已经完成</b>的请求（放行后的 WAITING / PREEMPTED 且 <code>num_computed_tokens &gt; 0</code>，或 <code>WAITING_FOR_REMOTE_KVS</code> 且完成信号已到）；worker 还在写入的请求绝不动。</li>
+<li>选握得最多的那个：释放显存（与 <code>_preempt_request()</code> 相同的清理步骤）、置为 PREEMPTED、<code>num_computed_tokens=0</code>，打一条 WARNING；它下次被调度时重新查 store 并加载。</li>
+<li>这是防御性的：覆盖主修复照顾不到的路径（例如所有等待请求都握着显存、彼此卡死）。正式重跑中至今 <b>0 次触发</b>。</li>
+</ul>
+
+<h2>5 验证</h2>
+<h3>5.1 单元测试</h3>
+<p>在仓库 <code>tests/</code> 下用 <code>PYTHONPATH</code> 分别指向原树与修复树，跑 <code>test_scheduler.py</code>、<code>test_async_scheduler.py</code>、<code>test_remote_prefill_lifecycle.py</code>、
+<code>test_remote_decode_lifecycle.py</code>、<code>test_kv_load_failure_recovery.py</code>、<code>test_invalid_blocks_correctness.py</code>（<code>UNIFIED_KV_CONSERVE_POOL=0</code>）：
+两棵树均为 125 通过 / 46 失败，<b>失败集合逐条相同</b>（失败来自离线环境拿不到的多模态测试模型等，与改动无关）。尚未补一条直接复现该死锁的单测。</p>
+
+<h3>5.2 正式重跑（三对机器并行，三种模式都换成修复树）</h3>
+<table>
+<tr><th>p64</th><th>修复版 输出 tok/s</th><th>原版</th><th>修复版 TTFT 均值</th><th>原版</th><th>完成 / 取消（修复 vs 原版）</th><th>说明</th></tr>
+<tr><td>模式 1 原生 TP8</td><td class="n"><b>211.9</b></td><td class="n">133.7</td><td class="n">64.6 s</td><td class="n">96.4 s</td><td>479 / 0 vs 352 / 30</td><td>原版在 p64 已频繁踩进卡住分支（D 抢占 46 次）；修复后 +58%，D 抢占 28 次</td></tr>
+<tr><td>模式 2 原生 PP2×TP4</td><td class="n">334.8</td><td class="n">327.6</td><td class="n">11.8 s</td><td class="n">14.4 s</td><td>781 / 1 vs 773 / 1</td><td>不踩该分支，噪声范围内</td></tr>
+<tr><td>模式 3 unified KV</td><td class="n">154.9</td><td class="n">154.9</td><td class="n">155.2 s</td><td class="n">158.5 s</td><td>329 / 0 vs 323 / 0</td><td>不踩该分支，基本一致</td></tr>
+</table>
+<p>p128（模式 1 两次死锁的那一档）正在进行，是对修复最直接的检验；预计 23:00–23:30 结束。三组 p64 的安全阀均 0 次触发。</p>
+
+<div class="warn"><b>口径提醒：</b>修复后循环会越过握着显存的队首继续往后看，后面的新请求在分配失败前会做一次前缀查询；这种查询每一步都会重复，而 vLLM 把每次查询都计入
+<code>prefix_cache_queries/hits</code>。因此修复版由 <code>/metrics</code> 计算的“P 新计算 tok/s、store 命中比例”会失真（例如模式 3 p64 算出 21,055 tok/s，实际不可能）。
+用 P 日志的调度统计对照：窗口内 prompt 吞吐 1,574 vs 1,777 tok/s、外部命中 55.9% vs 54.8%，与原版一致。报告中修复版的复用比例改用日志口径。
+重复查询本身也会多打一些 store lookup RPC，属于修复的已知副作用，未见吞吐影响。</div>
+
+<h2>6 产物</h2>
+<ul>
+<li>修复树：<code>/dockerdata/agentx_repro/trees/headrb1_fix</code>（六台机器同一份，scheduler.py md5 <code>d3179fff8970</code>）；启动脚本 <code>scripts3m/start_3m.sh</code> 通过 <code>UKV_TREE_NAME=headrb1_fix</code> 选择。</li>
+<li>观测树：<code>trees/headrb1_dbg</code>（只加日志），分析脚本 <code>scripts3m/trace_chain.py</code>。</li>
+<li>冻结现场：<code>28.12.129.209:/dockerdata/ukv3m/agentx_repro/runs3m/formal_yi_tp8_1031_0627/p128_freeze{1,2}/</code>；复现：<code>runs3m/repro_m1p128_trace_1031_1334/</code>。</li>
+<li>重跑：甲 <code>28.12.25.181:/dockerdata/agentx_repro/runs3m/fix_jia_ukv_1031_1900/</code>，乙 <code>28.12.129.209:.../runs3m/fix_yi_tp8_1031_1900/</code>，丙 <code>28.12.25.81:.../runs3m/fix_bing_pp2_1031_1900/</code>。</li>
+</ul>
+</body></html>

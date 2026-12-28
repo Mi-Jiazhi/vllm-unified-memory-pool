@@ -1,0 +1,1020 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UKV NVLS v3 (CTA=4) 架构演进与核心优化详解（从 UKV Final 出发）</title>
+<style>
+:root {
+  --bg: #ffffff;
+  --surface: #f6f8fa;
+  --surface-2: #eef2f6;
+  --ink: #1f2328;
+  --muted: #57606a;
+  --line: #d0d7de;
+  --blue: #0969da;
+  --blue-bg: #ddf4ff;
+  --blue-bd: #54aeff;
+  --green: #1a7f37;
+  --green-bg: #dafbe1;
+  --green-bd: #4ac26b;
+  --red: #cf222e;
+  --red-bg: #ffebe9;
+  --red-bd: #ff8182;
+  --amber: #9a6700;
+  --amber-bg: #fff8c5;
+  --amber-bd: #d4a72c;
+  --purple: #8250df;
+  --purple-bg: #fbefff;
+  --purple-bd: #c297ff;
+  --orange: #bc4c00;
+  --orange-bg: #fff1e5;
+  --orange-bd: #fb8f44;
+  --code-bg: #f0f3f6;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", sans-serif;
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 28px 24px 80px;
+  color: var(--ink);
+  background: var(--bg);
+  line-height: 1.75;
+  font-size: 15px;
+}
+h1 { font-size: 27px; line-height: 1.3; margin: 0 0 8px; letter-spacing: -0.01em; }
+h2 {
+  margin-top: 52px;
+  margin-bottom: 14px;
+  padding-bottom: 8px;
+  border-bottom: 2px solid var(--line);
+  font-size: 21px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+h2 .num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: var(--ink);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+h3 { font-size: 17px; margin: 24px 0 8px; color: #1f2328; }
+h4 { font-size: 15px; margin: 16px 0 6px; color: var(--muted); }
+p { margin: 8px 0 12px; }
+ul, ol { margin: 6px 0 14px; padding-left: 22px; }
+li { margin: 4px 0; }
+.subtitle { color: var(--muted); font-size: 14.5px; margin: 0 0 18px; }
+.meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 22px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.meta-pill {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 3px 11px;
+}
+.meta-pill b { color: var(--ink); }
+
+.toc {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px 20px;
+  margin: 18px 0 26px;
+}
+.toc-title { font-weight: 600; font-size: 14px; margin-bottom: 6px; color: var(--muted); }
+.toc ol { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 4px 24px; margin: 0; padding-left: 20px; font-size: 14px; }
+.toc a { color: var(--blue); text-decoration: none; }
+.toc a:hover { text-decoration: underline; }
+
+.tldr {
+  background: var(--blue-bg);
+  border: 1px solid var(--blue-bd);
+  border-radius: 12px;
+  padding: 16px 20px;
+  margin: 18px 0 24px;
+}
+.tldr-title { font-weight: 700; color: var(--blue); margin-bottom: 6px; font-size: 15.5px; }
+
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+  gap: 12px;
+  margin: 18px 0 24px;
+}
+.kpi {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px 16px;
+  background: #fff;
+}
+.kpi .lbl { font-size: 12.5px; color: var(--muted); margin-bottom: 4px; }
+.kpi .val { font-size: 22px; font-weight: 700; line-height: 1.25; }
+.kpi .sub { font-size: 12.5px; color: var(--muted); margin-top: 4px; }
+.kpi.green { border-color: var(--green-bd); background: #f6fffa; }
+.kpi.green .val { color: var(--green); }
+.kpi.blue { border-color: var(--blue-bd); background: #f5fbff; }
+.kpi.blue .val { color: var(--blue); }
+.kpi.purple { border-color: var(--purple-bd); background: #fbf7ff; }
+.kpi.purple .val { color: var(--purple); }
+.kpi.orange { border-color: var(--orange-bd); background: #fff9f5; }
+.kpi.orange .val { color: var(--orange); }
+
+.principle-box {
+  background: var(--surface);
+  border-left: 4px solid var(--blue);
+  border-radius: 0 10px 10px 0;
+  padding: 13px 18px;
+  margin: 14px 0 18px;
+}
+.principle-box .kicker {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--blue);
+  margin-bottom: 4px;
+}
+
+.row { display: flex; gap: 16px; flex-wrap: wrap; margin: 14px 0; align-items: stretch; }
+.card {
+  flex: 1;
+  min-width: 280px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px 18px;
+  background: #fff;
+}
+.card h3 { margin-top: 0; font-size: 16px; }
+.card.ok { border-color: var(--green-bd); background: #f6fffa; }
+.card.bad { border-color: var(--red-bd); background: #fff6f6; }
+.card.warn { border-color: var(--amber-bd); background: #fffdf0; }
+.card.purple { border-color: var(--purple-bd); background: #fbf7ff; }
+.card.gray { background: var(--surface); }
+
+.tag {
+  display: inline-block;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: 999px;
+  color: #fff;
+  vertical-align: 1px;
+  margin-left: 6px;
+}
+.tag.ok { background: var(--green); }
+.tag.bad { background: var(--red); }
+.tag.warn { background: var(--amber); }
+.tag.blue { background: var(--blue); }
+.tag.purple { background: var(--purple); }
+.tag.orange { background: var(--orange); }
+.tag.gray { background: var(--muted); }
+
+code {
+  font-family: var(--mono);
+  background: var(--code-bg);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 86%;
+  color: #24292f;
+}
+pre {
+  font-family: var(--mono);
+  background: #0d1117;
+  color: #e6edf3;
+  padding: 14px 16px;
+  border-radius: 10px;
+  overflow-x: auto;
+  font-size: 12.8px;
+  line-height: 1.55;
+  margin: 12px 0 16px;
+}
+pre code { background: none; color: inherit; padding: 0; font-size: inherit; }
+
+.diagram-wrap {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  padding: 14px 14px 10px;
+  margin: 16px 0 20px;
+  overflow-x: auto;
+}
+.diagram-cap {
+  font-size: 12.8px;
+  color: var(--muted);
+  text-align: center;
+  margin-top: 8px;
+}
+svg { display: block; margin: 0 auto; max-width: 100%; height: auto; }
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 14px 0 18px;
+  font-size: 13.8px;
+}
+th, td {
+  border: 1px solid var(--line);
+  padding: 8px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+th { background: var(--surface); font-weight: 600; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr.hl td { background: #f0fff4; font-weight: 600; }
+tr.hl-blue td { background: #eef8ff; font-weight: 600; }
+
+.callout {
+  border-radius: 10px;
+  padding: 12px 16px;
+  margin: 14px 0;
+  font-size: 14px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.callout.warn { border-color: var(--amber-bd); background: var(--amber-bg); }
+.callout.ok { border-color: var(--green-bd); background: var(--green-bg); }
+.callout.bad { border-color: var(--red-bd); background: var(--red-bg); }
+
+.step-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin: 14px 0 18px;
+}
+.step-item {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--surface);
+}
+.step-item .st-num { font-size: 11.5px; font-weight: 700; color: var(--blue); text-transform: uppercase; }
+.step-item .st-title { font-weight: 600; font-size: 14px; margin: 2px 0 4px; }
+.step-item .st-desc { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+.step-item .st-time {
+  display: inline-block;
+  margin-top: 6px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 1px 6px;
+  color: var(--ink);
+}
+
+.small { font-size: 13px; color: var(--muted); }
+hr { border: none; border-top: 1px solid var(--line); margin: 36px 0; }
+@media (max-width: 640px) {
+  body { padding: 16px 14px 60px; }
+  h1 { font-size: 22px; }
+  h2 { font-size: 18px; }
+}
+</style>
+</head>
+<body>
+
+<h1>UKV NVLS v3 (CTA=4) 优化全景详解：从 UKV Final 出发</h1>
+<p class="subtitle">面向已熟悉 <b>UKV Final (CTA=3)</b> 单播 Peer-Fetch 的系统工程师，自顶向下拆解 Route 2 Hopper NVSwitch 硬件组播的 <b>v1 → v2 → v3</b> 三代演进、核心核函数设计与端到端实测闭环。</p>
+
+<div class="meta-bar">
+  <span class="meta-pill"><b>基线版本：</b>UKV Final (CTA=3, <code>0d824e1132</code>)</span>
+  <span class="meta-pill"><b>目标版本：</b>UKV NVLS v3 (CTA=4, <code>f9e283e3aa</code>)</span>
+  <span class="meta-pill"><b>分支：</b><code>ukv-glm51-dp4ep4</code></span>
+  <span class="meta-pill"><b>硬件平台：</b>8×H20-3e NV18 (SM90, NVSwitch 450 GB/s TX)</span>
+  <span class="meta-pill"><b>模型：</b>GLM-5.1-FP8 (78L, No-MTP, <code>PP2×(DP4+EP4) → PP2×TP4</code>)</span>
+</div>
+
+<div class="tldr">
+  <div class="tldr-title">一句话总览（TL;DR）</div>
+  <p style="margin:0 0 8px;">在 <b>UKV Final</b> 中，Decode 单步 ITL 已经被压榨到距理论无限显存 <code>Base3</code> 仅差 ~1.7 ms，但 <b>Prefill 端付出了沉重的 4× 单播扇出税</b>：每张 P 卡要挂 4 个独立常驻引擎（锁死 <code>4×3 = 12</code> 个 SM，cuBLAS 扣减更高达 <code>24</code> SM），并向 4 张 D 卡重复写 4 份完全相同的 KV 字节。</p>
+  <p style="margin:0;"><b>UKV NVLS v3 (CTA=4)</b> 通过 <b>Hopper NVSwitch 硬件组播（<code>cuMulticast</code> + <code>multimem.st</code>）</b>把 4 个单播引擎合并为 1 个 4-CTA 组播引擎，并依次攻克了<b>跨进程 VMM FD 协商</b>（v1）、<b>1-ULP Top-k 分歧与 2,336 B 拷页寄存器溢出</b>（v2）、以及 <b>4-GPU NVLS 索引广播 + SM90 PDL 副流 Fork</b>（v3）三大硬骨头——最终同时实现 <b>Prefill 恢复至无干扰基线 95.8%</b> 与 <b>Decode ITL 与 UKV Final 差距 &lt; 0.7 ms</b> 的双端帕累托最优。</p>
+</div>
+
+<div class="kpi-grid">
+  <div class="kpi green">
+    <div class="lbl">Prefill SM 扣减（单 P 卡）</div>
+    <div class="val">12 → 4 SMs</div>
+    <div class="sub">cuBLAS 有效扣减 24 → 4 SM，P 冷吞吐达无干扰基线 <b>95.6–95.8%</b></div>
+  </div>
+  <div class="kpi blue">
+    <div class="lbl">NVLS 硬件组播命中率</div>
+    <div class="val">99.86%</div>
+    <div class="sub"><code>mismatch = 0</code>（v1 初版仅 37–45%），NVLink TX 流量折叠 <b>4× → 1×</b></div>
+  </div>
+  <div class="kpi purple">
+    <div class="lbl">78L Decode ITL 回归（vs Final）</div>
+    <div class="val">+0.30 ~ +0.66 ms</div>
+    <div class="sub"><code>bs=24</code>: 38.73 ms；<code>bs=32</code>: 44.76 ms（vs Final 38.07 / 44.46 ms）</div>
+  </div>
+  <div class="kpi orange">
+    <div class="lbl">64 卡 AgentX P192 实测增益</div>
+    <div class="val">+10.9% 吞吐</div>
+    <div class="sub">Warmup 998→613 s (<b>-38.7%</b>)，TTFT p50 26.3→16.4 s (<b>-37.7%</b>)</div>
+  </div>
+</div>
+
+<div class="toc">
+  <div class="toc-title">目录导航</div>
+  <ol>
+    <li><a href="#s1">起点回顾：UKV Final (CTA=3) 的传输机制与残留痛点</a></li>
+    <li><a href="#s2">演进 v1：Hopper NVLS 硬件组播与跨进程 VMM FD 协商</a></li>
+    <li><a href="#s3">演进 v2：攻克 1-ULP Top-k 分歧与 2,336 B 寄存器溢出</a></li>
+    <li><a href="#s4">演进 v3 (CTA=4)：4-GPU NVLS 索引广播 + SM90 PDL 副流 Fork</a></li>
+    <li><a href="#s5">核心核函数全景：<code>ukv_peer_fetch_nvls_persistent_kernel</code> 状态机</a></li>
+    <li><a href="#s6">全链路实测闭环（78L 离线门控 + 64 卡 AgentX + 与 P0/P1 衔接）</a></li>
+    <li><a href="#s7">代码地图与关键环境变量速查表</a></li>
+  </ol>
+</div>
+
+<!-- ===================================================================== -->
+<h2 id="s1"><span class="num">1</span>起点回顾：UKV Final (CTA=3) 的传输机制与残留痛点</h2>
+
+<div class="principle-box">
+  <div class="kicker">宏观原理 · 1 对 K 冗余扇出与计算/带宽双重放大税</div>
+  <p style="margin:0;">在同机分离式“数据并行预填充（DP=4）→ 张量并行解码（TP=4）”部署中，MLA 架构的潜向量 KV Cache 在解码端的 4 个张量并行秩上完全冗余复制（所有秩在注意力层读取同一份压缩 KV）。当解码器采用按需直拉（Peer-Fetch）补齐未驻留页时，若发送端为每个解码秩各自维护一套独立的点对点单播常驻引擎，必然产生两项结构性代价：<b>（1）出口带宽放大 K 倍</b>——同一批缺失页沿发送 GPU 的互连端口重复吐出 4 份字节；<b>（2）算力侵占放大 K 倍</b>——发送 GPU 上必须为 K 个消费者各自预留常驻计算单元（SM），直接挤压算力受限的预填充 GEMM / Attention 吞吐，并在 GEMM 网格接近满卡 SM 数时触发严重的波次量化分裂（Wave Quantization Spill）。</p>
+</div>
+
+<h3>UKV Final (CTA=3) 是怎么工作的？</h3>
+<p>在 <code>UKV Final</code>（commit <code>0d824e1132</code>，含 P0–P9b 全套解码优化）中，同机 8 卡划分为 GPUs <code>0..3</code>（4 个 DP Prefill，每张卡 1 个 DP 秩）和 GPUs <code>4..7</code>（1 个 TP4 Decode，4 张卡同属一个解码引擎）：</p>
+<ul>
+  <li><b>Decode 侧（每层执行链，已在全层单图 <code>FullStepGraph</code> 内）</b>：
+    <code>sparse_attn_indexer</code>（<code>cooperative_topk_pdl</code>）→ SM90 PDL 重叠启动单核 <code>ukv_detect_publish_map_p16_kernel</code>（DPM，一次性完成缺页检测、位掩码压紧、写 <code>FetchRequest</code> 并 <code>st.release.sys</code> 置位 <code>request_ready</code>、O(1) staging 映射）→ 在传输飞行阴影内并发执行 <code>concat_and_cache + W_UK + ConcatMLAQ</code> → <code>FlashMLA</code> 单遍交错核先算本地块、再核内等待 <code>completion_seq</code>、最后算 staging 远程块。</li>
+  <li><b>Prefill 侧（问题所在）</b>：每张 Prefill GPU <code>P_i</code> 要同时服务 4 个 Decode TP 秩（<code>D_0..D_3</code>）。由于每个消费者独立协商注册，<code>P_i</code> 上派生了 <b>4 个独立的 MPS 持久子进程</b>，每个启动 <code>CTA=3</code> 的单播拷页核 + 1 个 Writeback CTA：
+    <ul>
+      <li><b>SM 实际扣减严重</b>：<code>SMCUT_RESERVE = 4 × 3 = 12</code> SM（占 H20-3e 78 SM 的 <code>15.4%</code>）；更糟的是旧版 <code>SMCUT_CUBLAS_FACTOR=2</code> 把 cuBLAS SM 目标砍去 <code>24</code> SM（仅剩 54/78），导致 P 端冷预填充掉速 <code>-10.3% ~ -12.5%</code>，在线 <code>P192</code> Warmup 长达 <code>998.5 s</code>、TTFT p50 高达 <code>26.33 s</code>；</li>
+      <li><b>NVLink TX 流量 4× 浪费</b>：4 个解码 TP 秩几乎在同一微秒向 <code>P_i</code> 要完全相同的页，<code>P_i</code> 的 HBM 读 4 遍、NVLink 出口发 4 遍（理论 450 GB/s TX 均分到每路仅剩 112.5 GB/s）。</li>
+    </ul>
+  </li>
+</ul>
+
+<div class="diagram-wrap">
+  <svg viewBox="0 0 980 320" width="980" height="320" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, PingFang SC, sans-serif">
+    <defs>
+      <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#cf222e"/>
+      </marker>
+      <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#1a7f37"/>
+      </marker>
+    </defs>
+
+    <!-- Left panel: UKV Final -->
+    <rect x="8" y="8" width="468" height="304" rx="12" fill="#fff8f8" stroke="#ff8182" stroke-width="1.5"/>
+    <text x="24" y="34" font-size="15" font-weight="700" fill="#cf222e">UKV Final (CTA=3)：4 路独立单播扇出</text>
+    <text x="24" y="52" font-size="12" fill="#57606a">每张 Prefill GPU 锁 12 SM（4×3 CTA），NVLink TX 发 4× 重复字节</text>
+
+    <!-- Prefill GPU left -->
+    <rect x="24" y="68" width="164" height="226" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+    <text x="106" y="88" font-size="13" font-weight="700" text-anchor="middle" fill="#1f2328">Prefill GPU P_i</text>
+    <text x="106" y="103" font-size="11" text-anchor="middle" fill="#cf222e">剩余 66/78 SM (cuBLAS 54)</text>
+    <rect x="34" y="114" width="144" height="34" rx="6" fill="#ffebe9" stroke="#ff8182"/>
+    <text x="106" y="135" font-size="11.5" font-weight="600" text-anchor="middle" fill="#cf222e">MPS #0 (3 CTA → TP0)</text>
+    <rect x="34" y="156" width="144" height="34" rx="6" fill="#ffebe9" stroke="#ff8182"/>
+    <text x="106" y="177" font-size="11.5" font-weight="600" text-anchor="middle" fill="#cf222e">MPS #1 (3 CTA → TP1)</text>
+    <rect x="34" y="198" width="144" height="34" rx="6" fill="#ffebe9" stroke="#ff8182"/>
+    <text x="106" y="219" font-size="11.5" font-weight="600" text-anchor="middle" fill="#cf222e">MPS #2 (3 CTA → TP2)</text>
+    <rect x="34" y="240" width="144" height="34" rx="6" fill="#ffebe9" stroke="#ff8182"/>
+    <text x="106" y="261" font-size="11.5" font-weight="600" text-anchor="middle" fill="#cf222e">MPS #3 (3 CTA → TP3)</text>
+
+    <!-- 4 unicast arrows -->
+    <line x1="188" y1="131" x2="310" y2="112" stroke="#cf222e" stroke-width="2" marker-end="url(#arr-red)"/>
+    <line x1="188" y1="173" x2="310" y2="162" stroke="#cf222e" stroke-width="2" marker-end="url(#arr-red)"/>
+    <line x1="188" y1="215" x2="310" y2="212" stroke="#cf222e" stroke-width="2" marker-end="url(#arr-red)"/>
+    <line x1="188" y1="257" x2="310" y2="262" stroke="#cf222e" stroke-width="2" marker-end="url(#arr-red)"/>
+    <rect x="206" y="176" width="88" height="34" rx="6" fill="#fff" stroke="#ff8182"/>
+    <text x="250" y="191" font-size="11" font-weight="700" text-anchor="middle" fill="#cf222e">4× 重复流量</text>
+    <text x="250" y="205" font-size="10.5" text-anchor="middle" fill="#57606a">cudaIpc 单播</text>
+
+    <!-- Decode GPUs left -->
+    <rect x="314" y="92" width="146" height="38" rx="7" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="387" y="115" font-size="12" font-weight="600" text-anchor="middle" fill="#0969da">Decode TP0 (GPU 4)</text>
+    <rect x="314" y="142" width="146" height="38" rx="7" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="387" y="165" font-size="12" font-weight="600" text-anchor="middle" fill="#0969da">Decode TP1 (GPU 5)</text>
+    <rect x="314" y="192" width="146" height="38" rx="7" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="387" y="215" font-size="12" font-weight="600" text-anchor="middle" fill="#0969da">Decode TP2 (GPU 6)</text>
+    <rect x="314" y="242" width="146" height="38" rx="7" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="387" y="265" font-size="12" font-weight="600" text-anchor="middle" fill="#0969da">Decode TP3 (GPU 7)</text>
+
+    <!-- Right panel: NVLS v3 -->
+    <rect x="496" y="8" width="476" height="304" rx="12" fill="#f6fffa" stroke="#4ac26b" stroke-width="1.5"/>
+    <text x="512" y="34" font-size="15" font-weight="700" fill="#1a7f37">UKV NVLS v3 (CTA=4)：单一硬件组播引擎</text>
+    <text x="512" y="52" font-size="12" fill="#57606a">每张 Prefill GPU 仅锁 4 SM，NVSwitch 硬件 1→4 扇出复制</text>
+
+    <!-- Prefill GPU right -->
+    <rect x="512" y="68" width="164" height="226" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+    <text x="594" y="88" font-size="13" font-weight="700" text-anchor="middle" fill="#1f2328">Prefill GPU P_i</text>
+    <text x="594" y="103" font-size="11" text-anchor="middle" fill="#1a7f37">可用 74/78 SM (95.8%)</text>
+    <rect x="522" y="114" width="144" height="84" rx="6" fill="#f6f8fa" stroke="#d0d7de" stroke-dasharray="4 3"/>
+    <text x="594" y="152" font-size="12" font-weight="600" text-anchor="middle" fill="#57606a">Prefill 计算主区</text>
+    <text x="594" y="170" font-size="11" text-anchor="middle" fill="#1a7f37">多释放 8~20 SM!</text>
+    <rect x="522" y="210" width="144" height="68" rx="6" fill="#dafbe1" stroke="#4ac26b" stroke-width="1.5"/>
+    <text x="594" y="232" font-size="12" font-weight="700" text-anchor="middle" fill="#1a7f37">1× 共享 NVLS 引擎</text>
+    <text x="594" y="249" font-size="11" text-anchor="middle" fill="#1f2328">4 CTAs × 512 thr</text>
+    <text x="594" y="265" font-size="10.5" text-anchor="middle" fill="#57606a">multimem.st → MC VA</text>
+
+    <!-- 1x arrow into NVSwitch -->
+    <line x1="676" y1="244" x2="736" y2="188" stroke="#1a7f37" stroke-width="3" marker-end="url(#arr-green)"/>
+    <text x="698" y="232" font-size="11" font-weight="700" fill="#1a7f37">1× 流量</text>
+
+    <!-- NVSwitch chip -->
+    <rect x="738" y="142" width="66" height="88" rx="10" fill="#fbefff" stroke="#8250df" stroke-width="2"/>
+    <text x="771" y="174" font-size="11.5" font-weight="700" text-anchor="middle" fill="#8250df">Hopper</text>
+    <text x="771" y="190" font-size="11.5" font-weight="700" text-anchor="middle" fill="#8250df">NVSwitch</text>
+    <text x="771" y="208" font-size="10" text-anchor="middle" fill="#57606a">硬件 1→4</text>
+
+    <!-- 4 switch fanout arrows -->
+    <line x1="804" y1="158" x2="830" y2="112" stroke="#1a7f37" stroke-width="2" marker-end="url(#arr-green)"/>
+    <line x1="804" y1="176" x2="830" y2="162" stroke="#1a7f37" stroke-width="2" marker-end="url(#arr-green)"/>
+    <line x1="804" y1="196" x2="830" y2="212" stroke="#1a7f37" stroke-width="2" marker-end="url(#arr-green)"/>
+    <line x1="804" y1="214" x2="830" y2="262" stroke="#1a7f37" stroke-width="2" marker-end="url(#arr-green)"/>
+
+    <!-- Decode GPUs right -->
+    <rect x="834" y="92" width="124" height="38" rx="7" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="896" y="109" font-size="11.5" font-weight="600" text-anchor="middle" fill="#0969da">TP0 VMM Staging</text>
+    <text x="896" y="123" font-size="10" text-anchor="middle" fill="#57606a">bound → MC M_i</text>
+    <rect x="834" y="142" width="124" height="38" rx="7" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="896" y="159" font-size="11.5" font-weight="600" text-anchor="middle" fill="#0969da">TP1 VMM Staging</text>
+    <text x="896" y="173" font-size="10" text-anchor="middle" fill="#57606a">bound → MC M_i</text>
+    <rect x="834" y="192" width="124" height="38" rx="7" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="896" y="209" font-size="11.5" font-weight="600" text-anchor="middle" fill="#0969da">TP2 VMM Staging</text>
+    <text x="896" y="223" font-size="10" text-anchor="middle" fill="#57606a">bound → MC M_i</text>
+    <rect x="834" y="242" width="124" height="38" rx="7" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="896" y="259" font-size="11.5" font-weight="600" text-anchor="middle" fill="#0969da">TP3 VMM Staging</text>
+    <text x="896" y="273" font-size="10" text-anchor="middle" fill="#57606a">bound → MC M_i</text>
+  </svg>
+  <div class="diagram-cap">图 1：从 <code>UKV Final (CTA=3)</code> 的 4 路独立单播演进到 <code>UKV NVLS v3 (CTA=4)</code> 的单一硬件组播引擎。</div>
+</div>
+
+<!-- ===================================================================== -->
+<h2 id="s2"><span class="num">2</span>演进 v1：Hopper NVLS 硬件组播与跨进程 VMM FD 协商</h2>
+
+<div class="principle-box">
+  <div class="kicker">宏观原理 · 交换芯片内网组播与跨进程 VMM 句柄协商</div>
+  <p style="margin:0;">现代 GPU 互连交换芯片支持在硬件地址转换层建立“组播对象（Multicast Object）”：多个成员 GPU 分别将各自的一块虚拟内存物理页（VMM Physical Allocation）绑定到同一个组播对象的相同逻辑偏移；随后发送方只需执行一条指向组播虚拟地址的向量存储指令（<code>multimem.st</code>），交换芯片便在数据链路层完成 1 对 K 的并行写广播，彻底消除发送方端口带宽的 K 倍放大。然而，当生产者和消费者运行在互不相交的可见设备集合（Disjoint GPU Visibility）的独立操作系统进程中时，传统设备指针共享机制（Legacy CUDA IPC）无法导出 VMM 物理内存，必须通过同机 Unix 域套接字的 <code>SCM_RIGHTS</code> 辅助数据传递 POSIX 文件描述符，并在所有成员完成设备注册后执行显式绑定栅栏。</p>
+</div>
+
+<h3>2.1 H20-3e 实测验证的 5 条硬件铁律</h3>
+<div class="row">
+  <div class="card gray">
+    <h3>1. 发送方也必须绑定本地物理内存</h3>
+    <p style="margin:0;">Prefill GPU <code>P_i</code> 虽然只写不读，但必须也调用 <code>cuMulticastBindMem</code> 绑定一块本地 scratch 物理内存（<code>nvls_bind_producer_and_map</code>）；实测若发送方未绑定，驱动会悄悄退化到 <code>~43 GB/s</code> 慢路径。</p>
+  </div>
+  <div class="card gray">
+    <h3>2. 必须使用 <code>multimem.st</code>，禁用 TMA 写 MC VA</h3>
+    <p style="margin:0;">向组播虚拟地址写入必须使用 PTX 指令 <code>multimem.st.relaxed.sys.global.v4.f32</code>（封装于 <code>ukv_store_vec4_multimem</code>）；实测 TMA 引擎写 MC VA 会直接 hang。</p>
+  </div>
+  <div class="card gray">
+    <h3>3. 一份 Decode VMM 可同时绑定 4 个 MC 对象</h3>
+    <p style="margin:0;">在 DP4→TP4 多生产者拓扑下，每张 Decode 卡只需维护 <b>1 份</b> VMM staging（<code>alloc_vmm_staging</code>），同时绑定到 <code>P_0..P_3</code> 各自的 4 个 MC 对象，FlashMLA 照常读单播 VA，零显存膨胀。</p>
+  </div>
+</div>
+
+<h3>2.2 仓库落地：跨进程 UDS <code>SCM_RIGHTS</code> 协商协议</h3>
+<p>由于 NIXL 控制通道只能传递字节流，而 CUDA 组播对象与 VMM 物理内存只能导出为 POSIX FD（当前驱动栈不支持 FABRIC handle），我们在 <code>vllm/v1/unified_kv/nvls_fd_broker.py</code> 与 <code>peer_fetch_negotiation.py</code> 实现了专用同机 FD 代理协议，并修复了三个真实工程坑：</p>
+<ul>
+  <li><b>独立 1-byte 控制帧发 FD（<code>_send_msg</code> / <code>_recv_fd</code>）</b>：Linux AF_UNIX 流式 socket 将 <code>SCM_RIGHTS</code> 与大 JSON 负载混发时易丢 FD，因此拆分为“长度前缀 JSON + 独立 1 字节 <code>b"\x01"</code> 携带 <code>SCM_RIGHTS</code>”。</li>
+  <li><b>SHA-256 哈希短路径（<code>decode_nvls_socket_path</code>）</b>：Linux 限制 <code>AF_UNIX sun_path ≤ 108 B</code>，直接拼接长 engine UUID 会报 <code>OSError: AF_UNIX path too long</code>；改为对 <code>consumer_engine_id:producer_engine_id</code> 做 SHA-256 取前 16 位 hex，路径稳定在 ~45 B。</li>
+  <li><b>双向 FD 交换解决单播降级映射</b>：因为 <code>cudaIpcGetMemHandle</code> 拒绝 VMM 内存，Decode 在 <code>added</code> ACK 时顺带通过 <code>export_vmm_fd</code> 把自身 VMM staging 的物理 FD 传回 Prefill，供 MPS 子进程调用 <code>vmm_import_peer_staging</code> 映射单播回退地址；同时对共享 <code>PeerFetchProducerHost</code> 加 <code>is_shared_nvls_host</code> 保护，避免 4 个 TP 秩重复触发 <code>mark_layers_decode</code>。</li>
+</ul>
+
+<div class="diagram-wrap">
+  <svg viewBox="0 0 960 350" width="960" height="350" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, PingFang SC, sans-serif">
+    <defs>
+      <marker id="seq-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#0969da"/>
+      </marker>
+      <marker id="seq-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#1a7f37"/>
+      </marker>
+      <marker id="seq-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#8250df"/>
+      </marker>
+    </defs>
+
+    <!-- Lifelines -->
+    <rect x="40" y="12" width="220" height="38" rx="8" fill="#ddf4ff" stroke="#54aeff" stroke-width="1.5"/>
+    <text x="150" y="36" font-size="13" font-weight="700" text-anchor="middle" fill="#0969da">Decode TP0..3 (GPUs 4..7)</text>
+    <line x1="150" y1="50" x2="150" y2="338" stroke="#54aeff" stroke-dasharray="4 4"/>
+
+    <rect x="370" y="12" width="220" height="38" rx="8" fill="#dafbe1" stroke="#4ac26b" stroke-width="1.5"/>
+    <text x="480" y="36" font-size="13" font-weight="700" text-anchor="middle" fill="#1a7f37">Prefill Parent P_i (GPU i)</text>
+    <line x1="480" y1="50" x2="480" y2="338" stroke="#4ac26b" stroke-dasharray="4 4"/>
+
+    <rect x="700" y="12" width="220" height="38" rx="8" fill="#fbefff" stroke="#c297ff" stroke-width="1.5"/>
+    <text x="810" y="36" font-size="13" font-weight="700" text-anchor="middle" fill="#8250df">Prefill MPS Child (4 CTA)</text>
+    <line x1="810" y1="50" x2="810" y2="338" stroke="#c297ff" stroke-dasharray="4 4"/>
+
+    <!-- Step 1 -->
+    <rect x="20" y="62" width="260" height="28" rx="6" fill="#fff" stroke="#54aeff"/>
+    <text x="150" y="80" font-size="11.2" text-anchor="middle" fill="#1f2328">1. <tspan font-family="monospace">alloc_vmm_staging</tspan> + 启动 UDS 监听</text>
+
+    <!-- Step 2 -->
+    <line x1="150" y1="108" x2="472" y2="108" stroke="#0969da" stroke-width="1.8" marker-end="url(#seq-b)"/>
+    <text x="315" y="102" font-size="11.2" text-anchor="middle" fill="#0969da">2. NIXL <tspan font-family="monospace">UKV_GPU_REGISTER</tspan> × 4（含 <tspan font-family="monospace">fd_socket, alloc_bytes</tspan>）</text>
+
+    <!-- Step 3 -->
+    <rect x="336" y="118" width="288" height="28" rx="6" fill="#fff" stroke="#4ac26b"/>
+    <text x="480" y="136" font-size="11.2" text-anchor="middle" fill="#1f2328">3. 凑齐 K=4：<tspan font-family="monospace">nvls_create_multicast(5)</tspan> + <tspan font-family="monospace">AddDevice</tspan></text>
+
+    <!-- Step 4 -->
+    <line x1="480" y1="164" x2="158" y2="164" stroke="#1a7f37" stroke-width="1.8" marker-end="url(#seq-g)"/>
+    <text x="315" y="158" font-size="11.2" text-anchor="middle" fill="#1a7f37">4. UDS <tspan font-family="monospace">SCM_RIGHTS</tspan> 发送 MC POSIX FD → TP0..3</text>
+
+    <!-- Step 5 -->
+    <line x1="150" y1="194" x2="472" y2="194" stroke="#0969da" stroke-width="1.8" marker-end="url(#seq-b)"/>
+    <text x="315" y="188" font-size="11.2" text-anchor="middle" fill="#0969da">5. Decode <tspan font-family="monospace">import+AddDevice</tspan> → 回 <tspan font-family="monospace">added</tspan> + <tspan font-family="monospace">phys_fd</tspan></text>
+
+    <!-- Step 6 -->
+    <line x1="480" y1="224" x2="158" y2="224" stroke="#1a7f37" stroke-width="1.8" marker-end="url(#seq-g)"/>
+    <text x="315" y="218" font-size="11.2" text-anchor="middle" fill="#1a7f37">6. 5 卡齐发 <tspan font-family="monospace">bind_go</tspan>；Decode <tspan font-family="monospace">nvls_bind_staging</tspan> 回 <tspan font-family="monospace">bound</tspan></text>
+
+    <!-- Step 7 -->
+    <line x1="480" y1="258" x2="802" y2="258" stroke="#8250df" stroke-width="1.8" marker-end="url(#seq-p)"/>
+    <text x="645" y="252" font-size="11.2" text-anchor="middle" fill="#8250df">7. <tspan font-family="monospace">init_nvls</tspan>（<tspan font-family="monospace">child_mc_fd</tspan> + 4× <tspan font-family="monospace">phys_fd</tspan> + IPC ctrl/req）</text>
+
+    <!-- Step 8 -->
+    <rect x="668" y="268" width="284" height="28" rx="6" fill="#fff" stroke="#c297ff"/>
+    <text x="810" y="286" font-size="11.2" text-anchor="middle" fill="#1f2328">8. <tspan font-family="monospace">bind_producer_and_map</tspan> + <tspan font-family="monospace">start_nvls_worker</tspan></text>
+
+    <!-- Step 9 -->
+    <line x1="480" y1="316" x2="158" y2="316" stroke="#1a7f37" stroke-width="1.8" marker-end="url(#seq-g)"/>
+    <text x="315" y="310" font-size="11.2" text-anchor="middle" fill="#1a7f37">9. 回传 <tspan font-family="monospace">READY</tspan> → 4 个 Decode TP 共享同一组播引擎</text>
+  </svg>
+  <div class="diagram-cap">图 2：单张 Prefill GPU 与 4 个 Decode TP 秩建立 NVLS 组播对象的跨进程握手时序。</div>
+</div>
+
+<!-- ===================================================================== -->
+<h2 id="s3"><span class="num">3</span>演进 v2：攻克两大实测陷阱——1-ULP Top-k 分歧与 2,336 B 寄存器溢出</h2>
+
+<p>当 <code>v1</code> 首次跑通真实 GLM-5.1-FP8 端到端压测时，监控数据立刻暴露出两个必须根治的性能杀手。解决它们构成了 <b>NVLS v2</b> 的核心：</p>
+
+<div class="row">
+  <div class="card bad">
+    <h3>陷阱 A：组播命中率只有 37%–45% <span class="tag bad">mismatch 55–63%</span></h3>
+    <p><b>现象</b>：明明 4 张 Decode 卡跑的是同一个 batch，<code>ukv-nvls-stats</code> 却显示过半层数触发了 <code>mismatch</code>，被迫退回 4 路串行单播。</p>
+    <p><b>宏观原理</b>：分布式张量并行的 AllReduce 归约顺序存在 <b>1-ULP 浮点舍入噪声</b>。当稀疏索引器对 72K 候选页执行 Radix Top-2048 选择时，阈值边界处并列得分的页号会在不同 TP 秩间随机翻转——只要单批中任意一条请求有 1 个页号不同，逐位比对就判定分歧，导致整轮无法组播。</p>
+    <p style="margin-bottom:0;"><b>定位与根治</b>：在核内加入 8 位 <code>mm_detail</code> 诊断掩码（<code>layer/rc/sb/off/rid/page/mask/srow</code>）确认 100% 源于 <code>logical_page_ids / row_masks</code>。我们在 <code>sparse_attn_indexer.py</code> 中开启 <b>TP0 主导广播同步（<code>UNIFIED_KV_NVLS_SYNC_TOPK=1</code>）</b> 并让 <b>TP1..3 直接跳过冗余 Indexer 计算（<code>UNIFIED_KV_NVLS_SKIP_SLAVE_INDEXER=1</code>）</b>：TP1..3 既省下整段 <code>fp8_fp4_paged_mqa_logits + topk</code> 算力，又天然消除了 4 卡抵达 Prefill 的时钟偏斜，<code>mc_hit</code> 一举飙升至 <b>99.86%+</b>（<code>mismatch = 0</code>）！</p>
+  </div>
+  <div class="card warn">
+    <h3>陷阱 B：拷页核出现 2,336 B/thread 寄存器溢出 <span class="tag warn">STACK: 2336 B</span></h3>
+    <p><b>现象</b>：<code>ptxas</code> 报告 <code>ukv_peer_fetch_nvls_persistent_kernel</code> 发生高达 <code>2,336 B/thread</code> 的本地栈溢出，单轮拷页耗时显著高于微基准。</p>
+    <p><b>宏观原理</b>：一个持久核既承担控制面快照/比对、又承载运行时变长页行数的 3-stage 软件流水线搬运时，寄存器活跃区间重叠会触发编译器强行限压至 64 regs，把向量加载缓冲全部驱逐到高延迟的 Local Memory。</p>
+    <p style="margin-bottom:0;"><b>根治手段</b>：
+      <br>1. 显式施加 <code>__launch_bounds__(512, 1)</code> 放开单 CTA 寄存器上限；
+      <br>2. 将 <code>PageRows</code> 改为编译期模板参数（<code>ukv_peer_fetch_nvls_persistent_kernel&lt;MaskedLayout, PageRows&gt;</code>，实例化 <code>16 / 32 / 64</code>）；
+      <br>3. 在 <code>ukv_copy_round_rows&lt;PageRows, UseMulticast, TwoStage=true&gt;</code> 切换为 <b>2-stage 流水线</b>，彻底清零 <code>2,336 B</code> stack spill；
+      <br>4. 配合 <b>512 线程并发快照预取（<code>kPrefetchBatch=2</code>）</b> 与 <b>并行 <code>request_ready</code> / <code>completion_seq</code> 释放</b>（线程 <code>0..K-1</code> 同步 <code>st.release.sys</code>），单轮总耗时压低至 <b>~31–33 µs</b>。</p>
+  </div>
+</div>
+
+<!-- ===================================================================== -->
+<h2 id="s4"><span class="num">4</span>演进 v3 (CTA=4)：4-GPU NVLS 索引广播 + SM90 PDL 副流 Fork</h2>
+
+<div class="principle-box">
+  <div class="kicker">宏观原理 · 零主机介入广播 + 设备端依赖发射（PDL）重叠隐藏</div>
+  <p style="margin:0;">虽然在解码端用跨秩广播对齐索引消灭了组播失配，但如果直接复用通用集合通信库（NCCL Broadcast，每层约 11 µs），78 层模型将平白增加近 0.9 ms 的端到端步时，且会把原本通过硬件依赖发射（SM90 Programmatic Dependent Launch, PDL）重叠在索引器尾部执行的元数据预处理阶段（约 10 µs）硬生生拆成串行。为了同时消除“通信延迟”与“流水断层”，需要两项协同设计：<b>（1）在解码端 4 卡间建立极简的专用硬件组播环形通道</b>，使用设备端自增序号消除主机参数更新开销以完全兼容静态计算图（CUDA Graph）；<b>（2）针对主从角色做非对称流水编排</b>——主秩把广播分叉至高优先级副流以保留主计算流的 PDL 重叠，从秩则在接收核开始自旋等待之前就提前触发下游 PDL，把等待通信的空窗全部转化为下游核的片上共享内存清零与哈希表构建。</p>
+</div>
+
+<h3>4.1 专用 4-GPU NVLS <code>topk_indices</code> 广播通道（<code>nvls_p2p_bcast.py</code>）</h3>
+<p>我们在 Decode 的 4 张卡之间再建一个轻量 NVLS 多播对象（<code>_setup_nvls_payload</code>），替代每层 ~11 µs 的 NCCL Broadcast：</p>
+<ul>
+  <li><b>4 槽循环多播缓冲（<code>UKV_P2P_BCAST_NVLS_SLOTS = 4</code>）</b>：每槽容量 <code>128 × 2048</code> int32（总区域约 2 MB，4 卡同构 VMM 绑定），配合控制结构 <code>UkvP2pBcastRegion</code>（<code>launch_ticket / cta_done / ready_seq / done_seq[4]</code>）。</li>
+  <li><b>天然 CUDA Graph 零补丁安全</b>：<code>ukv_p2p_bcast_send_kernel</code> 与 <code>ukv_p2p_bcast_recv_kernel</code>（<code>16 CTAs × 256 threads</code>）在设备端通过 <code>atomicAdd(&amp;local_reg-&gt;launch_ticket, 1u)</code> 自增步号 <code>step</code>，无需任何主机侧步进补丁即可被完整捕获进 <code>FullStepGraph</code>！</li>
+  <li><b>1× 硬件组播写透 + 4-slot 反压</b>：TP0 执行 <code>multimem.st.relaxed.sys.global.v4.f32</code> 将 <code>topk_indices</code> 一次广播到 TP0..3 本地 VMM 槽位，末 CTA <code>__threadfence_system()</code> 后由线程 <code>1..K-1</code> 并行 <code>st.release.sys</code> 写各从卡 <code>ready_seq</code>；从卡拷出后回写 <code>done_seq</code> 释放槽位。单次广播耗时由 ~11 µs 降至 <b>~2–3 µs</b>。</li>
+</ul>
+
+<h3>4.2 主从非对称 SM90 PDL 编排（<code>UNIFIED_KV_NVLS_BCAST_FORK=1</code>）</h3>
+<p>这是 <b>NVLS v3</b> 把 78 层 Decode ITL 追平 <code>UKV Final</code>（仅差 <code>+0.30 ~ +0.66 ms</code>）的点睛之笔：</p>
+
+<div class="diagram-wrap">
+  <svg viewBox="0 0 960 310" width="960" height="310" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, PingFang SC, sans-serif">
+    <defs>
+      <marker id="t-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#57606a"/>
+      </marker>
+      <marker id="t-org" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#bc4c00"/>
+      </marker>
+    </defs>
+
+    <!-- Time axis -->
+    <line x1="155" y1="286" x2="935" y2="286" stroke="#8c959f" stroke-width="1.5" marker-end="url(#t-arr)"/>
+    <text x="935" y="303" font-size="11.5" text-anchor="end" fill="#57606a">时间轴 (单层 Decode, ~µs) →</text>
+
+    <!-- Row labels -->
+    <rect x="8" y="18" width="138" height="44" rx="7" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="77" y="37" font-size="12" font-weight="700" text-anchor="middle" fill="#0969da">TP0 主计算流</text>
+    <text x="77" y="53" font-size="10.5" text-anchor="middle" fill="#57606a">保留完整 PDL 重叠</text>
+
+    <rect x="8" y="74" width="138" height="44" rx="7" fill="#fff1e5" stroke="#fb8f44"/>
+    <text x="77" y="93" font-size="12" font-weight="700" text-anchor="middle" fill="#bc4c00">TP0 高优副流</text>
+    <text x="77" y="109" font-size="10.5" text-anchor="middle" fill="#57606a"><tspan font-family="monospace">bcast_stream</tspan> (pri=-1)</text>
+
+    <line x1="8" y1="134" x2="945" y2="134" stroke="#d0d7de" stroke-dasharray="5 4"/>
+
+    <rect x="8" y="150" width="138" height="44" rx="7" fill="#fbefff" stroke="#c297ff"/>
+    <text x="77" y="169" font-size="12" font-weight="700" text-anchor="middle" fill="#8250df">TP1..3 计算流</text>
+    <text x="77" y="185" font-size="10.5" text-anchor="middle" fill="#57606a">跳过 Indexer + 提前 PDL</text>
+
+    <rect x="8" y="210" width="138" height="44" rx="7" fill="#dafbe1" stroke="#4ac26b"/>
+    <text x="77" y="229" font-size="12" font-weight="700" text-anchor="middle" fill="#1a7f37">Prefill NVLS (4 CTA)</text>
+    <text x="77" y="245" font-size="10.5" text-anchor="middle" fill="#57606a">Gather + multimem.st</text>
+
+    <!-- TP0 Main Stream blocks -->
+    <rect x="160" y="22" width="125" height="36" rx="6" fill="#0969da"/>
+    <text x="222" y="44" font-size="11.5" font-weight="600" text-anchor="middle" fill="#fff">MQA Logits</text>
+
+    <rect x="288" y="22" width="126" height="36" rx="6" fill="#218bff"/>
+    <text x="351" y="38" font-size="11.5" font-weight="600" text-anchor="middle" fill="#fff">cooperative_topk</text>
+    <text x="351" y="52" font-size="10" text-anchor="middle" fill="#ddf4ff">PDL trigger 提前发射</text>
+
+    <!-- DPM Phase 0 overlapping topk tail on TP0 -->
+    <rect x="366" y="26" width="90" height="28" rx="5" fill="#1a7f37" fill-opacity="0.88" stroke="#fff" stroke-width="1"/>
+    <text x="411" y="44" font-size="10.5" font-weight="600" text-anchor="middle" fill="#fff">DPM Ph0</text>
+    <rect x="456" y="22" width="110" height="36" rx="6" fill="#1a7f37"/>
+    <text x="511" y="38" font-size="11.5" font-weight="600" text-anchor="middle" fill="#fff">DPM Ph1~3</text>
+    <text x="511" y="52" font-size="10" text-anchor="middle" fill="#dafbe1">发布 FetchReq</text>
+
+    <rect x="570" y="22" width="90" height="36" rx="6" fill="#6e7781"/>
+    <text x="615" y="38" font-size="11" font-weight="600" text-anchor="middle" fill="#fff">W_UK+CatQ</text>
+    <text x="615" y="52" font-size="9.5" text-anchor="middle" fill="#f0f3f6">+ join_bcast</text>
+
+    <rect x="664" y="22" width="256" height="36" rx="6" fill="#0550ae"/>
+    <text x="792" y="44" font-size="12" font-weight="600" text-anchor="middle" fill="#fff">FlashMLA 单遍交错（本地块 → 等 completion_seq → 远程块）</text>
+
+    <!-- TP0 bcast side stream -->
+    <path d="M 414 58 L 414 78 L 424 78" fill="none" stroke="#bc4c00" stroke-width="1.8" marker-end="url(#t-org)"/>
+    <rect x="426" y="78" width="94" height="36" rx="6" fill="#bc4c00"/>
+    <text x="473" y="94" font-size="11" font-weight="600" text-anchor="middle" fill="#fff">bcast_send</text>
+    <text x="473" y="108" font-size="10" text-anchor="middle" fill="#fff1e5">NVLS ~2.5µs</text>
+    <!-- done_ev back to join -->
+    <path d="M 520 96 L 615 96 L 615 62" fill="none" stroke="#bc4c00" stroke-width="1.5" stroke-dasharray="3 3" marker-end="url(#t-org)"/>
+    <text x="568" y="91" font-size="10" text-anchor="middle" fill="#bc4c00">done_ev</text>
+
+    <!-- TP1..3 stream -->
+    <rect x="160" y="154" width="120" height="36" rx="6" fill="#f6f8fa" stroke="#8c959f" stroke-dasharray="4 3"/>
+    <text x="220" y="170" font-size="11" font-weight="600" text-anchor="middle" fill="#57606a">跳过 Indexer!</text>
+    <text x="220" y="184" font-size="10" text-anchor="middle" fill="#1a7f37">省全部 MQA+topk</text>
+
+    <rect x="284" y="154" width="246" height="36" rx="6" fill="#8250df"/>
+    <text x="407" y="170" font-size="11.5" font-weight="600" text-anchor="middle" fill="#fff">bcast_recv（自旋等 ready_seq → 拷出 dst）</text>
+    <text x="407" y="184" font-size="10" text-anchor="middle" fill="#fbefff">入口即调 ukv_pdl_trigger()!</text>
+
+    <!-- Broadcast arrow from TP0 send to TP1..3 recv -->
+    <line x1="498" y1="114" x2="498" y2="152" stroke="#bc4c00" stroke-width="2" marker-end="url(#t-org)"/>
+
+    <!-- DPM Phase 0 overlapping spin on TP1..3 -->
+    <rect x="342" y="158" width="96" height="28" rx="5" fill="#1a7f37" fill-opacity="0.88" stroke="#fff" stroke-width="1"/>
+    <text x="390" y="176" font-size="10.5" font-weight="600" text-anchor="middle" fill="#fff">DPM Ph0 隐藏</text>
+
+    <rect x="534" y="154" width="102" height="36" rx="6" fill="#1a7f37"/>
+    <text x="585" y="170" font-size="11.5" font-weight="600" text-anchor="middle" fill="#fff">DPM Ph1~3</text>
+    <text x="585" y="184" font-size="10" text-anchor="middle" fill="#dafbe1">逐位一致请求</text>
+
+    <rect x="640" y="154" width="280" height="36" rx="6" fill="#0550ae"/>
+    <text x="780" y="176" font-size="12" font-weight="600" text-anchor="middle" fill="#fff">W_UK + FlashMLA 单遍交错（同步完成）</text>
+
+    <!-- Prefill NVLS row -->
+    <line x1="560" y1="58" x2="560" y2="212" stroke="#1a7f37" stroke-width="1.4" stroke-dasharray="3 3"/>
+    <line x1="630" y1="190" x2="630" y2="212" stroke="#1a7f37" stroke-width="1.4" stroke-dasharray="3 3"/>
+    <rect x="560" y="214" width="76" height="36" rx="6" fill="#fff8c5" stroke="#d4a72c"/>
+    <text x="598" y="236" font-size="11" font-weight="600" text-anchor="middle" fill="#9a6700">Gather ~9µs</text>
+
+    <rect x="638" y="214" width="66" height="36" rx="6" fill="#ddf4ff" stroke="#54aeff"/>
+    <text x="671" y="236" font-size="11" font-weight="600" text-anchor="middle" fill="#0969da">Snap+Cmp</text>
+
+    <rect x="706" y="214" width="142" height="36" rx="6" fill="#1a7f37"/>
+    <text x="777" y="230" font-size="11.5" font-weight="700" text-anchor="middle" fill="#fff">4-CTA multimem.st</text>
+    <text x="777" y="244" font-size="10" text-anchor="middle" fill="#dafbe1">~17µs (1× 写 4 卡)</text>
+
+    <rect x="850" y="214" width="70" height="36" rx="6" fill="#dafbe1" stroke="#4ac26b"/>
+    <text x="885" y="236" font-size="10.5" font-weight="600" text-anchor="middle" fill="#1a7f37">并行 Rel</text>
+  </svg>
+  <div class="diagram-cap">图 3：NVLS v3 跨卡时序图——TP0 副流 Fork 完整保留 <code>topk→DPM</code> PDL 重叠，TP1..3 提前触发 PDL 将 DPM Phase 0 完全隐藏在等待窗内。</div>
+</div>
+
+<h3>4.3 为什么最终选定 <code>CTA=4</code> 与 <code>SMCUT_RESERVE=4</code>（<code>cuBLAS factor=1</code>）？</h3>
+<ul>
+  <li><b>Decode 侧</b>：实测 78L <code>bs=24/32</code> 上，<code>CTA=4</code>（<code>38.73 / 44.76 ms</code>）比 <code>CTA=3</code>（<code>39.04 / 45.42 ms</code>）再省 <code>-0.31 ~ -0.66 ms</code>，将 4-CTA 硬件组播拷页时间压进 <code>FlashMLA</code> 本地块计算的飞行阴影内；</li>
+  <li><b>Prefill 侧</b>：得益于 4 个消费者合并为 1 组引擎，<code>CTA=4</code> 仅需 <code>SMCUT_RESERVE=4</code> 且去掉保守的 <code>cuBLAS factor=2</code>（改为 <code>1</code>），78 SM 上仍有 <code>74 SM</code> 完整用于 Prefill 计算（无 78→54 的波次分裂），78L <code>72K Cold P-only</code> 实测达到 0-CTA 无干扰基线的 <b>95.6–95.8%</b>，几乎与 <code>CTA=3</code>（95.8%）无差。</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2 id="s5"><span class="num">5</span>核心核函数全景：<code>ukv_peer_fetch_nvls_persistent_kernel</code> 状态机</h2>
+
+<p>在 <code>csrc/unified_kv_peer_fetch/unified_kv_peer_fetch.cu</code>（第 9316–9788 行），每张 Prefill GPU 常驻 1 个 <code>&lt;&lt;&lt;4, 512&gt;&gt;&gt;</code> 持久核服务全部 K=4 个 Decode TP 秩。每轮执行严格分为 6 个阶段（下附在线 <code>P192</code> 稳态 258 万轮的实测均值）：</p>
+
+<div class="step-strip">
+  <div class="step-item">
+    <div class="st-num">Phase 1 · Spin &amp; Gather</div>
+    <div class="st-title">汇聚 K=4 请求</div>
+    <div class="st-desc">Leader CTA 轮询 <code>consumer_controls[0..3]-&gt;request_ready</code>；首个到达后计时最多 <code>gather_grace_us</code>（默认 <code>100 µs</code>）凑齐全员掩码 <code>all_mask</code>。</div>
+    <span class="st-time">实测 ~8.7–9.3 µs</span>
+  </div>
+  <div class="step-item">
+    <div class="st-num">Phase 2 · Snapshot</div>
+    <div class="st-title">512 线程并发快照</div>
+    <div class="st-desc">从首个到达者 <code>c0</code> 拉取请求头与页表至本地 <code>snapshot</code>，采用 <code>kPrefetchBatch=2</code> 一次 RTT 预取 1,024 页，覆盖常见 <code>bs=8..24</code> 单轮页数。</div>
+    <span class="st-time">实测 ~4.0 µs</span>
+  </div>
+  <div class="step-item">
+    <div class="st-num">Phase 3 · Compare</div>
+    <div class="st-title">逐位一致性校验</div>
+    <div class="st-desc">512 线程并行比对所有其它消费者与 <code>snapshot</code> 的 <code>layer / rc / sb / offsets / prefill_ids / page_ids / row_masks / staging_rows</code>，记录诊断位。</div>
+    <span class="st-time">实测 ~2.3–2.4 µs</span>
+  </div>
+  <div class="step-item">
+    <div class="st-num">Phase 4 · Wake &amp; Ack</div>
+    <div class="st-title">唤醒从 CTA + 并行释槽</div>
+    <div class="st-desc">若全员齐且零分歧，置 <code>dispatch_mode=0</code>（组播），立即 <code>atomicExch(snapshot_seq, round)</code> 唤醒 CTA 1..3，同时线程 <code>0..K-1</code> 并行清零远端 <code>request_ready</code>。</div>
+    <span class="st-time">零串行 RTT</span>
+  </div>
+  <div class="step-item">
+    <div class="st-num">Phase 5 · Copy</div>
+    <div class="st-title">4-CTA 2-Stage 组播写</div>
+    <div class="st-desc">全部 4 个 CTA 动态领页，调用特化 <code>ukv_copy_round_rows&lt;PageRows, true, true&gt;</code> 走 <code>multimem.st.v4.f32</code> 写入 <code>mc_staging_base</code>；分歧/部分到达则无缝降级逐消费者单播。</div>
+    <span class="st-time">实测 ~15.7–17.5 µs</span>
+  </div>
+  <div class="step-item">
+    <div class="st-num">Phase 6 · Release</div>
+    <div class="st-title">末 CTA 并行通知完工</div>
+    <div class="st-desc">各 CTA 完工后 <code>__threadfence_system()</code> + <code>atomicAdd(done_count, 1)</code>；最后一个 CTA 的线程 <code>0..K-1</code> 并行 <code>st.release.sys</code> 写回全部 4 卡 <code>completion_seq</code>。</div>
+    <span class="st-time">总计 ~30.9–33.1 µs</span>
+  </div>
+</div>
+
+<!-- ===================================================================== -->
+<h2 id="s6"><span class="num">6</span>全链路实测闭环：UKV Final vs UKV NVLS v3 (CTA=4)</h2>
+
+<h3>6.1 78 层 P 端 <code>72K Cold P-only</code> 吞吐（验证 P 端无干扰目标）</h3>
+<table>
+  <thead>
+    <tr>
+      <th>配置（8 卡 P 端，<code>DP4+EP4</code>，78L GLM-5.1-FP8）</th>
+      <th class="num"><code>bs=4</code> (tok/s)</th>
+      <th class="num"><code>bs=8</code> (tok/s)</th>
+      <th class="num"><code>bs=16</code> (tok/s)</th>
+      <th class="num">相对 0-CTA 无干扰基线</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>P_dp4_0cta_ref</code>（无常驻引擎，0 SM 扣减）</td>
+      <td class="num">10,443.0</td>
+      <td class="num">10,707.1</td>
+      <td class="num">10,864.0</td>
+      <td class="num">100.0%</td>
+    </tr>
+    <tr>
+      <td><code>P_nvls_cta3_f1</code>（<code>SMCUT=3</code>，<code>cuBLAS factor=1</code>）</td>
+      <td class="num">10,002.9</td>
+      <td class="num">10,273.6</td>
+      <td class="num">10,411.9</td>
+      <td class="num">95.8% / 95.9% / 95.8%</td>
+    </tr>
+    <tr class="hl">
+      <td><code>P_nvls_cta4_f1</code>（<code>SMCUT=4</code>，<code>cuBLAS factor=1</code>，终选）</td>
+      <td class="num">9,982.4</td>
+      <td class="num">10,260.0</td>
+      <td class="num">10,389.0</td>
+      <td class="num">95.6% / 95.8% / 95.6%</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>6.2 78 层 D 端 <code>72K Fixed-BS</code> 纯净 ITL（验证 D 端零显著回归目标）</h3>
+<table>
+  <thead>
+    <tr>
+      <th>配置（8 卡 D 端，<code>PP2×TP4 40,38</code>，<code>r=0.20</code>）</th>
+      <th class="num"><code>bs=8</code> (ms / tok/s)</th>
+      <th class="num"><code>bs=16</code> (ms / tok/s)</th>
+      <th class="num"><code>bs=24</code> (ms / tok/s)</th>
+      <th class="num"><code>bs=32</code> (ms / tok/s)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>UKV Final (CTA=3)</code>（12 SM 单播基线）</td>
+      <td class="num">25.10 / 318.7</td>
+      <td class="num">32.32 / 495.1</td>
+      <td class="num">38.07 / 630.4</td>
+      <td class="num">44.46 / 719.8</td>
+    </tr>
+    <tr>
+      <td><code>NVLS v3 (CTA=3, fork)</code></td>
+      <td class="num">26.55 / 301.3</td>
+      <td class="num">33.37 / 479.5</td>
+      <td class="num">39.04 / 614.8</td>
+      <td class="num">45.42 / 704.6</td>
+    </tr>
+    <tr class="hl">
+      <td><code>NVLS v3 (CTA=4, fork)</code>（默认）</td>
+      <td class="num">26.38 / 303.3</td>
+      <td class="num">33.15 / 482.7</td>
+      <td class="num">38.73 / 619.6 (<code>+0.66</code>)</td>
+      <td class="num">45.01 / 711.0 (<code>+0.55</code>)</td>
+    </tr>
+    <tr>
+      <td><code>NVLS v3 (CTA=4, seq-PDL)</code></td>
+      <td class="num">26.26 / 304.7</td>
+      <td class="num">33.18 / 482.3</td>
+      <td class="num">38.92 / 616.6 (<code>+0.85</code>)</td>
+      <td class="num">44.76 / 715.0 (<code>+0.30</code>)</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>6.3 64 卡 <code>4P4D</code> AgentX 端到端实测（主口径 <code>prof-rel [900, 1800)s</code>）</h3>
+<table>
+  <thead>
+    <tr>
+      <th>版本 / 并发档位（No-MTP, <code>40,38</code>）</th>
+      <th class="num">Warmup (s)</th>
+      <th class="num">服务端 4D 稳态 (tok/s)</th>
+      <th class="num">客户端稳态 (tok/s)</th>
+      <th class="num">稳态 <code>D_run</code></th>
+      <th class="num">稳态 ITL 均/p50 (ms)</th>
+      <th class="num">稳态 TTFT p50 (s)</th>
+      <th class="num"><code>D_kv</code> / <code>P_kv</code></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>参考：<code>HiSparse A8dp8 P192</code></td>
+      <td class="num">750.2</td>
+      <td class="num">1,775.7</td>
+      <td class="num">1,668.6</td>
+      <td class="num">123.8</td>
+      <td class="num">69.95 / 68.43</td>
+      <td class="num">14.49</td>
+      <td class="num">91.5% / 20.0%</td>
+    </tr>
+    <tr>
+      <td>参考：<code>HiSparse A8dp8 P256</code></td>
+      <td class="num">879.5</td>
+      <td class="num">1,784.7</td>
+      <td class="num">1,672.4</td>
+      <td class="num">134.0</td>
+      <td class="num">75.93 / 78.04</td>
+      <td class="num">48.96</td>
+      <td class="num">93.4% / 55.9%</td>
+    </tr>
+    <tr>
+      <td><code>UKV Final (CTA=3, r=0.20) P192</code></td>
+      <td class="num">998.5</td>
+      <td class="num">1,731.5</td>
+      <td class="num">1,680.7</td>
+      <td class="num">78.8</td>
+      <td class="num">48.34 / 47.94</td>
+      <td class="num">26.33</td>
+      <td class="num">67.2% / 59.6%</td>
+    </tr>
+    <tr class="hl">
+      <td><code>UKV NVLS v3 (CTA=4, r=0.20) P192</code></td>
+      <td class="num">612.6 (<b>-38.7%</b>)</td>
+      <td class="num">1,920.4 (<b>+10.9%</b>)</td>
+      <td class="num">1,877.5</td>
+      <td class="num">100.1</td>
+      <td class="num">54.59 / 53.79</td>
+      <td class="num">16.40 (<b>-37.7%</b>)</td>
+      <td class="num">82.1% / 56.8%</td>
+    </tr>
+    <tr class="hl">
+      <td><code>UKV NVLS v3 (CTA=4, r=0.20) P256</code></td>
+      <td class="num">808.1</td>
+      <td class="num">2,075.3</td>
+      <td class="num">1,985.8</td>
+      <td class="num">115.1</td>
+      <td class="num">57.09 / 56.26</td>
+      <td class="num">47.03</td>
+      <td class="num">90.2% / 79.2%</td>
+    </tr>
+    <tr class="hl-blue">
+      <td>延伸：<code>NVLS v3 + P0 + P1 (r=0.12, d=0.93) P256</code></td>
+      <td class="num">789.0</td>
+      <td class="num">2,414.9 (峰 2,623.5)</td>
+      <td class="num">2,277.6</td>
+      <td class="num">150.9</td>
+      <td class="num">63.38 / 63.28</td>
+      <td class="num">25.96 (<b>-44.8%</b>)</td>
+      <td class="num">87.2% / 84.2%</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="callout ok">
+  <b>如何衔接后续的 P0 + P1 优化？</b><br>
+  <b>NVLS v3</b> 彻底解决了“P 端被常驻引擎拖慢 + 4× NVLink 流量放大”的传输层瓶颈，把 P 端喂给 D 端的速度拉满，顺带暴露了两个正交的系统天花板：
+  <b>P0</b>（已合入同提交 <code>f9e283e3aa</code>）通过把 <code>full_step_graph.py</code> 缓存上限从 16 扩至 128 并单桶化 <code>dpm_active_pages</code>，将在线重捕获从 375 次压至 13 次；
+  <b>P1</b>（运行编排参数 <code>r=0.12, d_util=0.93, wm=0.02</code>）借助 NVLS 的高带宽裕度压低 Decode 常驻比例、撬开显存墙，把 64 卡 <code>P256</code> 稳态吞吐进一步推升至 <b>2,414.9 tok/s（领先 HiSparse A8dp8 +35.3%）</b>。
+</div>
+
+<!-- ===================================================================== -->
+<h2 id="s7"><span class="num">7</span>代码地图与关键环境变量速查表</h2>
+
+<h3>7.1 核心修改文件索引（分支 <code>ukv-glm51-dp4ep4</code>, commit <code>f9e283e3aa</code>）</h3>
+<table>
+  <thead>
+    <tr>
+      <th>文件</th>
+      <th>核心职责与关键符号</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>csrc/unified_kv_peer_fetch/unified_kv_peer_fetch.cu</code></td>
+      <td>NVLS 持久组播核 <code>ukv_peer_fetch_nvls_persistent_kernel&lt;MaskedLayout, PageRows&gt;</code>（<code>TwoStage=true</code> 消 2,336 B 栈溢出）、<code>ukv_store_vec4_multimem</code>、4-GPU 索引广播核 <code>ukv_p2p_bcast_{send,recv}_kernel</code> + <code>ukv_p2p_bcast_i32</code>、VMM/MC 驱动封装（<code>alloc_vmm_staging</code> / <code>nvls_create_multicast</code> / <code>nvls_bind_producer_and_map</code> 等）。</td>
+    </tr>
+    <tr>
+      <td><code>vllm/v1/unified_kv/nvls_fd_broker.py</code></td>
+      <td>同机 UDS <code>SCM_RIGHTS</code> POSIX FD 代理（<code>NvlsDecodeListener</code>、<code>prefill_distribute_mc_fd</code>、SHA-256 短路径 <code>decode_nvls_socket_path</code>、独立 1-byte 控制帧收发）。</td>
+    </tr>
+    <tr>
+      <td><code>vllm/v1/unified_kv/nvls_p2p_bcast.py</code></td>
+      <td>Decode 侧 4-GPU NVLS <code>topk_indices</code> 广播通道建立（<code>ensure_nvls_p2p_bcast</code> / <code>_setup_nvls_payload</code>）、TP0 高优副流 Fork（<code>p2p_broadcast_topk</code>）与汇合（<code>join_nvls_p2p_bcast</code>）。</td>
+    </tr>
+    <tr>
+      <td><code>vllm/model_executor/layers/sparse_attn_indexer.py</code></td>
+      <td>在 <code>decode_topk</code> 中接入 NVLS 广播同步并支持从卡跳过冗余 MQA+topk 计算（<code>nvls_skip_slave</code>），在 <code>insert_and_clear</code> 前汇合 <code>join_nvls_p2p_bcast</code>。</td>
+    </tr>
+    <tr>
+      <td><code>vllm/v1/unified_kv/sparse_mla_split.py</code></td>
+      <td>在 <code>FlashMLA</code> <code>_attend_single</code> 前调用 <code>join_nvls_p2p_bcast</code>，并复用 P0 的 <code>_bucket_dpm_active_pages</code>。</td>
+    </tr>
+    <tr>
+      <td><code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/peer_fetch_negotiation.py</code></td>
+      <td>汇聚 K 个 Decode TP 注册后走 UDS FD 握手启动单一共享 <code>PeerFetchProducerHost.start_nvls()</code>；用 <code>is_shared_nvls_host</code> 防 <code>mark_layers_decode</code> 重复触发。</td>
+    </tr>
+    <tr>
+      <td><code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/unified_kv_mps_worker.py</code></td>
+      <td>MPS 子进程 <code>_run_init_nvls</code>（导入 MC FD 与 4 路 VMM <code>phys_fd</code>、绑定发送方 scratch、拉起 <code>prefill_start_nvls_worker</code>）与周期性 <code>[ukv-nvls-stats]</code> 诊断日志。</td>
+    </tr>
+    <tr>
+      <td><code>vllm/v1/unified_kv/{config,peer_fetch,staging,staging_registry}.py</code></td>
+      <td>NVLS 配置项解析、Decode VMM staging 分配对接与多消费者 Host 管理。</td>
+    </tr>
+  </tbody>
+</table>
+
+<h3>7.2 关键环境变量速查</h3>
+<table>
+  <thead>
+    <tr>
+      <th>环境变量</th>
+      <th>推荐值 / 默认值</th>
+      <th>作用</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>UNIFIED_KV_NVLS_MULTICAST</code></td>
+      <td><code>1</code>（默认 <code>0</code>）</td>
+      <td>开启 Route 2 Hopper NVLS 硬件组播主开关。</td>
+    </tr>
+    <tr>
+      <td><code>UNIFIED_KV_NVLS_CTAS</code></td>
+      <td><code>4</code>（默认 <code>3</code>）</td>
+      <td>共享 NVLS 持久核的 CTA 数；需与 <code>SMCUT_RESERVE=4</code>、<code>SMCUT_CUBLAS_FACTOR=1</code> 配套。</td>
+    </tr>
+    <tr>
+      <td><code>UNIFIED_KV_NVLS_GATHER_GRACE_US</code></td>
+      <td><code>100</code>（默认 <code>100</code>）</td>
+      <td>Leader CTA 等待凑齐全部 K=4 个 Decode TP 请求的最大宽限微秒数，超时则回退单播。</td>
+    </tr>
+    <tr>
+      <td><code>UNIFIED_KV_NVLS_SYNC_TOPK</code> / <code>_P2P_TOPK</code> / <code>_TOPK_MULTIMEM</code></td>
+      <td>全为 <code>1</code>（默认开启）</td>
+      <td>使用 4-GPU NVLS <code>multimem.st</code> 专用核广播 TP0 <code>topk_indices</code>，根除 1-ULP 分歧。</td>
+    </tr>
+    <tr>
+      <td><code>UNIFIED_KV_NVLS_SKIP_SLAVE_INDEXER</code></td>
+      <td><code>1</code>（默认开启）</td>
+      <td>TP1..3 跳过冗余 Indexer 计算，节省算力并收窄 4 卡 Gather 偏斜。</td>
+    </tr>
+    <tr>
+      <td><code>UNIFIED_KV_NVLS_BCAST_FORK</code></td>
+      <td><code>1</code>（默认开启）</td>
+      <td>全层单图捕获内把 TP0 广播 Fork 至高优先级副流，完整保留 <code>topk → DPM</code> SM90 PDL 重叠。</td>
+    </tr>
+  </tbody>
+</table>
+
+</body>
+</html>

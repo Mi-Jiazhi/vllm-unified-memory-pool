@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>DeepSeek V4 的 wo_a：为什么要修，两份修复为什么只能留一份</title>
+<style>
+:root { --ok:#1a7f37; --bad:#cf222e; --warn:#9a6700; --blue:#0969da; --purple:#8250df; --gold:#bf8700; --bg:#f6f8fa; --line:#d0d7de; --muted:#57606a; }
+* { box-sizing: border-box; }
+body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; max-width: 1000px; margin: 32px auto; padding: 0 20px 60px; color: #1f2328; line-height: 1.75; }
+h1 { font-size: 26px; margin-bottom: 6px; }
+h2 { margin-top: 48px; border-bottom: 1px solid var(--line); padding-bottom: 6px; font-size: 21px; }
+h2 .num { display: inline-block; width: 30px; height: 30px; line-height: 30px; text-align: center; border-radius: 50%; background: #1f2328; color: #fff; font-size: 15px; margin-right: 8px; }
+.sub { color: var(--muted); margin-top: 0; }
+.tldr { background: #ddf4ff; border: 1px solid #54aeff; border-radius: 12px; padding: 14px 20px; margin: 20px 0; }
+.tldr ol { margin: 6px 0 0; padding-left: 22px; }
+.row { display: flex; gap: 16px; align-items: stretch; flex-wrap: wrap; margin: 16px 0; }
+.card { flex: 1; min-width: 280px; border: 1px solid var(--line); border-radius: 12px; padding: 14px 18px; background: #fff; }
+.card h3 { margin: 0 0 8px; font-size: 17px; }
+.card.ok { border-color: #4ac26b; background: #f0fff4; }
+.card.bad { border-color: #ff8182; background: #fff5f5; }
+.card.warn { border-color: #d4a72c; background: #fffbe6; }
+.card.gray { background: var(--bg); }
+.tag { display: inline-block; font-size: 12px; padding: 0 9px; border-radius: 10px; color: #fff; vertical-align: 2px; margin-left: 6px; }
+.tag.ok { background: var(--ok); } .tag.bad { background: var(--bad); } .tag.warn { background: var(--warn); } .tag.blue { background: var(--blue); } .tag.gray { background: var(--muted); }
+.flow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+.arrow { font-size: 22px; color: var(--muted); }
+.box { border-radius: 8px; padding: 8px 12px; font-size: 14px; border: 1px solid var(--line); background: #fff; }
+.box.hl { border: 2px solid var(--purple); background: #fbefff; font-weight: 600; }
+.item { display: inline-block; border-radius: 7px; padding: 5px 11px; margin: 3px; font-size: 14px; color: #fff; }
+.item.bf16 { background: var(--blue); } .item.fp8 { background: var(--purple); } .item.scale { background: var(--gold); }
+.slot { display: inline-block; border: 2px dashed #8c959f; border-radius: 8px; padding: 6px 10px; margin: 4px; min-width: 150px; text-align: center; font-size: 14px; background: #fff; }
+.slot.filled { border-style: solid; border-color: var(--blue); background: #ddf4ff; }
+.slot.filled8 { border-style: solid; border-color: var(--purple); background: #fbefff; }
+.slot.filleds { border-style: solid; border-color: var(--gold); background: #fff8c5; }
+.slot.empty { border-color: var(--bad); color: var(--bad); background: #fff5f5; }
+.slot.wrong { border-style: solid; border-color: var(--bad); background: #ffebe9; color: var(--bad); }
+.slot .lbl { display: block; font-size: 12px; color: var(--muted); }
+.verdict { margin-top: 8px; font-weight: 600; }
+.verdict.ok { color: var(--ok); } .verdict.bad { color: var(--bad); }
+.steps { margin: 6px 0; padding-left: 22px; }
+.grid { display: inline-grid; grid-template-columns: repeat(4, 34px); gap: 3px; vertical-align: middle; margin: 6px 8px 6px 0; }
+.grid span { height: 26px; border-radius: 4px; font-size: 11px; display: flex; align-items: center; justify-content: center; color: #fff; }
+.grid.b span { background: var(--blue); } .grid.f span { background: var(--purple); }
+.grid.f span.s { background: var(--gold); }
+code { background: var(--bg); padding: 1px 6px; border-radius: 4px; font-size: 88%; }
+table { border-collapse: collapse; width: 100%; margin: 12px 0; }
+th, td { border: 1px solid var(--line); padding: 7px 10px; text-align: left; font-size: 14px; vertical-align: top; }
+th { background: var(--bg); }
+.small { font-size: 13px; color: var(--muted); }
+.road { flex: 1; min-width: 300px; border-radius: 12px; padding: 14px 18px; border: 2px solid; }
+.road.fp8 { border-color: var(--purple); background: #fbefff; }
+.road.bf16 { border-color: var(--blue); background: #ddf4ff; }
+.road h3 { margin: 0 0 6px; }
+.switch { display: inline-block; font-family: monospace; padding: 2px 8px; border-radius: 6px; background: #1f2328; color: #fff; font-size: 13px; }
+.danger { border: 2px solid var(--bad); border-radius: 12px; padding: 16px 20px; background: #fff5f5; }
+.legend { font-size: 13px; color: var(--muted); }
+</style>
+</head>
+<body>
+
+<h1>DeepSeek V4 的 <code>wo_a</code>：为什么要修，两份修复为什么只能留一份</h1>
+<p class="sub">写给 rebase 前做决定用。一句话：<b>同一个加载 bug 被本地和上游各修了一次，两份修复单独看都对，但同时保留会让 Pro 悄悄算错。</b></p>
+
+<div class="tldr">
+<b>先看结论</b>
+<ol>
+<li>这个问题<b>和 H20 能不能算 FP8 无关</b>，是“模型加载时格子开错了”的软件问题。</li>
+<li>本地和上游各自修好了它，两种做法算出来的数<b>一模一样</b>（我用 Pro 真实权重逐个数字比对过）。</li>
+<li>两份修复在不同文件里，git 合并<b>不会报冲突</b>，但两份都留下后 Pro 的结果会<b>悄悄出错</b>。rebase 时必须删掉一份。</li>
+</ol>
+</div>
+
+<h2><span class="num">1</span>主角：<code>wo_a</code> 是什么</h2>
+<p>DeepSeek V4 的每个注意力层，最后都要做一次“输出投影”，把注意力的结果变回隐藏状态。这一步要用到两个权重矩阵，第一个就叫 <code>wo_a</code>。</p>
+<div class="flow">
+  <div class="box">注意力算出的结果</div><span class="arrow">→</span>
+  <div class="box hl">乘以 wo_a</div><span class="arrow">→</span>
+  <div class="box">乘以 wo_b</div><span class="arrow">→</span>
+  <div class="box">这一层的输出</div>
+</div>
+<p class="small">规模参考：Pro 每层的 <code>wo_a</code> 是 16384 × 4096，TP4 时每张卡分到 4096 × 4096。</p>
+
+<h2><span class="num">2</span>同一个矩阵，两个模型的存法不一样</h2>
+<div class="row">
+  <div class="card">
+    <h3>Flash 的 checkpoint<span class="tag blue">bf16</span></h3>
+    <div class="grid b"><span>0.31</span><span>-1.2</span><span>0.05</span><span>0.77</span><span>-0.4</span><span>0.09</span><span>1.6</span><span>-0.2</span></div>
+    <p>每个格子里直接就是真实数值，读进来就能用。</p>
+  </div>
+  <div class="card">
+    <h3>Pro 的 checkpoint<span class="tag" style="background:var(--purple)">FP8</span><span class="tag" style="background:var(--gold)">+ 缩放表</span></h3>
+    <div class="grid f"><span>1.25</span><span>-3</span><span>0.5</span><span>2.5</span><span>-1.5</span><span>0.75</span><span>3.5</span><span>-1</span></div>
+    <div class="grid f" style="grid-template-columns: repeat(1, 70px)"><span class="s">× 2<sup>-7</sup></span></div>
+    <p>像一个<b>压缩包</b>：存的是 FP8 小数，再加一张缩放表（每 128×128 的块共用一个系数）。<br>
+    <b>真实值 = FP8 值 × 系数</b>，例如 1.25 × 2<sup>-7</sup> = 0.009765625。</p>
+  </div>
+</div>
+<p class="small">缩放系数都是 2 的整数次幂，所以乘出来的结果放进 bf16 一位都不丢：<b>不管什么时候做这次乘法，得到的数完全相同</b>。这是后面“两种修法数值一样”的原因。</p>
+
+<h2><span class="num">3</span>加载模型 = 先开格子，再往格子里填东西</h2>
+<p>建模型时，代码会<b>先按事先写死的格式</b>给每个权重开好存储位置（下面叫“格子”），然后打开 checkpoint 文件，把里面的张量一个个放进对应的格子。<b>格子是什么类型，由代码决定，跟 GPU 能算什么没有关系。</b>格子和文件内容对不上，就会出问题。</p>
+<p class="legend">图例：<span class="item bf16">bf16 权重</span><span class="item fp8">FP8 权重</span><span class="item scale">缩放表</span> 是文件里的东西；虚线/实线方框是代码开的格子。</p>
+
+<div class="row">
+  <div class="card ok">
+    <h3>情况 A：Flash 文件 + bf16 格子<span class="tag ok">正常</span></h3>
+    <div class="flow"><span class="item bf16">bf16 权重</span><span class="arrow">→</span><span class="slot filled"><span class="lbl">bf16 格子</span>已填好</span></div>
+    <div class="verdict ok">✓ 正常工作</div>
+  </div>
+  <div class="card bad">
+    <h3>情况 B：Flash 文件 + FP8 格子<span class="tag gray">更早的 bug</span></h3>
+    <div class="flow"><span class="item bf16">bf16 权重</span><span class="arrow">→</span><span class="slot wrong"><span class="lbl">FP8 格子</span>类型不对</span></div>
+    <div class="flow"><span class="small">文件里没有缩放表</span><span class="arrow">→</span><span class="slot empty"><span class="lbl">缩放表格子</span>空着（全是 0）</span></div>
+    <div class="verdict bad">✗ 权重 × 0 = 0，输出乱码</div>
+    <p class="small">当时的修法：把 <code>wo_a</code> 的格子写死成“一律 bf16”。</p>
+  </div>
+</div>
+<div class="row">
+  <div class="card bad">
+    <h3>情况 C：Pro 文件 + bf16 格子<span class="tag bad">这次要修的 bug</span></h3>
+    <div class="flow"><span class="item fp8">FP8 权重</span><span class="arrow">→</span><span class="slot wrong"><span class="lbl">bf16 格子</span>类型不对</span></div>
+    <div class="flow"><span class="item scale">缩放表</span><span class="arrow">→</span><span class="slot empty"><span class="lbl">？</span>根本没有这个格子</span></div>
+    <div class="verdict bad">✗ 加载直接报错：<code>KeyError: wo_a.weight_scale_inv</code></div>
+    <p class="small">“一律 bf16”对 Flash 是对的，但 Pro 的文件里多了一张缩放表，没有地方放。</p>
+  </div>
+</div>
+
+<h2><span class="num">4</span>两份修复：本地和上游各修了一次</h2>
+<div class="row">
+  <div class="card">
+    <h3>本地的修法<span class="tag blue">你做 Pro 的 PP 实验时加的</span></h3>
+    <p class="small">文件：<code>vllm/models/deepseek_v4/quant_config.py</code>（在 M5 里程碑里）</p>
+    <ol class="steps">
+      <li>开格子之前，先看一眼 checkpoint 里 <code>wo_a</code> 存的是什么格式。</li>
+      <li>是 FP8，就开“FP8 格子 + 缩放表格子”，<b>原样存压缩包</b>。</li>
+      <li>第一次计算时把两者乘起来，得到 bf16，缓存起来以后一直用。</li>
+    </ol>
+    <div class="flow">
+      <span class="slot filled8"><span class="lbl">FP8 格子</span>已填</span>
+      <span class="slot filleds"><span class="lbl">缩放表格子</span>已填</span>
+      <span class="arrow">→ 计算时 →</span>
+      <span class="slot filled"><span class="lbl">bf16 缓存</span>乘好的结果</span>
+    </div>
+  </div>
+  <div class="card">
+    <h3>上游的修法<span class="tag blue">上游提交 510b30de17</span></h3>
+    <p class="small">文件：<code>vllm/models/deepseek_v4/nvidia/model.py</code></p>
+    <ol class="steps">
+      <li>照旧只开一个 bf16 格子。</li>
+      <li>加载时看到“FP8 权重 + 缩放表”，<b>当场乘起来</b>（在门口就解压）。</li>
+      <li>只把 bf16 结果放进格子，缩放表丢掉。</li>
+    </ol>
+    <div class="flow">
+      <span class="item fp8">FP8</span><span>×</span><span class="item scale">缩放表</span>
+      <span class="arrow">→ 加载时 →</span>
+      <span class="slot filled"><span class="lbl">bf16 格子</span>乘好的结果</span>
+    </div>
+  </div>
+</div>
+<div class="card ok"><b>✓ 两种修法单独使用都是对的。</b>我从 Pro 的 checkpoint 读出真实的 <code>wo_a</code>，在 H20 上按两种方式各算一遍，和手算的参考结果逐个数字比对：完全相同（见第 8 节）。</div>
+
+<h2><span class="num">5</span>H20 明明能算 FP8，本地修法为什么还要转成 bf16？</h2>
+<p>因为“硬件能算 FP8”不等于“每段代码都在用 FP8 算”。输出投影这一步，代码里有<b>两条路</b>，用一个开关选：</p>
+<div class="row">
+  <div class="road fp8">
+    <h3>FP8 路 <span class="switch">VLLM_DSV4_USE_DEEP_GEMM_O_PROJ=1</span></h3>
+    <p>用 DeepGEMM 的 FP8 矩阵乘，直接拿 <span class="item fp8">FP8 权重</span>+<span class="item scale">缩放表</span> 计算，激活也先量化成 FP8。</p>
+    <p><b>前提</b>：权重必须是 FP8，而且要有缩放表。</p>
+    <p>Flash 的 <code>wo_a</code> 是 bf16 → <b style="color:var(--bad)">走不了这条路</b>。</p>
+  </div>
+  <div class="road bf16">
+    <h3>bf16 路 <span class="switch">VLLM_DSV4_USE_DEEP_GEMM_O_PROJ=0</span></h3>
+    <p>普通的 bf16 矩阵乘。</p>
+    <p><b>前提</b>：权重是 <span class="item bf16">bf16</span>。</p>
+    <p>Flash、Pro 都能走（Pro 要先把 FP8 转成 bf16）。</p>
+  </div>
+</div>
+<div class="card warn">
+  <b>仓库现在的实际情况：</b>所有启动脚本都把这个开关设成了 <b>0</b>，包括 <code>run_unified_kv_pd_longbench.sh</code>、<code>run_nixl_pd.sh</code>、各种 profile 脚本、回归脚本，上游的 <code>run_pd_perf.sh</code> 也一样。原因是 Flash 只能走 bf16 路。<br>
+  你跑 Pro 时沿用了这些脚本，所以 Pro 也走 bf16 路，本地修法才需要在计算前把 FP8 转成 bf16。<br>
+  <b>这是“选了哪条路”，不是硬件不行。</b>
+</div>
+<div class="card gray" style="margin-top:14px">
+  <b>对比：FP4 才是真正的硬件限制。</b>Hopper（H20）没有 FP4 的 tensor core，MoE 专家的 MXFP4 权重只能交给 Marlin kernel，在 kernel 内部解压成 bf16 再算。FP8 不一样，硬件能算，现在没用上只是软件路径的选择。
+</div>
+
+<table>
+  <tr><th></th><th>走 bf16 路（现在用的）</th><th>走 FP8 路</th><th>显存（TP4，每张卡）</th></tr>
+  <tr><td><b>本地修法</b></td><td>✓ 正确，已验证</td><td>理论上可以：对 Pro 同时设 <code>VLLM_DSV4_USE_DEEP_GEMM_O_PROJ=1</code> 和 <code>VLLM_USE_DEEP_GEMM=1</code>。<b>但这个组合在仓库里从没跑过。</b></td><td>每层 FP8 16 MiB + bf16 缓存 32 MiB；61 层大约多 1 GiB</td></tr>
+  <tr><td><b>上游修法</b></td><td>✓ 正确，已验证</td><td>不可能：加载时已经转成 bf16，缩放表也丢了</td><td>每层 bf16 32 MiB</td></tr>
+</table>
+
+<h2><span class="num">6</span>真正的危险：两份修复都留下</h2>
+<p>两份修复改的是<b>不同的文件</b>，所以 git 合并时不会报任何冲突，会把两份都保留下来。可它们叠在一起，Pro 的情况是这样的：</p>
+<div class="danger">
+  <div class="flow">
+    <div class="box">① 本地代码：看到 checkpoint 是 FP8，开“FP8 格子 + 缩放表格子”</div>
+  </div>
+  <div class="flow">
+    <div class="box">② 上游代码：加载时把 <span class="item fp8">FP8</span>×<span class="item scale">缩放表</span> 当场乘成 <span class="item bf16">bf16</span>，缩放表被“用掉”</div>
+  </div>
+  <div class="flow">
+    <span class="item bf16">bf16 结果</span><span class="arrow">→ 硬塞进 →</span>
+    <span class="slot wrong"><span class="lbl">FP8 格子</span>被强行压回 FP8，没有配缩放</span>
+    <span class="slot empty"><span class="lbl">缩放表格子</span>从来没人填，保持初始值</span>
+  </div>
+  <div class="verdict bad">✗ 算出来的数全错，而且大概率不报错，模型只是悄悄输出垃圾。</div>
+  <p class="small">这一节是我根据代码推断的，合并后的代码还没有实际跑过。rebase 之后用完整 Pro 做一次准确性检查就能确认。</p>
+</div>
+
+<h2><span class="num">7</span>需要你做的决定：两份只能留一份</h2>
+<p>在 rebase 的 M5（PP 里程碑）那一步处理。</p>
+<div class="row">
+  <div class="card">
+    <h3>选项 A：保留上游的修法<span class="tag ok">我倾向这个</span></h3>
+    <p><b>做法</b>：去掉本地对 <code>quant_config.py</code> 的修改，同时删掉 M5 提交说明里提到 <code>wo_a</code> 的那一条。</p>
+    <p><b>好处</b>：Flash 和 Pro 用同一种格子；每张卡省大约 1 GiB；FP8 权重和缩放表配不上对时会直接报错。</p>
+    <p><b>代价</b>：Pro 以后没法走 FP8 路。</p>
+  </div>
+  <div class="card">
+    <h3>选项 B：保留本地的修法</h3>
+    <p><b>做法</b>：删掉上游 <code>model.py</code> 里加载时当场相乘的那段代码。</p>
+    <p><b>好处</b>：给 Pro 保留走 FP8 路的可能（decode 时读的权重字节减半，可能更快，需要实测）。</p>
+    <p><b>代价</b>：多占显存；FP8 路从没在这个仓库里验证过，要用的话得先测一遍准确性。</p>
+  </div>
+</div>
+
+<h2><span class="num">8</span>证据</h2>
+<p><b>逐元素比对</b>：在 H20 上读取 Pro checkpoint 第 0 层的 <code>wo_a</code>（16384×4096 FP8，128×32 的 E8M0 缩放表），取 TP4 中 rank 1 那一片，和手算的参考结果比较：</p>
+<table>
+  <tr><th>算法</th><th>结果</th></tr>
+  <tr><td>上游：加载时当场相乘</td><td>✓ 完全相同</td></tr>
+  <tr><td>本地：普通 FP8 kernel 的加载后处理，缩放表保持 E8M0，bf16 路</td><td>✓ 完全相同</td></tr>
+  <tr><td>本地：普通 FP8 kernel 的加载后处理，缩放表转成 fp32，bf16 路</td><td>✓ 完全相同</td></tr>
+  <tr><td>本地：开启 DeepGEMM 后的加载后处理（权重变 3D、缩放表重排），bf16 路</td><td>✓ 完全相同</td></tr>
+</table>
+<p><b>端到端</b>：完整 61 层 Pro 双机 PP2×TP4 的运行（M5b）用的就是本地修法，开关全部是 0。LongBench-v2 的 32 题子集上，原生严格口径 20/32（随机猜是 25%），回答文本连贯，Unified KV 与原生的正确率差在 2/32 以内。如果 <code>wo_a</code> 算错，输出会直接变成乱码。</p>
+
+</body>
+</html>

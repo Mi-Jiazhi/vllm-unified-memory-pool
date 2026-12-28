@@ -1,0 +1,41 @@
+--- vllm/v1/core/sched/scheduler.py.main_orig
++++ vllm/v1/core/sched/scheduler.py
+@@ -549,6 +549,14 @@
+                             self.running,
+                             key=lambda r: (r.priority, r.arrival_time),
+                         )
++                    else:
++                        preempted_req = self.running[-1]
++
++                    # A deferred free will not help with immediate allocation.
++                    if not self._request_blocks_can_be_freed(preempted_req):
++                        break
++
++                    if self.policy == SchedulingPolicy.PRIORITY:
+                         self.running.remove(preempted_req)
+                         if preempted_req in scheduled_running_reqs:
+                             preempted_req_id = preempted_req.request_id
+@@ -2125,15 +2133,18 @@
+     def set_pause_state(self, pause_state: PauseState) -> None:
+         self._pause_state = pause_state
+ 
++    def _request_blocks_can_be_freed(self, request: Request) -> bool:
++        # We must defer freeing blocks if an async kv connector may
++        # write to them immediately (not ordered with GPU stream).
++        return not self.defer_block_free or (
++            request.last_sched_seq <= self.processed_step_seq
++        )
++
+     def _free_request_blocks(self, request: Request):
+         """Free the request's KV blocks, deferring the return to the block
+         pool when an in-flight GPU step may still write them.
+         """
+-        if not self.defer_block_free or (
+-            # Last scheduled step already processed: no in-flight write remains
+-            # (always the case for a normal finish), so free now.
+-            request.last_sched_seq <= self.processed_step_seq
+-        ):
++        if self._request_blocks_can_be_freed(request):
+             self.kv_cache_manager.free(request)
+             return
+         blocks = self.kv_cache_manager.pop_blocks_for_free(request)

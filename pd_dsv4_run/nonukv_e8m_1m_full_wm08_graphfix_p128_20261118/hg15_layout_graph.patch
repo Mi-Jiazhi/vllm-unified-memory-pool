@@ -1,0 +1,91 @@
+--- a/vllm/compilation/layout_graph.py
++++ b/vllm/compilation/layout_graph.py
+@@ -14,6 +14,7 @@
+ import os
+ from collections import OrderedDict
+ from collections.abc import Callable
++from weakref import WeakSet
+ 
+ import torch
+ 
+@@ -46,7 +47,7 @@
+     parameters of the instantiated graph before every replay.
+     """
+ 
+-    _pool = None
++    _pools: dict[int, tuple[tuple[int, int], WeakSet[torch.cuda.CUDAGraph]]] = {}
+     # cuBLAS keeps a workspace per (handle, stream) for the life of the
+     # process, so every capture shares one stream per device.
+     _streams: dict[int, torch.cuda.Stream] = {}
+@@ -83,8 +84,6 @@
+                 self.graphs.move_to_end(key)
+             if graph is None:
+                 graph = self._capture(fn, key)
+-                if graph is None:
+-                    return
+             if before_replay is not None:
+                 before_replay(graph)
+             graph.replay()
+@@ -94,13 +93,15 @@
+             self.graphs.popitem(last=False)
+         fn()
+ 
+-    def _capture(
+-        self, fn: Callable[[], object], key: tuple
+-    ) -> torch.cuda.CUDAGraph | None:
++    def _capture(self, fn: Callable[[], object], key: tuple) -> torch.cuda.CUDAGraph:
+         cls = type(self)
+-        if cls._pool is None:
+-            cls._pool = torch.cuda.graph_pool_handle()
+         current = torch.cuda.current_stream()
++        pool_state = cls._pools.get(current.device_index)
++        # An opaque handle does not keep the allocator pool alive after eviction.
++        if pool_state is None or not pool_state[1]:
++            pool_state = (torch.cuda.graph_pool_handle(), WeakSet())
++            cls._pools[current.device_index] = pool_state
++        pool, pool_graphs = pool_state
+         stream = cls._streams.get(current.device_index)
+         if stream is None:
+             stream = cls._streams[current.device_index] = torch.cuda.Stream()
+@@ -115,24 +116,28 @@
+         drain_pending_writeback_submit()
+         try:
+             with torch.cuda.stream(stream):
+-                graph.capture_begin(pool=cls._pool, capture_error_mode="thread_local")
++                graph.capture_begin(pool=pool, capture_error_mode="thread_local")
+                 try:
+                     fn()
+-                finally:
++                except BaseException:
++                    try:
++                        graph.capture_end()
++                    except Exception:
++                        logger.exception(
++                            "Layout graph cleanup failed for %s", self.name
++                        )
++                    raise
++                else:
+                     graph.capture_end()
++            current.wait_stream(stream)
++            if self.keep_graphs:
++                graph.instantiate()
+         except Exception:
+-            logger.warning(
+-                "Layout graph capture failed for %s; keeping it eager.",
+-                self.name,
+-                exc_info=True,
+-            )
++            logger.exception("Layout graph capture failed for %s", self.name)
+             self.enabled = False
+             self.graphs.clear()
+-            current.wait_stream(stream)
+-            fn()
+-            return None
+-        current.wait_stream(stream)
+-        if self.keep_graphs:
+-            graph.instantiate()
++            # Failed capture may leave RNG state unusable even on an idle stream.
++            raise
++        pool_graphs.add(graph)
+         self.graphs[key] = graph
+         return graph

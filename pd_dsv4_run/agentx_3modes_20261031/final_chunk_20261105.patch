@@ -1,0 +1,189 @@
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index e18bb1567e..c8592133b6 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -346,6 +346,12 @@ class Scheduler(SchedulerInterface):
+             unified_kv_config.load_lookahead_min_free_blocks
+         )
+         self._post_dispatch_items = post_dispatch_items(unified_kv_config)
++        # A producer's handoff needs the warm top-k of its last prompt token,
++        # which the sparse indexer records for prefill rows only.
++        self._avoid_one_token_final_chunk = (
++            unified_kv_config.role == "producer"
++            and unified_kv_config.uses_partial_warm_policy
++        )
+         # Number of schedule() calls so far.
+         self._num_schedules = 0
+         # FIFO of (ready, due, work): work may run once the batch of schedule()
+@@ -677,6 +683,9 @@ class Scheduler(SchedulerInterface):
+                 - request.num_computed_tokens
+                 - self.num_sampled_tokens_per_step,
+             )
++            num_new_tokens = self._cap_before_one_token_final_chunk(
++                request, request.num_computed_tokens, num_new_tokens
++            )
+ 
+             # Schedule encoder inputs.
+             encoder_inputs_to_schedule = None
+@@ -713,6 +722,7 @@ class Scheduler(SchedulerInterface):
+                 # 3. The encoder cache is exhausted.
+                 # 4. Insufficient budget for a block-aligned chunk in hybrid
+                 #    models with mamba cache mode \"align\".
++                # 5. The chunk would leave a producer one prompt token.
+                 # NOTE(woosuk): Here, by doing `continue` instead of `break`,
+                 # we do not strictly follow the FCFS scheduling policy and
+                 # allow the lower-priority requests to be scheduled.
+@@ -1084,6 +1094,11 @@ class Scheduler(SchedulerInterface):
+ 
+                     num_new_tokens = min(num_new_tokens, token_budget)
+                     assert num_new_tokens > 0
++                    num_new_tokens = self._cap_before_one_token_final_chunk(
++                        request, num_computed_tokens, num_new_tokens
++                    )
++                    if num_new_tokens == 0:
++                        break
+ 
+                     # Schedule encoder inputs.
+                     if request.has_encoder_inputs:
+@@ -3471,6 +3486,24 @@ class Scheduler(SchedulerInterface):
+     def get_kv_connector(self) -> KVConnectorBase_V1 | None:
+         return self.connector
+ 
++    def _cap_before_one_token_final_chunk(
++        self, request: Request, num_computed_tokens: int, num_new_tokens: int
++    ) -> int:
++        """Shorten a producer prefill chunk that would leave one prompt token.
++
++        The sparse indexer takes a one-token chunk for a decode row and records
++        no warm top-k for it, which the handoff and C4A permutation need.
++        """
++        if (
++            not self._avoid_one_token_final_chunk
++            or num_computed_tokens + num_new_tokens != request.num_prompt_tokens - 1
++        ):
++            return num_new_tokens
++        params = request.kv_transfer_params
++        if not (params and params.get("do_remote_decode")):
++            return num_new_tokens
++        return num_new_tokens - 1
++
+     @staticmethod
+     def _runs_final_producer_chunk(request: Request, num_new_tokens: int) -> bool:
+         """Whether this step is the producer request's last forward here."""
+diff --git a/tests/v1/unified_kv/test_producer_final_chunk.py b/tests/v1/unified_kv/test_producer_final_chunk.py
+new file mode 100644
+index 0000000000..9e1218e75a
+--- /dev/null
++++ b/tests/v1/unified_kv/test_producer_final_chunk.py
+@@ -0,0 +1,111 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++"""A Unified KV producer never leaves a handoff request a one-token final
++prefill chunk: the sparse indexer takes such a chunk for a decode row and
++records no warm top-k for it, which the handoff and C4A permutation need."""
++
++from unittest.mock import Mock
++
++import pytest
++
++from tests.v1.kv_connector.unit.utils import (
++    create_request,
++    create_scheduler,
++    create_vllm_config,
++)
++from vllm.v1.core.sched.scheduler import Scheduler
++from vllm.v1.request import Request
++
++pytestmark = pytest.mark.cpu_test
++
++_BUDGET = 64
++_BLOCK = 16
++
++
++@pytest.fixture
++def producer_env(monkeypatch):
++    monkeypatch.setenv("UNIFIED_KV", "1")
++    monkeypatch.setenv("UNIFIED_KV_CONSERVE_POOL", "0")
++    monkeypatch.setenv("UNIFIED_KV_ROLE", "producer")
++    monkeypatch.setenv("UNIFIED_KV_WARM_POLICY", "score_topk")
++
++
++def _make_scheduler(async_scheduling: bool = True) -> Scheduler:
++    vllm_config = create_vllm_config(
++        max_num_batched_tokens=_BUDGET, block_size=_BLOCK, kv_role="kv_producer"
++    )
++    vllm_config.scheduler_config.async_scheduling = async_scheduling
++    scheduler = create_scheduler(vllm_config)
++    scheduler.connector = Mock()
++    scheduler.connector.get_num_new_matched_tokens.return_value = (0, False)
++    scheduler.connector.take_events.return_value = ()
++    return scheduler
++
++
++def _add(scheduler: Scheduler, num_tokens: int, handoff: bool = True) -> Request:
++    request = create_request(
++        num_tokens=num_tokens, block_size=_BLOCK, do_remote_decode=handoff
++    )
++    scheduler.add_request(request)
++    return request
++
++
++def _chunks(scheduler: Scheduler, request: Request, steps: int) -> list[int]:
++    return [
++        scheduler.schedule().num_scheduled_tokens.get(request.request_id, 0)
++        for _ in range(steps)
++    ]
++
++
++@pytest.mark.parametrize("async_scheduling", [True, False])
++def test_running_chunk_leaves_two_tokens(producer_env, async_scheduling):
++    scheduler = _make_scheduler(async_scheduling)
++    request = _add(scheduler, 2 * _BUDGET + 1)
++
++    assert _chunks(scheduler, request, 3) == [_BUDGET, _BUDGET - 1, 2]
++
++
++@pytest.mark.parametrize("async_scheduling", [True, False])
++def test_new_request_chunk_leaves_two_tokens(producer_env, async_scheduling):
++    scheduler = _make_scheduler(async_scheduling)
++    first = _add(scheduler, 40)
++    second = _add(scheduler, 25)
++
++    output = scheduler.schedule()
++
++    assert output.num_scheduled_tokens == {
++        first.request_id: 40,
++        second.request_id: 23,
++    }
++    assert _chunks(scheduler, second, 1) == [2]
++
++
++def test_last_budget_token_stays_unused(producer_env):
++    scheduler = _make_scheduler()
++    first = _add(scheduler, _BUDGET - 1)
++    second = _add(scheduler, 2)
++
++    output = scheduler.schedule()
++
++    assert output.num_scheduled_tokens == {first.request_id: _BUDGET - 1}
++    assert scheduler.waiting.peek_request() is second
++    assert _chunks(scheduler, second, 1) == [2]
++
++
++def test_request_without_handoff_keeps_its_chunks(producer_env):
++    scheduler = _make_scheduler()
++    request = _add(scheduler, 2 * _BUDGET + 1, handoff=False)
++
++    assert _chunks(scheduler, request, 3) == [_BUDGET, _BUDGET, 1]
++
++
++@pytest.mark.parametrize(
++    "name,value", [("UNIFIED_KV_WARM_POLICY", "all"), ("UNIFIED_KV", "0")]
++)
++def test_off_without_partial_warm_sets(producer_env, monkeypatch, name, value):
++    monkeypatch.setenv(name, value)
++    scheduler = _make_scheduler()
++    request = _add(scheduler, 2 * _BUDGET + 1)
++
++    assert _chunks(scheduler, request, 3) == [_BUDGET, _BUDGET, 1]

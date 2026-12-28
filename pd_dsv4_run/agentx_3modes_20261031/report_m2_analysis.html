@@ -1,0 +1,167 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<title>M2（原生 PP2×TP4 + MooncakeStore）AgentX p64 / p128 性能分析与 unified KV 的理论收益</title>
+<style>
+body{font:14px/1.65 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1180px;margin:24px auto;padding:0 20px;color:#1f2328}
+h1{font-size:22px} h2{font-size:18px;border-bottom:1px solid #d0d7de;padding-bottom:4px;margin-top:30px} h3{font-size:15px;margin-top:20px}
+table{border-collapse:collapse;margin:10px 0;font-size:13px} th,td{border:1px solid #d0d7de;padding:4px 9px;text-align:right}
+th{background:#f6f8fa} td:first-child{text-align:left}
+.box{background:#f6f8fa;border-left:4px solid #0969da;padding:8px 16px;margin:12px 0}
+.warn{background:#fff8c5;border-left:4px solid #d4a72c;padding:8px 16px;margin:12px 0}
+code{background:#f6f8fa;padding:1px 4px;border-radius:3px} .sub{color:#57606a}
+svg text{font-size:11px;fill:#57606a} .lbl{fill:#1f2328}
+</style></head><body>
+<h1>M2（原生 PP2×TP4 + MooncakeStore）AgentX p64 / p128 性能分析</h1>
+<p class="sub">DeepSeek V4 Pro（b5968e91）· 两台 8×H20-3e（28.12.25.81 + 28.12.131.87）· AgentX 256K，AIPerf 0.12.0 <code>inferencex-agentx-mvp</code>，seed 42，thinking=high，
+1800 s 发送窗口 + 600 s grace，每档全栈重启、store 清空 · Mooncake store 全局 600 GB · chunked prefill 8192 · 2026-10-31</p>
+
+<div class="box">
+<p><b>核心结论</b></p>
+<ul>
+<li><b>吞吐</b>：p64 输出 334.8 tok/s（发送窗口内估计 406.8），p128 383.2 tok/s（456.3），每卡 20.9 / 24.0 tok/s；TTFT 均值 11.8 s → 103.5 s，ITL 68.6 → 80.1 ms。p128 比 p64 只多 15%，代价几乎全部体现在 TTFT 上。</li>
+<li><b>p64 受 D 解码限制</b>：D 的 GPU 100%、平均 27.8 条在解码，但 KV 只用了 49%（峰值 67%）、0 抢占；P 的 GPU 77%、门外平均只排 2 条。吞吐 ≈ D 批大小 ÷ 单步时延 = 27.8 ÷ 68.6 ms = 405 tok/s，与窗口内实测 407 吻合。</li>
+<li><b>p128 受 P 限制</b>：P 的 GPU 95%、门外平均 40 条（TTFT 的 100 s 基本都是 P 排队）；D 的批升到 39.4、KV 平均 60%（峰值 98%），仍 0 抢占。</li>
+<li><b>unified KV（扩展 D 的有效显存）理论上不能提高 M2 在 p64 / p128 的吞吐，反而会降低</b>：
+① 两档的 D 都不是显存受限，多出来的 D 容量用不上；② 它把 D 的冷页放进 P 的显存，挤掉的正是 M2 赖以高复用的 P 本地前缀缓存（p64 命中 87%），而 p128 的瓶颈恰好在 P；③ D 每步多约 11 ms 的远端取数开销。
+它只在“D 显存长期打满、P 仍有余量”的区间才可能有正收益，按本文的解码模型外推，上限约 +15–20%（第 5 节）。</li>
+<li><b>提升 M2 的方向</b>：p64 降低 D 单步时延（D 是计算/带宽受限而非显存受限）；p128 增加 P 的 prefill 能力（更多 P 实例或 P 侧算子优化）。</li>
+</ul></div>
+
+<div class="warn">口径提示：本组数据来自修复后的代码树 <code>headrb1_fix</code>（调度器死锁修复）。M2 运行中安全阀从未触发、也没有出现过分配失败后跳过队首的情形，行为与原树相同；
+同一配置在原树上的结果为 327.6 / 377.8 tok/s，与本组相差 ≤ 2%，可视为重复性参考。单次运行，未做多次重复。</div>
+
+<h2>1 通用原理</h2>
+<ul>
+<li><b>闭环 agent 负载的吞吐 = min（prefill 供给速率，decode 产出速率）。</b>每条会话通道的下一轮要等上一轮完成；任一阶段饱和，多余的并发就会以排队形式堆在该阶段前面，吞吐不再随并发上升，TTFT 线性增加。</li>
+<li><b>解码是“权重/显存带宽受限”的批处理。</b>每一步都要读一遍全部权重，批越大，权重读取被摊薄，单步时延近似为“固定项 + 每请求增量 × 批大小”，单卡吞吐随批增大而上升、渐近饱和。
+所以只要能让解码批变大（有足够的并发、有足够的 KV），解码产出就能提高。</li>
+<li><b>KV 容量只决定“批大小的上界”。</b>当 KV 没有用满时，再扩展显存不会改变批大小；只有当 KV 长期打满（出现抢占、或新请求在门外等显存）时，扩展有效容量才会让批变大，从而提高产出。</li>
+<li><b>部分驻留 + 远端取数（unified KV）的账。</b>收益：解码端只常驻一部分页，等效容量变大。代价：冷页存放在 prefill 端显存，直到请求结束；每个解码步多一段远端读取与合并。
+这笔交易只有在“解码端被显存卡住、而 prefill 端显存与算力都有富余”时才划算。</li>
+</ul>
+
+<h2>2 部署映射</h2>
+<table><thead><tr><th>项</th><th>值</th></tr></thead><tbody>
+<tr><td>拓扑</td><td style="text-align:left">P、D 各 PP2×TP4（EP），对称分段：28.12.25.81 放两者的第 0 段（P 用 GPU0–3、D 用 GPU4–7），28.12.131.87 放第 1 段；P→D 交接走机内 NIXL，跨机只有 PP 激活</td></tr>
+<tr><td>P</td><td style="text-align:left"><code>MultiConnector[NixlConnector, MooncakeStoreConnector]</code>，GPU 前缀缓存开（retention 4096），eager，显存 0.92；每卡 KV 22.38 / 23.88 GiB，约 204 / 207 万 token</td></tr>
+<tr><td>D</td><td style="text-align:left">无前缀缓存，CUDA graph <code>FULL_AND_PIECEWISE</code>（上限 128），显存 0.90；每卡 KV 19.51 / 21.01 GiB，约 178 / 181 万 token</td></tr>
+<tr><td>共同</td><td style="text-align:left">fp8 KV，<code>max-num-seqs 128</code>，<code>max-num-batched-tokens 8192</code>，FP8 O 投影 + DeepGEMM linear，MoE Marlin（MXFP4），冻结树 <code>headrb1_fix</code></td></tr>
+<tr><td>store</td><td style="text-align:left">25.81 上 standalone pool owner，600 GB，RDMA；峰值占用 p64 141.9 GB、p128 235.5 GB，远未用满</td></tr>
+</tbody></table>
+<p>每卡权重 99.4–102.3 GiB（TP8 与 PP2×TP4 都是 1/8 个模型）。PP 按层切分，每卡只存一半层的 KV，所以同样约 20 GiB 的 KV 显存，PP2×TP4 的容量（约 200 万 token）是 TP8（约 99 / 85 万）的 2 倍。</p>
+
+<h2>3 主结果</h2>
+<table><thead><tr><th>档位</th><th>输出 tok/s（含 grace）</th><th>窗口内估计</th><th>每卡 tok/s</th><th>请求/s</th><th>完成 / 取消 / 错误</th><th>TTFT 均值 / p50 / p90（s）</th><th>ITL 均值 / p90（ms）</th><th>请求时延均值（s）</th><th>warmup</th></tr></thead><tbody>
+<tr><td>p64</td><td>334.8</td><td>406.8</td><td>20.9</td><td>0.324</td><td>781 / 1 / 0</td><td>11.8 / 8.1 / 25.0</td><td>68.6 / 76.6</td><td>80.2</td><td>37 min</td></tr>
+<tr><td>p128</td><td>383.2</td><td>456.3</td><td>24.0</td><td>0.393</td><td>948 / 4 / 0</td><td>103.5 / 101.5 / 160.9</td><td>80.1 / 90.8</td><td>180.7</td><td>65 min</td></tr>
+</tbody></table>
+<p>输入均值 98.6K / 84.4K token（p90 约 176K），输出均值 1,033 / 974 token。每卡吞吐按 16 张卡计。</p>
+<p><b>与 10-26 报告的参照</b>（不同代码栈与连接器，只作量级参考）：其 PP2 配比（P TP8 + D PP2×TP8，24 卡）p64 / p128 为 411.4 / 496.6 tok/s、每卡 17.1 / 20.7；本组 M2 用 16 卡，每卡 20.9 / 24.0。</p>
+
+<h2>4 瓶颈分析</h2>
+<h3>4.1 发送窗口内的两端状态</h3>
+<table><thead><tr><th>指标（窗口均值）</th><th>p64 · P</th><th>p64 · D</th><th>p128 · P</th><th>p128 · D</th></tr></thead><tbody>
+<tr><td>运行中请求</td><td>1.4</td><td>27.8（p90 35，max 40）</td><td>2.5</td><td>39.4（p90 52，max 64）</td></tr>
+<tr><td>门外排队（未准入）</td><td>2.0（p90 7）</td><td>0</td><td><b>40.4</b>（p90 61，max 80）</td><td>0</td></tr>
+<tr><td>等外部 KV（store 加载 / 交接）</td><td>0.2</td><td>0.06</td><td>6.1（max 41）</td><td>0.08</td></tr>
+<tr><td>KV 占用 均值 / p90 / 峰值</td><td>10% / 18% / 32%</td><td><b>49% / 59% / 67%</b></td><td>23% / 36% / 60%</td><td><b>60% / 80% / 98%</b></td></tr>
+<tr><td>GPU 利用率</td><td>77%</td><td><b>100%</b></td><td><b>95%</b></td><td><b>100%</b></td></tr>
+<tr><td>抢占</td><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+<tr><td>客户端在途请求</td><td colspan="2">32.6（max 45）</td><td colspan="2">88.0（max 114）</td></tr>
+</tbody></table>
+
+<h3>4.2 P 的前缀复用</h3>
+<table><thead><tr><th>档位</th><th>GPU 前缀命中</th><th>store 命中</th><th>新计算</th><th>新计算 tok/s</th><th>处理 prompt tok/s</th><th>store 读（窗口）</th><th>store 写（窗口）</th></tr></thead><tbody>
+<tr><td>p64</td><td><b>87.1%</b></td><td>7.4%</td><td>5.5%</td><td>2,370</td><td>42.8K</td><td>130 GB（520 次）</td><td>62 GB</td></tr>
+<tr><td>p128</td><td>30.9%</td><td><b>61.3%</b></td><td>7.8%</td><td>3,339</td><td>42.7K</td><td>1,083 GB（4,912 次）</td><td>79 GB</td></tr>
+</tbody></table>
+<p>P 的 KV 池约 200 万 token：p64 时 30 多条会话的前缀工作集基本装得下，绝大部分复用直接命中本地；p128 时工作集超过本地容量，复用转向 store（读取量 8 倍），新计算比例也从 5.5% 升到 7.8%。
+两档 P 每秒处理的 prompt token 相同（约 4.3 万），差别在于 p128 的 P 把时间更多花在 store 加载与更多的新计算上，GPU 从 77% 升到 95%，再加一倍并发也处理不过来——请求只能在门外排队。</p>
+
+<h3>4.3 分时段（每 5 分钟）</h3>
+<table><thead><tr><th>档位</th><th>分钟</th><th>新请求</th><th>TTFT（s）</th><th>P 运行 / 排队</th><th>P GPU</th><th>D 运行</th><th>D KV 均值 / 峰值</th><th>客户端在途</th></tr></thead><tbody>
+<tr><td>p64</td><td>0–5</td><td>125</td><td>20.2</td><td>1.7 / 4.1</td><td>79%</td><td>18.5</td><td>34% / 52%</td><td>26.4</td></tr>
+<tr><td>p64</td><td>5–10</td><td>126</td><td>13.4</td><td>1.5 / 1.8</td><td>87%</td><td>25.8</td><td>47% / 57%</td><td>31.1</td></tr>
+<tr><td>p64</td><td>10–15</td><td>119</td><td>14.9</td><td>1.6 / 3.3</td><td>85%</td><td>31.3</td><td>53% / 67%</td><td>37.7</td></tr>
+<tr><td>p64</td><td>15–20</td><td>144</td><td>11.4</td><td>1.7 / 1.7</td><td>81%</td><td>32.3</td><td>55% / 64%</td><td>37.8</td></tr>
+<tr><td>p64</td><td>20–25</td><td>167</td><td>6.4</td><td>1.2 / 0.7</td><td>72%</td><td>29.8</td><td>53% / 63%</td><td>33.2</td></tr>
+<tr><td>p64</td><td>25–30</td><td>100</td><td>5.4</td><td>0.7 / 0.3</td><td>58%</td><td>28.8</td><td>54% / 62%</td><td>29.7</td></tr>
+<tr><td>p128</td><td>0–5</td><td>170</td><td>94.2</td><td>2.2 / 38.6</td><td>97%</td><td>16.3</td><td>28% / 46%</td><td>61.6</td></tr>
+<tr><td>p128</td><td>5–10</td><td>178</td><td>49.5</td><td>2.9 / 18.9</td><td>96%</td><td>48.8</td><td>78% / <b>98%</b></td><td>74.0</td></tr>
+<tr><td>p128</td><td>10–15</td><td>146</td><td>85.3</td><td>2.6 / 36.1</td><td>95%</td><td>44.1</td><td>66% / 79%</td><td>85.8</td></tr>
+<tr><td>p128</td><td>15–20</td><td>163</td><td>143.0</td><td>2.4 / 53.5</td><td>95%</td><td>41.4</td><td>60% / 81%</td><td>101.0</td></tr>
+<tr><td>p128</td><td>20–25</td><td>126</td><td>135.5</td><td>2.2 / 50.8</td><td>96%</td><td>42.3</td><td>61% / 74%</td><td>101.4</td></tr>
+<tr><td>p128</td><td>25–30</td><td>165</td><td>123.9</td><td>2.6 / 44.5</td><td>95%</td><td>43.8</td><td>66% / 86%</td><td>104.0</td></tr>
+</tbody></table>
+<p>p64 全程 D 满载、P 有余量（GPU 58–87%），门外排队极少。p128 全程 P 满载（95–97%）、门外稳定排 40–54 条；D 的 KV 只在 5–10 分钟那一格接近打满（峰值 98%，同期 D 批 48.8），其余时段在 60–66%，始终没有抢占或在 D 门外等显存。</p>
+
+<h2>5 D 的解码能力模型</h2>
+<p>用两档实测（批 27.8 → ITL 68.6 ms；批 39.4 → 80.1 ms）拟合单步时延：<b>step(b) ≈ 41.3 ms + 0.985 ms × b</b>，
+对应解码产出 b ÷ step(b)：b = 27.8 时 405 tok/s、39.4 时 492 tok/s，与两档的发送窗口内实测（407 / 456）一致；渐近上限约 1,000 tok/s。
+D 每个解码请求平均占 1.5–1.8% 的 KV，<b>约 57–66 条同时解码时 KV 才会打满</b>，对应产出约 600 tok/s。
+两点拟合只是一阶近似（上下文长度分布也会影响单步时延），外推到 60 以上的批量仅用于估量级。</p>
+<svg viewBox="0 0 560 300" style="width:620px;border:1px solid #eaeef2">
+<line x1="56" y1="264" x2="544" y2="264" stroke="#8c959f"/><line x1="56" y1="16" x2="56" y2="264" stroke="#8c959f"/>
+<g stroke="#eaeef2"><line x1="56" y1="208.9" x2="544" y2="208.9"/><line x1="56" y1="153.8" x2="544" y2="153.8"/><line x1="56" y1="98.7" x2="544" y2="98.7"/><line x1="56" y1="43.6" x2="544" y2="43.6"/></g>
+<text x="50" y="268" text-anchor="end">0</text><text x="50" y="213" text-anchor="end">200</text><text x="50" y="158" text-anchor="end">400</text><text x="50" y="103" text-anchor="end">600</text><text x="50" y="48" text-anchor="end">800</text>
+<text x="56" y="280" text-anchor="middle">0</text><text x="160.6" y="280" text-anchor="middle">30</text><text x="265.1" y="280" text-anchor="middle">60</text><text x="369.7" y="280" text-anchor="middle">90</text><text x="474.3" y="280" text-anchor="middle">120</text>
+<text x="300" y="296" text-anchor="middle">D 解码批大小（同时解码的请求数）</text><text x="14" y="140" transform="rotate(-90 14 140)" text-anchor="middle">D 产出 tok/s</text>
+<rect x="265.1" y="16" width="20.9" height="248" fill="#fff1e5"/><text x="275" y="30" text-anchor="middle" class="lbl">KV 满</text>
+<polyline fill="none" stroke="#59a14f" stroke-width="2" points="73.4,234.2 90.9,210.1 108.3,190.2 125.7,173.6 143.1,159.4 160.6,147.2 178.0,136.6 195.4,127.3 212.9,119.1 230.3,111.8 247.7,105.2 265.1,99.2 282.6,93.8 300.0,88.9 317.4,84.5 334.9,80.3 352.3,76.6 369.7,73.1 387.1,69.8 404.6,66.8 422.0,64.0 439.4,61.3 456.9,58.9 474.3,56.6 491.7,54.4 509.1,52.4 526.6,50.4 544.0,48.6"/>
+<polyline fill="none" stroke="#e15759" stroke-width="2" stroke-dasharray="5 4" points="73.4,240.1 90.9,219.9 108.3,202.7 125.7,187.8 143.1,174.9 160.6,163.4 178.0,153.3 195.4,144.3 212.9,136.1 230.3,128.8 247.7,122.1 265.1,116.0 282.6,110.5 300.0,105.4 317.4,100.6 334.9,96.3 352.3,92.2 369.7,88.5 387.1,85.0 404.6,81.7 422.0,78.6 439.4,75.7 456.9,73.0 474.3,70.4 491.7,68.0 509.1,65.7 526.6,63.6 544.0,61.5"/>
+<circle cx="152.8" cy="152.5" r="4.5" fill="#59a14f"/><text x="160" y="166" class="lbl">M2 p64：27.8 条 / 405</text>
+<circle cx="193.5" cy="128.3" r="4.5" fill="#59a14f"/><text x="200" y="124" class="lbl">M2 p128：39.4 条 / 492</text>
+<circle cx="95.0" cy="215.6" r="4" fill="#e15759"/><circle cx="106.2" cy="206.9" r="4" fill="#e15759"/><text x="112" y="230" class="lbl">M3 p64 / p128（实测）</text>
+<text x="380" y="50" class="lbl" fill="#59a14f">— 原生 D：41.3 + 0.985·b ms</text>
+<text x="380" y="66" class="lbl">- - 叠加 unified KV 每步 +11 ms</text>
+</svg>
+<p><b>unified KV 给 D 每步加的开销。</b>M3（同拓扑、开 unified KV）的 D 在批 11.2 / 14.4 时 ITL 为 63.7 / 69.5 ms，而上面的原生模型在同样批量下只有 52.3 / 55.4 ms：
+每步多出约 11–14 ms，这是逐步的缺页检测、远端拉取和两路注意力合并。叠加 +11 ms 后的曲线（虚线）与 M3 的实测吞吐（176 / 207 tok/s）基本吻合。</p>
+
+<h2>6 unified KV 能否提高 M2 的吞吐</h2>
+<h3>6.1 前提检查：M2 的 D 是否被显存卡住</h3>
+<p>不是。p64 时 D 的 KV 平均 49%、峰值 67%；p128 平均 60%、只有一个 5 分钟格峰值到 98%；两档都 0 抢占、D 门外 0 排队。D 的批大小由“到达 D 的并发”决定，而不是由显存决定：
+p64 是工作负载本身的有效并发（客户端在途约 33 条，其中约 28 条在解码），p128 是 P 的供给速度（约 40 条请求卡在 P 门外）。扩大 D 的有效容量，这两档的 D 批都不会变大，产出也就不会变。</p>
+
+<h3>6.2 成本落在哪里</h3>
+<table><thead><tr><th>对比（同拓扑、同 16 卡）</th><th>M2 原生 p64</th><th>M3 unified KV p64</th><th>M2 原生 p128</th><th>M3 unified KV p128</th></tr></thead><tbody>
+<tr><td>输出 tok/s（窗口内估计）</td><td>334.8（406.8）</td><td>154.9（181.8）</td><td>383.2（456.3）</td><td>178.3（192.7）</td></tr>
+<tr><td>P KV 占用均值</td><td>10%</td><td>82%</td><td>23%</td><td>82%</td></tr>
+<tr><td>P GPU 前缀命中 / store 命中 / 新计算</td><td>87% / 7% / 5.5%</td><td>2% / 73% / 25.6%</td><td>31% / 61% / 7.8%</td><td>1% / 71% / 28.0%</td></tr>
+<tr><td>P 处理 prompt tok/s</td><td>42.8K</td><td>20.2K</td><td>42.7K</td><td>20.5K</td></tr>
+<tr><td>P GPU / P 门外排队</td><td>77% / 2.0</td><td>100% / 17.4</td><td>95% / 40.4</td><td>100% / 72.8</td></tr>
+<tr><td>D 运行 / KV / GPU</td><td>27.8 / 49% / 100%</td><td>11.2 / 31% / 75%</td><td>39.4 / 60% / 100%</td><td>14.4 / 35% / 75%</td></tr>
+<tr><td>ITL 均值</td><td>68.6 ms</td><td>63.7 ms</td><td>80.1 ms</td><td>69.5 ms</td></tr>
+</tbody></table>
+<p class="sub">M3 数据来自 10-31 的首轮正式运行（原树 <code>headrb1</code>，同拓扑同参数），M3 在修复树上的重跑已被停止，未计入。</p>
+<ul>
+<li><b>P 的“空闲”显存并不空闲。</b>M2 的 P 只有 10–23% 的 KV 在被运行中的请求占用，其余都在充当前缀缓存，p64 的 87% 本地命中就来自这里。unified KV 把 D 的冷页放进 P 的显存后，P 的 KV 占用升到 82%，本地前缀命中降到 1–2%，新计算比例升到约 26–28%，是 M2 的 3.6–4.7 倍。</li>
+<li><b>成本落在已经满载的一端。</b>p128 时 M2 已经是 P 受限（GPU 95%），unified KV 让每个请求在 P 上的工作量翻了约 2 倍，P 每秒能处理的 prompt token 从 4.3 万降到 2 万，整体吞吐随之减半。p64 时 P 原本有余量，但重算量增加 4 倍后 P 也被推到 100%，工作点从“D 受限”转成“P 受限”。</li>
+<li><b>D 本身也变慢。</b>每步多约 11 ms，在 11–40 条的批量下 D 的产出比原生低 12–18%。</li>
+</ul>
+
+<h3>6.3 什么情况下才可能有正收益</h3>
+<p>需要同时满足：① D 的 KV 长期打满（持续 &gt; 90%、出现抢占或 D 门外排队），即 D 的批被显存而不是并发限制；② P 有足够余量供应更多解码并发；③ unified KV 的冷页不挤占 P 的前缀缓存（例如冷页放到独立的显存池或主机内存）。
+在 M2 的硬件上，这对应比 p128 更高的解码并发（约 60 条以上同时解码）且配更多 P 的场景。按第 5 节模型估上限：原生 D 在 KV 打满时（约 60 条）产出约 600 tok/s；
+若 unified KV 让 D 的批翻倍到约 120 条，扣掉每步 +11 ms，产出约 700 tok/s，即 <b>+15–20%</b>。这是乐观上界：它假设 P 能供得上两倍的解码并发，并且 P 侧没有付出重算代价；
+而实测中 P 侧的代价（吞吐减半）远大于这部分收益。</p>
+
+<h3>6.4 结论</h3>
+<div class="box"><p>对 M2 这套“PP2×TP4 对称分段 + 600 GB store”的部署，在 AgentX p64 和 p128 下，<b>用 unified KV 扩展 D 的有效显存，理论上不能提高吞吐</b>：D 不是显存受限，扩展的容量用不上；
+而它的代价（P 显存被冷页占用 → 前缀缓存失效 → 重算翻倍，以及 D 每步 +11 ms）恰好压在 p128 已经饱和的 P 上。实测的 M3 与这一推断一致：吞吐约为 M2 的一半。</p>
+<p>若要提升 M2：p64 应降低 D 的单步时延或增加解码算力（例如投机解码、给 D 更多卡）；p128 应增加 P 的 prefill 能力（更多 P 实例，或 P 侧算子优化，runbook §8.10 的 prefill 按 token 切分在单机 P 上测得新计算速率 +59%）。
+unified KV 更适合“D 显存紧、P 有富余”的配比，例如 TP8 的 D（容量只有 PP2 的一半）或更长的上下文，并且需要先解决冷页挤占 P 前缀缓存的问题。</p></div>
+
+<h2>7 局限</h2>
+<ul>
+<li>每档单次运行；解码模型只用两个工作点拟合，外推到 60 条以上的批量只能估量级。</li>
+<li>GPU 利用率是 nvidia-smi 的“有 kernel 在跑的时间占比”，100% 不等于算力饱和；D 受限的判断依据是 D 批 ÷ 单步时延与实测吞吐吻合、且 P 有余量、门外不排队。</li>
+<li>M3 对照数据来自原树 <code>headrb1</code> 的首轮运行；修复树上的 M3 重跑未完成，P 端死锁修复对 M3 的影响尚未量化（M3 首轮未出现死锁，但有 11 / 18 次抢占）。</li>
+</ul>
+
+<h2>8 数据来源</h2>
+<ul>
+<li>M2：<code>28.12.25.81:/dockerdata/ukv3m/agentx_repro/runs3m/fix_bing_pp2_1031_1900/</code>（<code>summary.json</code>、<code>store_report.json</code>、各档日志与 1 Hz 采样）；原树重复：<code>formal_bing_pp2_1031_0627/</code>。</li>
+<li>M3：<code>28.12.25.181:/dockerdata/agentx_repro/runs3m/formal_jia_ukv_1031_0627/</code>；三模式总报告：<code>pd_dsv4_run/agentx_3modes_20261031/report_agentx_3modes.html</code>。</li>
+<li>参照：<code>report_agentx_pd_store_pro_layouts_xnode.html</code>（10-26，evalscope 栈）。</li>
+</ul>
+</body></html>

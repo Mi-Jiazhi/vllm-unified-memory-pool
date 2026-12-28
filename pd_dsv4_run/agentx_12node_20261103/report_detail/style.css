@@ -1,0 +1,54 @@
+
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+         background: #f6f7f9; color: #22262e; line-height: 1.55; }
+  header { background: #1f2532; color: #eef1f6; padding: 28px 32px 20px; }
+  header h1 { margin: 0 0 6px; font-size: 21px; font-weight: 650; }
+  header .sub { color: #aab4c5; font-size: 13px; }
+  main { max-width: 1280px; margin: 0 auto; padding: 24px 28px 48px; }
+  .callout { background: #fff8e6; border: 1px solid #eadfae; border-radius: 10px; padding: 12px 16px;
+             font-size: 13px; margin: 0 0 18px; }
+  .callout b { color: #8a6d1a; }
+  .callout .pill { display: inline-block; background: #f3e8bd; border-radius: 999px; padding: 0 10px; margin-right: 8px; font-weight: 600; }
+  h2 { font-size: 17px; margin: 26px 0 4px; }
+  h2 small { color: #7a828e; font-weight: 400; font-size: 12.5px; margin-left: 10px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(470px, 1fr)); gap: 18px; }
+  .card { background: #fff; border: 1px solid #e4e7ec; border-radius: 12px; padding: 14px 16px 8px;
+          box-shadow: 0 1px 2px rgba(16,24,40,.04); }
+  .card h3 { margin: 0 0 2px; font-size: 14.5px; }
+  .card .unit { color: #7a828e; font-size: 12px; margin-bottom: 8px; }
+  .card svg { width: 100%; height: auto; display: block; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; margin: 2px 0 6px; }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .legend i { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+  .legend i.line { border-radius: 50%; height: 9px; width: 9px; }
+  table { border-collapse: collapse; width: 100%; font-size: 12.8px; background: #fff; }
+  th, td { border: 1px solid #e4e7ec; padding: 5px 9px; text-align: right; white-space: nowrap; }
+  th { background: #f0f2f6; font-weight: 600; }
+  td:first-child, th:first-child { text-align: left; }
+  tbody tr:hover { background: #f7f9ff; }
+  .best { font-weight: 700; color: #1c7c3c; }
+  .warn { color: #b3541e; }
+  footer { color: #8a919d; font-size: 12px; padding: 8px 0 24px; }
+  .notes li { font-size: 13px; margin: 4px 0; }
+/* ===== 瓶颈分析 section ===== */
+#bn .bn-note { background: #eef4fb; border-left: 4px solid #1f77b4; padding: 10px 14px; font-size: 13px; border-radius: 0 8px 8px 0; margin-bottom: 14px; }
+#bn .bn-note b.tag { padding: 1px 8px; border-radius: 999px; color: #fff; font-size: 12px; margin: 0 2px; }
+#bn .bn-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0; }
+#bn select, #bn button { font: inherit; font-size: 13px; padding: 4px 10px; border: 1px solid #c9cfd9; border-radius: 8px; background: #fff; cursor: pointer; }
+#bn button:hover, #bn select:hover { border-color: #4e79a7; }
+#bn button:active { transform: translateY(1px); }
+#bn .bn-stats { font-size: 13px; color: #444; margin: 2px 0 8px; }
+#bn .bn-stats b { padding: 1px 8px; border-radius: 999px; color: #fff; font-size: 12px; }
+#bn .bn-wrap { position: relative; background: #fff; border: 1px solid #e4e7ec; border-radius: 12px; padding: 10px 12px 6px; }
+#bn .bn-tip { position: absolute; pointer-events: none; background: rgba(28,32,40,.94); color: #fff; font-size: 12px; line-height: 1.5; padding: 7px 10px; border-radius: 8px; display: none; z-index: 5; max-width: 260px; }
+#bn .bn-tip i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
+#bn .bn-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; margin: 4px 0 6px; }
+#bn .bn-legend span { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; padding: 1px 4px; border-radius: 6px; }
+#bn .bn-legend span.off { opacity: .35; text-decoration: line-through; }
+#bn .bn-legend i { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+#bn table.bn-sum td, #bn table.bn-sum th { font-size: 12px; padding: 3px 8px; }
+#bn table.bn-sum tbody tr { cursor: pointer; }
+#bn table.bn-sum tbody tr.sel { outline: 2px solid #4e79a7; outline-offset: -2px; }
+#bn .bn-hint { color: #8a919d; font-size: 12px; margin: 6px 0 0; }

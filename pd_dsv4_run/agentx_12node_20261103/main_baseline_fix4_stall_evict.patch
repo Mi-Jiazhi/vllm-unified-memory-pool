@@ -1,0 +1,118 @@
+--- vllm/v1/core/sched/scheduler.py.fix3
++++ vllm/v1/core/sched/scheduler.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
++import os
+ import time
+ from collections import defaultdict, deque
+ from collections.abc import Iterable
+@@ -64,6 +65,10 @@
+ 
+ logger = init_logger(__name__)
+ 
++# Seconds with nothing running before a loaded waiting request's KV is freed
++# (0 disables).
++_STALL_EVICT_S = float(os.environ.get("VLLM_SCHED_STALL_EVICT_S", "10"))
++
+ 
+ class Scheduler(SchedulerInterface):
+     def __init__(
+@@ -334,6 +339,7 @@
+         # In-flight requests still prefilling (prefill chunks + in-progress
+         # async KV loads). Their remaining-block reservation gates async loads.
+         self._inflight_prefills: set[Request] = set()
++        self._stalled_since: float | None = None
+ 
+     def _mamba_block_aligned_split(
+         self,
+@@ -931,6 +937,13 @@
+                     # manager
+                     if request.has_encoder_inputs:
+                         self.encoder_cache_manager.free(request)
++                    if request.num_computed_tokens > 0:
++                        # It already holds the KV of its loaded prefix. Stopping
++                        # here would also strand the loaded requests queued
++                        # behind it, whose blocks nothing else can reclaim.
++                        request_queue.pop_request()
++                        step_skipped_waiting.prepend_request(request)
++                        continue
+                     break
+ 
+                 # KVTransfer: the connector uses this info to determine
+@@ -1029,6 +1042,11 @@
+             if not defer_prefills:
+                 self.prefill_capacity_bound = bool(self.waiting)
+ 
++        if not num_scheduled_tokens and not self.running:
++            self._maybe_evict_stalled_loaded_request()
++        else:
++            self._stalled_since = None
++
+         # Check if the scheduling constraints are satisfied.
+         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
+         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
+@@ -1147,6 +1165,62 @@
+     ) -> KVConnectorMetadata:
+         return connector.build_connector_meta(scheduler_output)
+ 
++    def _maybe_evict_stalled_loaded_request(self) -> Request | None:
++        """Free the KV of one waiting request whose external load is done.
++
++        Async loads allocate their whole prefix up front and such requests are
++        not running, so preemption never reclaims them. When they hold the KV
++        that every waiting request needs, nothing runs and nothing frees it;
++        after a stall of _STALL_EVICT_S this frees the largest holder, which
++        looks its prefix up again when rescheduled.
++        """
++        if _STALL_EVICT_S <= 0:
++            return None
++        candidates = [
++            request
++            for request in itertools.chain(self.skipped_waiting, self.waiting)
++            if (
++                request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
++                and request.num_computed_tokens > 0
++            )
++            or (
++                request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
++                and request.request_id in self.finished_recving_kv_req_ids
++            )
++        ]
++        now = time.monotonic()
++        if not candidates:
++            self._stalled_since = None
++            return None
++        if self._stalled_since is None:
++            self._stalled_since = now
++            return None
++        if now - self._stalled_since < _STALL_EVICT_S:
++            return None
++        victim = max(candidates, key=lambda request: request.num_computed_tokens)
++        if victim.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
++            self.finished_recving_kv_req_ids.discard(victim.request_id)
++            self.failed_recving_kv_req_ids.discard(victim.request_id)
++        self._free_request_blocks(victim)
++        self.encoder_cache_manager.free(victim)
++        self._inflight_prefills.discard(victim)
++        logger.warning(
++            "Scheduler stalled for %.0f s with nothing running; freeing the KV of "
++            "loaded waiting request %s (%d computed tokens, %d candidates)",
++            now - self._stalled_since,
++            victim.request_id,
++            victim.num_computed_tokens,
++            len(candidates),
++        )
++        victim.num_computed_tokens = 0
++        self._stalled_since = None
++        if not victim.num_preemptions:
++            # Never ran on the workers: reschedule it as a new request.
++            victim.status = RequestStatus.WAITING
++            return None
++        victim.status = RequestStatus.PREEMPTED
++        return victim
++
+     def _preempt_request(self, request: Request, timestamp: float) -> None:
+         """Preempt a request and put it back to the waiting queue.
+ 

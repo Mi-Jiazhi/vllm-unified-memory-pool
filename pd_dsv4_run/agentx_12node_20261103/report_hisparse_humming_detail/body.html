@@ -1,0 +1,434 @@
+<header>
+  <h1>AgentX 256K 压测实验报告 · DeepSeek V4 Pro（b5968e91）· 8 节点 64 卡 · PR #53592（P Humming MoE + NIXL / HiSparse）· burst 起步 p128–p384</h1>
+  <div class="sub">PR·TP8 4P4D NIXL（关 / 开 HiSparse × p128, p256）· PR·TP8 5P3D NIXL（关 / 开 HiSparse × p128, p256, p320, p384）· 协议对照 PR·TP8 4P4D Mooncake（p256），共 13 档 ·
+    P 默认 Humming MoE（<code>HummingGroupedExperts</code>，chunk 8192，retention 2048），D 为 Humming W4A8（indexed GEMM，chunk 2048，<code>FULL_DECODE_ONLY</code>），P、D 均开 MTP k=2 ·
+    vLLM PR #53592（head <code>e75ab15c</code>，基线上游 main <code>d3a3230931</code>）+ 本地补丁 <code>hisparse_nixl_pd_fix.patch</code>（11 个文件）·
+    AIPerf <code>--burst-phase-starts</code> · 2700 s 发送窗口 + 600 s grace，<b>只统计第 15–45 分钟</b> · Mooncake store 1.8 TB · 组 S（26.15 等 8 台 H20-3e）· 2026-11-09 – 11-11</div>
+</header>
+<main>
+  <nav class="toc">目录：
+    <a href="#concl">核心结论</a><a href="#hotbuf">GPU Hot Buffer 与 Miss Rate</a><a href="#burst64">实验与结果</a><a href="#step">D 单轮验证耗时</a>
+    <a href="#design">实验设计与原理</a><a href="#env">环境与配置</a><a href="#smoke">冒烟</a>
+    <a href="#trend">趋势图</a><a href="#decomp">窗口合计与分解</a><a href="#bn">瓶颈分析</a><a href="#hstl">HiSparse 30 s 演化</a>
+    <a href="#answers">问题的回答</a><a href="#repro">复现步骤与测试脚本</a><a href="#detail">逐实例明细</a><a href="#summary">汇总表</a><a href="#caveat">口径与偏差</a>
+  </nav>
+
+  <div class="callout">
+    <b>口径提示（本文档仅含以 Humming MoE 为 Prefill 后端的 PR 树实验，不含 P-Marlin 与原生 cc1d020 轮）</b><br>
+    <span class="pill">负载点</span>AIPerf <code>--burst-phase-starts</code> 把每条 lane 的首请求放到 0 时刻，全部 lane 同时活跃、同步起跑（2700 s 窗口 + 600 s grace，seed 42，thinking=high）。
+    前 15 分钟是同步起跑造成的积压消化，所有窗口指标、5 分钟分时段、瓶颈时间线与 HiSparse 计数都<b>只统计第 15–45 分钟</b>（<code>--skip-seconds 900</code>，1800 s 统计段）。<br>
+    <span class="pill">交接协议</span>12 档 NIXL 档走 <code>NixlConnector</code> 拉取（代理先发 P、P 返回后再发 D，<b>D 不为还在 P 排队的请求预留 KV</b>）；另附 1 档同树 p256 的 <code>MooncakeConnector</code> 推送对照（P 仍为 Humming MoE，关闭可扩展 KV cache）。<br>
+    <span class="pill">Hot Buffer 与 Miss Rate</span>D 的 <code>HiSparseConnector</code> 配 256 GiB 主机池，GPU 热缓冲按默认公式 <code>(max_decode_query_len + 1) × index_topk = 4,096</code> 行 / 请求 / 层动态分配（每请求 <b>68.55 MiB</b> 有效 GPU 页 / <b>82.27 MiB</b> 共享池配额）。
+    <code>hisparse_resolve_residency_kernel</code> 每步解码对进入主机路径的查找原子累加 hits / misses，没有抽样丢失；实测所有档位 <code>h2d_bytes / misses == 584.00 B</code>。TP8 汇总 8 个 rank，<b>Miss Rate = misses ÷ (hits + misses)</b> 不受并行度累加影响。<br>
+    <span class="pill">波动</span>每档只跑一次，单次运行吞吐波动约 ±2%，判定阈值取 3%：|差| &gt; 3% 下结论，以内写「在波动内」。
+  </div>
+
+  <h2 id="concl">核心结论</h2>
+  <div class="scroll"><table class="plain">
+    <tr><th>配置</th><th>机器</th><th>窗口 tok/s p128</th><th>p256</th><th>p320</th><th>p384</th><th>吞吐峰值档</th>
+      <th>TTFT 均值 s（p128 / p256 / p320 / p384）</th><th>ITL ms（同上）</th><th>D KV 均值 %（同上）</th><th>D 抢占（同上）</th>
+      <th>P 排队，各 P 之和（同上）</th><th>热缓冲 Miss Rate（同上）</th><th>每台 D 热缓冲有效显存 GiB（同上）</th></tr>
+    {{concl_rows}}
+  </table></div>
+  <p class="small">窗口内输出吞吐只统计第 15–45 分钟，每列最高者加粗（不含 Mooncake 协议对照），浅绿底为开 HiSparse 档。所有档位 0 引擎错误、NIXL 交接 0 失败、0 过期、D 本地重算 0。</p>
+  <ul class="notes">
+    <li><b>GPU Hot Buffer 规格与实际占用（DSv4-Pro、MTP k=2）：</b>每请求分配 <code>device_buffer_size = 4,096</code> 行 × 30 层 C4 × 584 B（576 B 页对齐每块 37,440 B）= <b>68.55 MiB</b> GPU 页（在 23.21 GiB 共享池里占 256 块 = <b>82.27 MiB</b> 配额）。
+      热缓冲按<b>实际在跑请求数</b>动态申请：6 档 HiSparse 开档里，每台 D 平均在跑 13.4–55.2 个请求，实际有效占用仅 <b>0.90–3.70 GiB</b>（配额 1.08–4.44 GiB，占 23.21 GiB 共享池的 4.6%–19.1%），远低于 <code>max_num_seqs=256</code> 的理论上限（17.14 GiB）。</li>
+    <li><b>实际 Miss Rate 高度稳定在 4.35%–4.80%（Hit Rate 95.20%–95.65%）：</b>与并发和布局关系很弱（随并发增加从 4.80% 微降到 4.35%），每条未命中精确从主机读回 584 B；5P3D p256 / p320 / p384 三台 D 合计 H2D 带宽为 <b>22.9–25.8 GB/s</b>（每台 D 7.64–8.60 GB/s，单卡 PCIe 读入 <b>0.95–1.08 GB/s</b>）。</li>
+    <li><b>HiSparse 只在 D 被显存卡住、且还有算力余量时提高吞吐：</b>5P3D p256 关档 D KV 96%、capacity 等待 48、抢占 322；开后每台 D 在跑 33.5 → 55.2，capacity 与抢占清零，吞吐 <b>+11.8%</b>（3,388 → 3,788 tok/s）、TTFT <b>−61%</b>、ITL +49%。</li>
+    <li><b>其余档位的表现：</b>
+      <ul>
+        <li>p128（4P4D 与 5P3D）：D 远未满（关档 KV 33% / 55%、0 抢占），开 HiSparse 只付出主机读成本，吞吐 <b>−5.8% / −6.9%</b>，ITL +31%–32%。</li>
+        <li>4P4D p256：P 已是瓶颈（P 排队 173–193 条，D KV 只有 34%），开 / 关在波动内（3,108 vs 3,087，<b>−0.7%</b>），TTFT −10%、ITL +42%。</li>
+        <li>5P3D p320：前 25 分钟开档领先关档 +3.9%（3,616 vs 3,480），但最后 5 分钟 P 积压消完后 D 越过 90% KV 水位（进入强制热缓冲读 + 页写回的慢状态，单 token 时延 43 → 102 ms、吞吐 −20%），全段拉平为 <b>−0.2%</b>（3,477 vs 3,483）；主要收益为 TTFT −27%（62.7 → 45.5 s），ITL +72%。</li>
+        <li>5P3D p384：关档 P 排队 330 条，P 先成为瓶颈（D KV 只占 84%），开后 D 抢占 140 → 0、吞吐 <b>+4.0%</b>（3,446 → 3,583）、TTFT −19%、ITL +53%。</li>
+      </ul>
+    </li>
+    <li><b>HiSparse 让 D 的实际可并发能力翻倍（2.2×）：</b>实际上下文短于 262K，开档后每个在跑请求占 D 显存从 <b>2.77–3.04%</b> 降到 <b>1.27–1.34%</b>（约 35 → 78 个同时在跑请求），但每个验证步仍慢 14%–21%，因此 D 满载后单 token 时延与并发几乎同比例上升。</li>
+    <li><b>协议对照（4P4D p256，均为 PR 树 + P Humming）：</b>Mooncake 推送（3,140 tok/s）与 NIXL 拉取（3,108 tok/s）在波动内（−1.0%），因为两者瓶颈都在 P；但 Mooncake 下 D 提前预留占满显存（KV 98%、262 次抢占、D 排队 51.9 s、ITL 25.9 ms），NIXL 下 D KV 只有 34%、0 抢占、D 排队 0.2 s、ITL 15.7 ms（排队留在 P 上使 TTFT 高 10.5 s）。</li>
+  </ul>
+
+  <h2 id="hotbuf">GPU Hot Buffer 配置、显存开销与实际 Miss Rate
+    <small>覆盖全部 6 档 HiSparse 开档（DSv4-Pro · TP8 D · MTP k=2 · 默认参数）</small></h2>
+  <div class="box blue">
+    <p><b>一 · Hot Buffer 大小与显存布局（<code>vllm/v1/hisparse/{runtime,layout}.py</code>）</b></p>
+    <ul>
+      <li><b>逻辑行数：</b>DSv4-Pro 的 <code>index_topk = 1024</code>，开 MTP k=2 时单步解码查询长度为 <code>max_decode_query_len = 3</code>。未显式设置 <code>device_buffer_size</code> 时，
+        默认为 <code>(max_decode_query_len + 1) × index_topk = 4 × 1024 = <b>4,096 行 / 请求 / 层</b></code>（其中 3,072 行覆盖 3 个 query 的最坏并集，1,024 行为 LRU 滞留余量；D 启动日志实测：<code>top_k=1024, device_buffer_size=4096, max_num_seqs=256</code>）。</li>
+      <li><b>单请求显存：</b>DSv4-Pro 共 <b>30 层</b> C4 压缩 KV（<code>compress_ratios</code> 含 30 个 <code>4</code>），<code>fp8_ds_mla</code> 每行 <b>584 B</b>（448 B FP8 NoPE + 128 B BF16 RoPE + 8 B scale）。
+        GPU 块大小 256 token 对应每块 <code>block_rows = 64</code> 行，按 576 B 对齐每页 <code>37,440 B</code>（无对齐数据 <code>37,376 B</code>）。
+        因此每个请求在 30 层上的热缓冲：<b>有效数据 68.44 MiB</b>（<code>4096 × 584 × 30</code>）、<b>GPU 对齐页 68.55 MiB</b>（<code>64 块 × 37,440 B × 30</code>）。
+        在 HMA 布局中，30 个 C4 层按最多 9 层一组（受 indexer 块跨度 <code>336,960 B</code> 限制）切为 4 个 <code>HiSparseHotSpec</code> 组（9 + 9 + 9 + 3 层），每请求在 <b>23.21 GiB 共享 GPU 池</b>（<code>73,971 块</code>）中实际占用 <code>64 × 4 = 256 块 = <b>82.27 MiB</b></code> 配额。</li>
+      <li><b>动态分配：</b>热缓冲通过 <code>HiSparseHotSpec</code> 从共享池按<b>当前实际在跑请求数</b>动态分配，不按 <code>max_num_seqs = 256</code> 静态锁死（256 并发满额理论上限为 17.14 GiB 有效页 / 20.57 GiB 共享池配额）。
+        主机侧每台 D 在 <code>/dev/shm</code> 分配 <b>255.8 GiB</b>（244,922 块）固定 pinned 池。</li>
+    </ul>
+    <p><b>二 · Miss Rate 采集链路与可信度核验（<code>csrc/hisparse_kernels.cu</code> &amp; <code>hisparse/worker.py</code>）</b></p>
+    <ul>
+      <li><code>hisparse_resolve_residency_kernel</code> 在<b>每一步解码</b>都会对落到主机路径的稀疏行查找（<code>stashed &lt; -1</code>）在 GPU 上原子累加 <code>swap_stats[0/1]</code>（hits / misses），驻留尾部的行不计入。</li>
+      <li><code>worker.py</code> 里的 <code>_METRICS_INTERVAL = 2000</code> 只是把 GPU 累计值回传到主机并清零的批次周期，<b>不是抽样</b>，1800 s 压测没有任何丢失；实测全部 6 档（共 20 个 D 实例）的 <code>h2d_bytes / misses</code> 均精确等于 <b>584.00 B</b>。</li>
+      <li>TP8 下各 rank 独立执行相同的热缓冲查找并由 <code>utils.py</code> 汇总到节点指标，因此 <b>Miss Rate（misses ÷ (hits + misses)）</b> 分子分母同比例缩放、比值精确不变；下文同时给出“D 合计”“每台 D”和“单卡 PCIe”三组 H2D 带宽口径。</li>
+    </ul>
+  </div>
+
+  <div class="scroll"><table class="plain">
+    <tr><th>配置</th><th>档</th><th>每台 D 在跑均值</th><th>有效热缓冲（GiB/卡）</th><th>共享池配额（GiB/卡 · 占 23.2 GiB）</th>
+      <th><b>Miss Rate</b></th><th>Hit Rate</th><th>累计 Hits（TP8 合计）</th><th>累计 Misses（TP8 合计）</th>
+      <th>H2D 总量（GiB）</th><th>H2D 带宽（D 合计 / 每台 / 单卡 PCIe GB/s）</th><th>主机池占用（均值 / 峰值）</th><th>Pending 页（均值 / 峰值）</th></tr>
+    {{hotbuf_rows}}
+  </table></div>
+
+  <p class="small">逐 D 实例明细（验证各节点一致性，所有实例 <code>bytes / miss</code> 均为精确的 584.00 B）：</p>
+  <div class="scroll"><table class="plain">
+    <tr><th>配置</th><th>档</th><th>D 实例</th><th>在跑均值 / 峰值</th><th>有效热缓冲（GiB）</th><th><b>Miss Rate</b></th><th>Hit Rate</th>
+      <th>Hits（T）</th><th>Misses（B）</th><th>H2D（GiB / GB/s · 单卡 GB/s）</th><th>主机池（均值 / 峰值）</th><th>Pending（均值 / 峰值）</th></tr>
+    {{hotbuf_per_d_rows}}
+  </table></div>
+
+  <h2 id="burst64">实验与结果：P Humming MoE · PR #53592 NIXL（关 / 开 HiSparse）与 Mooncake 对照
+    <small>AIPerf <code>--burst-phase-starts</code> · 2700 s 窗口、只统计第 15–45 分钟 · 组 S（26.15 等 8 台）</small></h2>
+  <div class="scroll"><table class="plain">
+    <tr><th>配置</th><th>档</th><th>窗口 tok/s</th><th>req/s</th><th>TTFT / ITL</th><th>客户端在途</th><th>完成 / 取消 / 错误</th>
+      <th>每台 D 在跑</th><th>D KV</th><th>D capacity / deferred</th><th>D 抢占</th><th>D 接受长度</th><th>P 排队（各 P 之和）</th><th>P GPU</th>
+      <th>P 的 prompt 来源 GPU / store / 新计算 %</th><th>瓶颈 P / D / 同受限 / 节奏 %</th><th>5 分钟窗口（最大偏离）</th><th>warmup s</th>
+      <th>Miss Rate / Hit Rate</th><th>热缓冲 GiB / H2D GB/s</th></tr>
+    {{burst_rows}}
+  </table></div>
+  <p class="small">窗口 tok/s 后括号内：5P3D NIXL 为相对同档 4P4D NIXL 的差；HiSparse 开（浅绿底）为相对同配置关档的差。热缓冲 GiB 为每台 D 有效页均值；H2D GB/s 为各 D 合计。</p>
+
+  <p class="small"><b>HiSparse 开相对关（同布局、同并发）：</b></p>
+  <div class="scroll"><table class="plain">
+    <tr><th>布局</th><th>档</th><th>窗口 tok/s</th><th>req/s</th><th>TTFT 均值</th><th>ITL</th><th>每台 D 在跑</th><th>D KV 均值</th><th>KV% ÷ 在跑</th>
+      <th>D capacity（和）</th><th>D 抢占</th><th>每台 D 产出 tok/s</th><th>Miss Rate / 热缓冲 GiB</th><th>H2D GB/s（总 / 单卡）</th></tr>
+    {{hs_onoff_rows}}
+  </table></div>
+
+  <p class="small"><b>5P3D 相对 4P4D（NIXL 关 / 开）：</b></p>
+  <div class="scroll"><table class="plain">
+    <tr><th>模式</th><th>档</th><th>4P4D → 5P3D tok/s</th><th>TTFT 均值</th><th>ITL</th><th>P 排队（和）</th><th>D KV 均值</th></tr>
+    {{burst_rank_rows}}
+  </table></div>
+
+  <p class="small"><b>p320 / p256 / p384 分段演化（HiSparse D 在 p320 第 26 分钟越过 90% 水位，数据 <code>hstl_*.json</code>）：</b></p>
+  <div class="scroll"><table class="plain">
+    <tr><th>配置</th><th>档</th><th>统计段时段</th><th>每台 D 在跑</th><th>D KV</th><th>D capacity（和）</th><th>待写回页（和）</th>
+      <th><b>Miss Rate</b></th><th>Hit Rate</th><th>H2D GB/s（和）</th><th>每生成 token H2D MB</th><th>单 token 时延 ms</th><th>每台 D 产出 tok/s</th><th>D 抢占</th></tr>
+    {{hs_regime_rows}}
+  </table></div>
+
+  <p class="small"><b>协议对照（4P4D p256，均为 PR 树 + P Humming + HiSparse 关）：</b></p>
+  <div class="scroll"><table class="plain">
+    <tr><th>交接协议</th><th>窗口 tok/s</th><th>req/s</th><th>TTFT / ITL</th><th>每台 D 在跑</th><th>D KV</th><th>D deferred / capacity（和）</th><th>D 抢占</th>
+      <th>D 排队</th><th>P 单请求 prefill</th><th>每台 P req/s</th><th>D 接受长度</th></tr>
+    {{mc_split_rows}}
+  </table></div>
+
+  <h2 id="step">D 单轮验证耗时 <small>逐 D、10 s 窗口按每台 D 的在跑数分档后合并（<code>step_time_12n.py</code>）</small></h2>
+  <p class="small">格式：单轮 ms / 接受长度 / <b>每 token ms</b>（10 s 窗口数）。单轮耗时 = 在跑 × 窗口时长 ÷ 验证轮数，每 token 成本 = 单轮 ÷ 接受长度；只统计第 15–45 分钟。</p>
+  <div class="scroll"><table class="plain">
+    <tr><th>配置</th><th>档</th><th>在跑 1–10</th><th>10–20</th><th>20–30</th><th>30–40</th><th>40–50</th><th>50+</th></tr>
+    {{steptime_rows}}
+  </table></div>
+  <ul class="notes">
+    <li><b>接受长度稳定：</b>所有 13 档 D 的接受长度都在 <b>2.33–2.36</b>（MTP k=2，<code>probabilistic</code>），HiSparse 开、关与 Mooncake 对照完全一致。</li>
+    <li><b>同并发下的单轮开销：</b>在相同的在跑分档内（如 20–30 区间），开 HiSparse 的单轮验证比关档慢约 <b>14%–25%</b>（例如 5P3D p128：49 → 60 ms；p320：55 → 63 ms；p384：54 → 66 ms；4P4D p256：48 → 60 ms），反映热缓冲查表与主机读拷贝成本。
+      p256 5P3D 开档在 50+ 区间平均 108 ms / 46.3 ms/tok；p320 开档越过 90% 水位后把 50+ 区间均值拉高到 123 ms / 52.8 ms/tok。</li>
+  </ul>
+
+  <section class="sec">
+  <h2 id="design">实验设计与原理</h2>
+  <h3>一 · NIXL 拉取式 vs Mooncake 推送式，以及 Little 定律下的 D KV 占用</h3>
+  <p>在 Mooncake 推送式下，代理在请求到达时同时发给 P 和 D，D 立即为整段 prompt 预留 KV 块；当 P 排队很长时，D 显存里充斥着“已预留但还在等 P 推送”的请求（<code>4P4D Mooncake</code> p256 每台约 18 个 deferred，D KV 占到 98%、抢占 262 次）。
+    在 NIXL 两阶段拉取式下，代理先发 P、P 返回后再发 D，<b>D 的 KV 只装真正正在 decode 的请求</b>：按 Little 定律，每台 D 在跑数 = 每台 D 到达率 × decode 时长。
+    关档下每个在跑请求稳定占 D 显存的 <b>2.77%–3.04%</b>（每台 D 极限约 35 个请求）；开 HiSparse 把 C4 卸到主机后，每个在跑请求只占 <b>1.27%–1.34%</b>（约 78 个请求，2.2×），所以 D 在 5P3D p256 / p320 / p384 下能接纳更多并发而不触发抢占。</p>
+  <h3>二 · GPU Hot Buffer 与 90% 显存水位切换机制</h3>
+  <p>HiSparse 只卸 30 层 C4 压缩 KV 到主机内存（255.8 GiB pinned pool），GPU 保留 indexer、SWA、压缩器与共享池（23.21 GiB）。每个请求动态持有 4,096 行 GPU 热缓冲（68.55 MiB 有效页 / 82.27 MiB 池配额），按 LRU 维护 Top-K 稀疏行工作集；
+    decode 时约 95.2%–95.7% 的主机行查找直接命中热缓冲，仅 <b>4.35%–4.80%</b> 触发 H2D 拷贝。
+    当 D 共享池空闲块跌破 10%（<code>transition_watermark = max(hot_cost, num_blocks // 10)</code>，即 KV 占用 &gt; 90%）时，<code>update_residency</code> 会强制把未建热区的请求转为从主机读取，
+    并将原本钉在 GPU 常驻页的块写回主机后才解除钉住，复用后从主机读回——这就是 <code>5P3D p320 开档</code> 在最后 5 分钟突然失速（待写回页暴涨、单 token 时延 43 → 102 ms）的机制。</p>
+  <h3>三 · 为什么 P 使用 Humming MoE 才能把 D 打满</h3>
+  <p>PR #53592 树的 <code>prioritize_humming</code> 在 SM90 上为 P 默认选择 <code>HummingGroupedExperts</code>，同树 A/B 测速下其 prefill 比 <code>MarlinExperts</code> 快 1.51–1.67×（64K 前缀命中 + 6K 新算：<b>1.47 s vs 2.22 s</b>）。
+    只有 P 出货足够快（5P3D 下每台 D 到达率 1.23–1.41 req/s），NIXL 下 D 的 KV 才会被真正打满，从而显现出 HiSparse 的扩容价值。</p>
+  <h3>四 · 执行中修复的关键问题（均已进补丁或脚本）</h3>
+  <ol>
+    <li><b>store worker 块数与可扩展 KV cache 冲突：</b>store worker 原读扩容前的 <code>cache_config.num_gpu_blocks</code> 触发断言；改为使用 connector 拿到的 <code>kv_cache_config.num_blocks</code>，并撤掉早先误跳过滑窗组的改动，store 命中恢复到 21,760 / 21,900。</li>
+    <li><b>HiSparse 主机池锁页碎片失败：</b>8 个 TP rank 同时对 275 GB 共享池调用 <code>cudaHostRegister</code>，驱动需 order-10 连续内核页；启动 HiSparse D 前加 <code>echo 1 &gt; /proc/sys/vm/compact_memory</code>。</li>
+    <li><b>P 端调度死锁兜底：</b>持有已加载前缀的等待请求按完整 ISL 互相卡块时触发停摆；移植停摆兜底（10 s 无运行且无调度 token 时释放占块最多的等待请求），本组多轮实验稳定无卡死。</li>
+  </ol>
+  </section>
+
+  <section class="sec">
+  <h2 id="env">环境与配置</h2>
+  <table class="txt">
+    <tr><th>项</th><th>值</th></tr>
+    <tr><td>硬件（组 S）</td><td>8 台 8 × H20-3e（141 GB），驱动 535.247.01（CUDA 13 compat），8 个 RoCE bond，2.2 TB 内存（<code>/dev/shm</code> 494 GB）：26.15（头节点）、25.88、128.37、131.87、25.175、25.81、128.166、25.181（6 个太极任务）。4P4D：P₀–P₃ 前 4 台、D₀–D₃ 后 4 台；5P3D：P₀–P₄ 前 5 台、D₀–D₂ 后 3 台。</td></tr>
+    <tr><td>模型与代码</td><td>DeepSeek-V4-Pro <code>b5968e91</code>；vLLM PR #53592（head <code>e75ab15c</code>，基线上游 main <code>d3a3230931</code>）+ <code>hisparse_nixl_pd_fix.patch</code>（11 个文件），venv <code>/dockerdata/.vllm_hisparse</code>（torch 2.14.0+cu130、nixl 1.5.2、mooncake-transfer-engine-cuda13 0.3.14）、gcc-13 + DeepGEMM JIT。</td></tr>
+    <tr><td>P（Prefill）</td><td>TP8 / EP8、<b>Humming MoE</b>（<code>HummingGroupedExperts</code>，PR 树默认）、eager、prefix caching、<code>--max-num-batched-tokens 8192</code>、<code>max-num-seqs 128</code>、显存 0.90、MTP k=2（<code>probabilistic</code>）、<code>--prefix-cache-retention-interval 2048</code>、<code>MultiConnector[MooncakeStoreConnector kv_both, NixlConnector kv_producer]</code>（Mooncake 对照档为 <code>MooncakeConnector</code> 且加 <code>--no-enable-extensible-kv-cache</code>）。</td></tr>
+    <tr><td>D（Decode）</td><td>TP8 / EP8、<code>FLASHMLA_SPARSE_DSV4</code>、Humming W4A8（<code>VLLM_HUMMING_MOE_GEMM_TYPE=indexed</code>、输入 FP8）、MTP k=2（<code>probabilistic</code>）、<code>--max-num-batched-tokens 2048</code>、<code>FULL_DECODE_ONLY</code> cudagraph（1–256 × 3，捕获到 768）、<code>max-num-seqs 256</code>、显存 0.93、prefix caching、<code>MultiConnector[NixlConnector kv_consumer, MooncakeStoreConnector kv_consumer]</code>；开档再加 <code>HiSparseConnector({"host_pool_gib": 256})</code>（默认 <code>device_buffer_size=4096</code>）。</td></tr>
+    <tr><td>共同与传输</td><td>Model Runner V2（<code>VLLM_USE_V2_MODEL_RUNNER=1</code>）、KV <code>fp8_ds_mla</code>、<code>max-model-len 262144</code>、<code>PYTHONHASHSEED=0</code>、稠密 FP8 线性层 DeepGEMM；NIXL 走 UCX 8 口 RoCE（GID 3）；头节点 1,800 GB Mooncake store（每档重启清空）。</td></tr>
+    <tr><td>代理与负载</td><td><code>mc_proxy.py --pd-protocol nixl</code>（P 先行取 <code>kv_transfer_params</code> 再发 D，会话粘性 P、最少在途字节 D）；AIPerf <code>inferencex-agentx-mvp</code>（cc-traces-weka-062126-256k），burst 起步，2700 s + 600 s grace，统计第 15–45 分钟。</td></tr>
+  </table>
+  </section>
+
+  <section class="sec">
+  <h2 id="smoke">冒烟与 P 端微基准 <small>每项 4 条 P→D 检查、store 命中与 P 串行 prefill 测速</small></h2>
+  <div class="scroll"><table>
+    <tr><th>检查项</th><th>三项检查</th><th>store reset 后命中 token</th><th>每卡权重 GiB</th><th>每卡 KV GiB（P / D）</th><th>P KV token</th><th>D 262K 并发上限</th>
+      <th>P₀ 串行 prefill 16K / 64K / 128K</th><th>热前缀 64K+6K</th><th>16 并发 tok/s</th><th>TTFT / ITL</th><th>D 热缓冲命中（16 并发）</th></tr>
+    {{smoke_rows}}
+  </table></div>
+  </section>
+
+  <h2 id="trend">趋势图 <small>x 轴为并发档位（p128 / p256 / p320 / p384）· 含常规性能指标与 HiSparse Miss Rate / 热缓冲 / H2D 带宽 / 主机池占用 · 点击图例筛选，双击单看</small></h2>
+  <div class="legend" id="legend-line"></div>
+  <div class="grid" id="line-charts"></div>
+
+  <h2 id="decomp">窗口合计与分解</h2>
+  <div class="grid" id="bar-charts"></div>
+
+  <section id="bn">
+  <h2>瓶颈分析 <small>谁在限流：时间线与热图（覆盖第 15–45 分钟统计段，1 s 采样聚合为 10 s；共 13 档）</small></h2>
+  <div class="bn-note">
+    <b>怎么读。</b>时间线面板共享时间轴（可滚轮缩放 / 拖拽平移 / 双击复位，悬停显示读数）；顶部色带为每 10 秒瓶颈判定，× 为 D 抢占时刻。
+    注意 NIXL 下 D 在 P 返回后才分配 KV，所以只有 D 真被 KV 填满或产生抢占的时段才标 D 受限，其余时段多由 P 或两端同时受限主导。默认展示 <code>PR·TP8 5P3D NIXL + HiSparse p256</code>。
+  </div>
+  <div class="bn-controls">
+    <label>配置 <select id="bn-cfg"></select></label>
+    <label>档位 <select id="bn-lvl"></select></label>
+    <button id="bn-prev">◀ 上一档</button>
+    <button id="bn-next">下一档 ▶</button>
+    <span id="bn-stats" class="bn-stats"></span>
+  </div>
+  <div class="bn-wrap">
+    <div class="bn-legend" id="bn-legend"></div>
+    <div id="bn-svg"></div>
+    <div class="bn-tip" id="bn-tip"></div>
+    <p class="bn-hint">滚轮：缩放 x 轴 · 拖拽：平移 · 双击：复位第 15–45 分钟 · 点击图例：显示/隐藏曲线</p>
+  </div>
+
+  <div class="card" id="bn-cmp-tl" style="margin-top:18px">
+    <h3>时间线对比 <small>勾选多个「配置 × 档位」叠加对比；默认勾选 5P3D NIXL 关 / 开的 p256 与 p320</small></h3>
+    <div id="bn-cmp-tl-list" class="cmp-tl-list"></div>
+    <div class="bn-wrap">
+      <div id="bn-cmp-tl-svg"></div>
+      <div class="bn-tip" id="bn-cmp-tl-tip"></div>
+    </div>
+  </div>
+
+  <div class="card" id="hstl-charts" style="margin-top:18px">
+    <h3 id="hstl">HiSparse D 侧 30 s 演化（KV 水位、热缓冲 Miss Rate、Pending 页与 H2D 带宽）
+      <small>来自 <code>hs_timeline_12n.py</code>（<code>hstl_*.json</code>）；默认显示 5P3D p320 开档（可见第 41 分钟 = 统计段第 26 分钟越过 90% 水位的过程）</small></h3>
+    <div class="bn-controls"><label>选择档位 <select id="hstl-sel"></select></label></div>
+    <div class="bn-wrap">
+      <div id="hstl-svg"></div>
+      <div class="bn-tip" id="hstl-tip"></div>
+    </div>
+  </div>
+
+  <div class="card" id="bn-wait-card" style="margin-top:18px">
+    <h3>P 已完成 prefill、在等 D 的请求数（下界）</h3>
+    <div class="unit">各 P 首 token 计数之和 − 各 D 首 token 计数之和 − D 的 deferred。实线 = 统计段均值，虚线 = 统计段峰值。</div>
+    <div id="bn-wait-svg"></div>
+  </div>
+
+  <div class="grid" style="margin-top:18px">
+    <div class="card">
+      <h3>D 反压：P 因 D 反压停摆的时间占比</h3>
+      <div class="unit">P 有排队、无在跑且未读 store、但仍占着 KV 的 P-秒占比。</div>
+      <div id="bn-stall-svg"></div>
+    </div>
+    <div class="card">
+      <h3>P 等 store 加载：P 空转的时间占比</h3>
+      <div class="unit">P 无在跑请求、正在从 MooncakeStore 读前缀的 P-秒占比。</div>
+      <div id="bn-store-svg"></div>
+    </div>
+  </div>
+
+  <h2>瓶颈占比汇总与热图 <small>点击行 / 行首选择同一档位的时间线；热图每格 2 分钟，横轴为第 15–45 分钟</small></h2>
+  <div class="grid">
+    <div class="card" id="bn-sum-card"><h3>瓶颈占比（10 秒一格取主导项）</h3><div id="bn-sum"></div></div>
+    <div class="card" id="bn-heat-card"><h3>瓶颈热图（所有档位 × 2 分钟格）</h3><div id="bn-heat"></div>
+      <div class="legend" id="bn-heat-legend"></div></div>
+  </div>
+  <div id="bn-valid"></div>
+
+  <div class="card" id="bn-cmp" style="margin-top:18px">
+    <h3>配置对比 <small>任选两档（配置 × 档位）逐项对比（含 HiSparse Miss Rate 与热缓冲显存）；「B vs A」绿 = B 更好，红 = B 更差</small></h3>
+    <div class="bn-controls">
+      <label>A <select id="cmp-a-cfg"></select> <select id="cmp-a-lvl"></select></label>
+      <button id="cmp-swap" title="交换 A 与 B">⇄ 交换</button>
+      <label>B <select id="cmp-b-cfg"></select> <select id="cmp-b-lvl"></select></label>
+      <span class="bn-stats" id="cmp-note"></span>
+    </div>
+    <div class="scroll"><table id="cmp-table"></table></div>
+  </div>
+  </section>
+
+  <section class="sec">
+  <h2 id="answers">问题的回答</h2>
+  <div class="box blue">
+    <h3>一 · GPU Hot Buffer 有多大？实际 Miss Rate 是多少？</h3>
+    <p>默认 <code>device_buffer_size = 4,096</code> 行/请求/层（覆盖 MTP k=2 下 3 个 query 的最坏 Top-K 并集 3,072 行 + 1,024 行 LRU 余量）。DSv4-Pro 有 30 层 C4（每行 584 B），
+      每请求有效数据 68.44 MiB、GPU 对齐页 <b>68.55 MiB</b>，在 23.21 GiB 共享池中占 4 个热缓冲组共 256 块（<b>82.27 MiB</b> 配额）。按实际在跑请求动态分配，各档实际有效占用仅 <b>0.90–3.70 GiB</b>（占共享池 4.6%–19.1%）。
+      6 档 HiSparse 实验的实测 <b>Miss Rate 为 4.35%–4.80%</b>（Hit Rate 95.20%–95.65%），每条 miss 精确对应 584 B 主机读取，5P3D 高负载下三台 D 合计 H2D 带宽 22.9–25.8 GB/s（单卡 PCIe 0.95–1.08 GB/s）。</p>
+    <h3>二 · 开 HiSparse 对吞吐和时延的影响</h3>
+    <p>开 HiSparse 后每个在跑请求占的 D 显存降到约 45%（2.77–3.04% → 1.27–1.34%），每台 D 极限在跑从约 35 提到约 78 个；但每轮验证慢 14%–25%（单 token 时延上升）。
+      因此：在 D 真被显存卡住且有算力余量的 <b>5P3D p256</b>，开后容量解放带来 <b>+11.8%</b> 吞吐与 <b>−61%</b> TTFT；在 D 未满的 <b>p128</b> 与 <b>4P4D p256</b>，吞吐 −0.7% ~ −6.9%；
+      在 <b>5P3D p320</b> 前 25 分钟 +3.9%，最后 5 分钟越过 90% 水位后拉平到 −0.2%；在 P 饱和的 <b>5P3D p384</b> 吞吐 +4.0%、TTFT −19%。</p>
+    <h3>三 · 4P4D vs 5P3D 与交接协议的影响</h3>
+    <p>P 用 Humming 时，p128 两边都未满，4P4D 略快（+5.2% 关 / +6.4% 开）；p256 起 P 或 D 进入饱和，5P3D 领先 4P4D（关 +9.0%，开 HiSparse 后扩至 <b>+22.7%</b>）。
+      协议方面，4P4D p256 下 Mooncake 推送（3,140）与 NIXL 拉取（3,108）吞吐在波动内（瓶颈都在 P），但 NIXL 消除 D 端无效预留（D KV 98% → 34%，抢占 262 → 0，ITL 25.9 → 15.7 ms）。</p>
+  </div>
+  </section>
+
+  <section class="sec" id="repro">
+  <h2>复现步骤与测试脚本 <small>依据本文档即可从零复现全部 13 档结果、Hot Buffer / Miss Rate 数据与本 HTML 报告</small></h2>
+
+  <h3>一 · 代码树、补丁与运行时环境</h3>
+  <p>在 8 台同型号 8×H20-3e（141 GB、驱动 535.247.01 + CUDA 13 compat、<code>/dev/shm</code> ≥ 494 GB、内存 2.2 TB、8 口 RoCE <code>mlx5_bond_1..8</code>）上准备如下环境，并通过 <code>trust_merge.sh</code> 打通头节点（如 <code>28.12.26.15</code>）到全部 8 台的免密 SSH（端口 <code>36022</code>）：</p>
+  <ol>
+    <li><b>vLLM 源码与补丁：</b>检出上游 PR #53592（head <code>e75ab15c</code>，基线 main <code>d3a3230931</code>），应用仓库补丁 <code>pd_dsv4_run/hisparse_nixl_pd_fix.patch</code>（共 11 个文件，核心改动见下表；完整 patch 见文末折叠清单）。</li>
+    <li><b>Python 与系统库：</b>Python 3.12 虚拟环境 <code>/dockerdata/.vllm_hisparse</code>（关键包：<code>torch==2.14.0+cu130</code>、<code>nixl==1.5.2</code>、<code>mooncake-transfer-engine-cuda13==0.3.14</code>、<code>flashinfer-python==0.7.2.post1</code>、<code>humming-kernels==0.1.18</code>、<code>triton==3.8.0</code>，安装补丁后的 <code>vllm</code>）；客户端虚拟环境 <code>/dockerdata/ukv3m/agentx_repro/aiperf-venv</code>（含 <code>aiperf</code>，支持 <code>--burst-phase-starts</code>）。
+      每台主机安装 <code>gcc-13</code>（DeepGEMM JIT 需要 C++20 <code>&lt;format&gt;</code>），并将 <code>libstdc++.so.6.0.35</code> 与 <code>gccshim/</code>（软链 <code>gcc/g++/cc/c++/cpp -&gt; *-13</code>）放到 <code>/dockerdata/hisparse_run/{lib,gccshim,dg_cache}</code>。</li>
+    <li><b>模型与数据集（离线目录）：</b>
+      <ul>
+        <li>模型（DeepSeek-V4-Pro）：<code>/dockerdata/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4-Pro/snapshots/b5968e9190ef611bbf34a7229255be88a0e937c1</code></li>
+        <li>Tokenizer（离线 ID <code>sgl-project/DeepSeek-V4-Flash-FP8</code>）：<code>/dockerdata/.cache/huggingface/hub/models--sgl-project--DeepSeek-V4-Flash-FP8/...</code></li>
+        <li>AgentX 数据集（<code>traces.jsonl</code> SHA256 <code>e39cd2ff3eba21d4a3664be51da743ac3d2149a1933898cafc7bfeac8147eeef</code>）：<code>/dockerdata/.cache/huggingface/hub/datasets--semianalysisai--cc-traces-weka-062126-256k/snapshots/8fecd2fc56694469f758f0afbbb6335ad3043740</code></li>
+      </ul>
+    </li>
+    <li><b>分发调度脚本：</b>将 <code>pd_dsv4_run/agentx_12node_20261103/scripts12n/</code> 同步到全部 8 台主机的 <code>/dockerdata/ukv3m/agentx_repro/scripts12n/</code>，将 <code>setup/</code> 同步到头节点的 <code>/dockerdata/ukv3m/agentx_repro/setup/</code>。</li>
+  </ol>
+  <table class="txt">
+    <tr><th>补丁模块（<code>pd_dsv4_run/hisparse_nixl_pd_fix.patch</code>）</th><th>作用</th></tr>
+    <tr><td><code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/{base_worker,pull_worker,tp_mapping}.py</code></td><td>修复 HiSparse D（BLHNC 打包 + 主机 C4）与非 HiSparse P 之间的 NIXL 握手：按层注册设备页、截齐主机块长到对齐槽位、按配对组读取与端裁剪。</td></tr>
+    <tr><td><code>vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/worker.py</code></td><td><code>register_kv_caches</code> 改用 <code>self._kv_cache_config.num_blocks</code>（可扩展 KV cache 扩容后的最终块数），避免 P 启动断言。</td></tr>
+    <tr><td><code>vllm/v1/core/sched/scheduler.py</code></td><td>移植停摆兜底（<code>_maybe_free_stalled_kv_holder</code>）：无运行请求持续 <code>VLLM_SCHED_STALL_EVICT_S=10</code> s 时释放占块最多的等待请求，消除 P 端循环等块死锁。</td></tr>
+    <tr><td><code>vllm/models/deepseek_v41/quant_config.py</code> &amp; <code>deepseek_v4/nvidia/ops/o_proj.py</code></td><td>识别 checkpoint <code>wo_a</code> dtype（兼容第三方 BF16 权重），以及无 <code>is_bmm</code> 时对二维 FP8 <code>wo_a</code> 做分组三维 view。</td></tr>
+    <tr><td><code>tests/{quantization/test_fp8.py,v1/core/test_scheduler.py,v1/kv_connector/unit/test_nixl*.py}</code></td><td>上述修复对应的单元测试。</td></tr>
+  </table>
+
+  <h3>二 · 完整复现命令（从冒烟到正式压测、收集与生成报告）</h3>
+  <p>在控制机进入 <code>cd /dockerdata/vllm-unified-memory-pool/pd_dsv4_run/agentx_12node_20261103</code>（组 S 的 8 台主机 IP 见 <code>scripts12n/common12n.env</code>）：</p>
+  <pre class="mono"># 0. 同步测试脚本到 8 台主机（头节点 28.12.26.15 另外同步 setup/）
+for h in 28.12.26.15 28.12.25.88 28.12.128.37 28.12.131.87 28.12.25.175 28.12.25.81 28.12.128.166 28.12.25.181; do
+  tar --exclude=__pycache__ -cf - scripts12n | ssh -p 36022 root@$h 'mkdir -p /dockerdata/ukv3m/agentx_repro &amp;&amp; tar -C /dockerdata/ukv3m/agentx_repro -xf -'
+done
+tar --exclude=__pycache__ -cf - setup | ssh -p 36022 root@28.12.26.15 'tar -C /dockerdata/ukv3m/agentx_repro -xf -'
+
+# 1. 定义共同环境变量（P 不设 MAIN_P_MOE，即用 PR 树默认 Humming MoE）
+C="MAIN_TREE=/dockerdata/.vllm_hisparse/lib/python3.12/site-packages,MAIN_PYTHON=/dockerdata/.vllm_hisparse/bin/python,MAIN_VLLM_PYTHON=/dockerdata/.vllm_hisparse/bin/python,MAIN_HS_RUNTIME=/dockerdata/hisparse_run,MAIN_PD_TRANSPORT=nixl,MAIN_RUNNER_V2=1,MAIN_SPEC_METHOD=mtp,MAIN_SPEC_K=2,MAIN_D_MOE=humming,MAIN_HUMMING_GEMM_TYPE=indexed,MAIN_D_MAX_BATCHED_TOKENS=2048,MAIN_RETENTION=2048,MAIN_RETENTION_CLI=1,AGX_STORE_POOL=1800GB,AGX_BURST_PHASE_STARTS=1,STORE_DROP_CACHES=1"
+H="$C,MAIN_D_HISPARSE=1"
+C_SP="${C//,/ }"; H_SP="${H//,/ }"
+
+# 2. 冒烟验证（在头节点 28.12.26.15 上执行：4P4D HiSparse 开 16:180 + 关 16:0 + Mooncake 对照 16:0）
+ssh -p 36022 root@28.12.26.15 "cd /dockerdata/ukv3m/agentx_repro &amp;&amp; SMOKE_CASE=16:180 bash setup/smoke8.sh S A8m runs12n/hs_smoke/on3_S $H_SP"
+ssh -p 36022 root@28.12.26.15 "cd /dockerdata/ukv3m/agentx_repro &amp;&amp; SMOKE_CASE=16:0 bash setup/smoke8.sh S A8m runs12n/hs_smoke/off_S $C_SP"
+ssh -p 36022 root@28.12.26.15 "cd /dockerdata/ukv3m/agentx_repro &amp;&amp; SMOKE_CASE=16:0 bash setup/smoke8.sh S A8m runs12n/hs_smoke/mc2_S ${C_SP/MAIN_PD_TRANSPORT=nixl/MAIN_PD_TRANSPORT=mooncake MAIN_EXTENSIBLE_KV=0}"
+
+# 3. 正式压测：4P4D 与 5P3D × p128 / p256（8 档串联；若某档因客户端故障需单独补跑，用 RUN_LABEL=B8m_5p3d_nx_b_r2 单跑）
+S=""
+for p in 128 256; do
+  S="$S;A8m A8m_4p4d_nx_b $C $p:2700;A8m A8m_4p4d_hs_b $H $p:2700;B8m B8m_5p3d_nx_b $C $p:2700;B8m B8m_5p3d_hs_b $H $p:2700"
+done
+RUN_NAME=burst45_hs2_S R1_SPEC="${S#;}" bash setup/launch_main_formal.sh S
+
+# 4. 正式压测：5P3D p320 开 / 关、p384 开 / 关，以及 4P4D p256 Mooncake 推送协议对照
+RUN_NAME=burst45_hs4_S R1_SPEC="B8m B8m_5p3d_hs_b $H 320:2700" bash setup/launch_main_formal.sh S
+RUN_NAME=burst45_hs5_S R1_SPEC="B8m B8m_5p3d_nx_b $C 320:2700" bash setup/launch_main_formal.sh S
+RUN_NAME=burst45_hs6_S R1_SPEC="B8m B8m_5p3d_hs_b $H 384:2700;B8m B8m_5p3d_nx_b $C 384:2700" bash setup/launch_main_formal.sh S
+
+MC_ENV="${C/MAIN_PD_TRANSPORT=nixl/MAIN_PD_TRANSPORT=mooncake,MAIN_EXTENSIBLE_KV=0}"
+ssh -p 36022 root@28.12.26.15 "cd /dockerdata/ukv3m/agentx_repro &amp;&amp; UKV_OVERRIDE_ENV='UKV_STACK=main ${MC_ENV//,/ }' RUN_LAYOUT=A8m RUN_LABEL=A8m_4p4d_mc_b bash scripts12n/run_group.sh S /dockerdata/ukv3m/agentx_repro/runs12n/main_formal/burst45_hs2_S 256:2700"
+
+# 5. P 端 Humming vs Marlin 串行 prefill 微基准（在单台空闲 8 卡机上运行，无 KV 传输）
+bash setup/p_bench_hisparse.sh humming   # 输出 /tmp/pbench_humming/chunk_bench.json -&gt; 拷为 data/pbench/humming.json
+bash setup/p_bench_hisparse.sh marlin    # 输出 /tmp/pbench_marlin/chunk_bench.json -&gt; 拷为 data/pbench/marlin.json
+
+# 6. 汇总统计段（第 15–45 min，--skip-seconds 900）、提取 30 s 演化并生成本 HTML 报告
+WINDOW_SKIP=900 bash setup/collect_main.sh main_formal burst45_hs2_S burst45_hs4_S burst45_hs5_S burst45_hs6_S
+# 对 5P3D p256/p320/p384 在头节点运行 hs_timeline_12n.py 生成 hstl_*.json（start/end 取 summary JSON 的 profiling_window.start 与 sent_end）：
+# python3 scripts12n/hs_timeline_12n.py &lt;CASE_DIR&gt; &lt;START_WALL&gt; &lt;SENT_END_WALL&gt; --bin 30 --decode d0,d1,d2 &gt; data/main_formal/hstl_&lt;CASE&gt;.json
+/dockerdata/.vllm_hisparse/bin/python build_hisparse_humming_detail.py</pre>
+
+  <h3>三 · 底层进程实际执行命令（以 5P3D p384 HiSparse 开档为例）</h3>
+  <p>编排脚本最终在各主机上拉起以下进程；不走 <code>run_case_12n.py</code> 也可按此手启单步验证：</p>
+  <pre class="mono"># [A] 头节点 (28.12.26.15) Mooncake Store（1800 GB RDMA 段；各主机写入 /tmp/mooncake_12n.json）
+/dockerdata/.vllm_hisparse/lib/python3.12/site-packages/mooncake/mooncake_master --rpc_address 28.12.26.15 --rpc_port 50051
+/dockerdata/.vllm_hisparse/lib/python3.12/site-packages/mooncake/mooncake_client --host 28.12.26.15 --port 50052 \
+  --master_server_address 28.12.26.15:50051 --metadata_server P2PHANDSHAKE --protocol rdma --device_names mlx5_bond_1 --global_segment_size 1800GB
+
+# [B] Prefill 实例 p_i（位于 P 主机，如 28.12.26.15，端口 8100+i，side_port 5559+10*i）
+export PYTHONPATH=/dockerdata/.vllm_hisparse/lib/python3.12/site-packages
+export LD_LIBRARY_PATH=/dockerdata/hisparse_run/lib:$LD_LIBRARY_PATH PATH=/dockerdata/hisparse_run/gccshim:$PATH
+export DG_JIT_CACHE_DIR=/dockerdata/hisparse_run/dg_cache DG_CACHE_DIR=/dockerdata/hisparse_run/dg_cache
+export HF_HUB_OFFLINE=1 VLLM_NO_USAGE_STATS=1 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 PYTHONHASHSEED=0
+export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_SERVER_DEV_MODE=1 VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER=0
+export VLLM_HOST_IP=&lt;本机IP&gt; NCCL_SOCKET_IFNAME=bond1 NCCL_IB_GID_INDEX=3 MOONCAKE_CONFIG_PATH=/tmp/mooncake_12n.json MC_MAX_MR_SIZE=1073741824
+export NIXL_BACKEND=UCX UCX_IB_GID_INDEX=3 UCX_IB_ROCE_REACHABILITY_MODE=all
+export UCX_NET_DEVICES=mlx5_bond_1:1,mlx5_bond_2:1,mlx5_bond_3:1,mlx5_bond_4:1,mlx5_bond_5:1,mlx5_bond_6:1,mlx5_bond_7:1,mlx5_bond_8:1
+export VLLM_NIXL_SIDE_CHANNEL_HOST=&lt;本机IP&gt; VLLM_NIXL_SIDE_CHANNEL_PORT=&lt;5559+10*i&gt; VLLM_PORT=20000
+/dockerdata/.vllm_hisparse/bin/python -m vllm.entrypoints.cli.main serve \
+  /dockerdata/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4-Pro/snapshots/b5968e9190ef611bbf34a7229255be88a0e937c1 \
+  --served-model-name dsv4-flash --trust-remote-code --reasoning-parser deepseek_v4 --kv-cache-dtype fp8_ds_mla \
+  --max-model-len 262144 --enable-chunked-prefill --tensor-parallel-size 8 --enable-expert-parallel --seed 42 \
+  --no-enable-log-requests --host 0.0.0.0 --port &lt;8100+i&gt; \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":2,"draft_sample_method":"probabilistic"}' \
+  --prefix-cache-retention-interval 2048 --max-num-batched-tokens 8192 --enable-prefix-caching \
+  --gpu-memory-utilization 0.90 --max-num-seqs 128 --enforce-eager \
+  --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"},{"kv_connector":"NixlConnector","kv_role":"kv_producer"}]}}'
+
+# [C] Decode 实例 d_j（位于 D 主机，如 28.12.25.81，端口 8200+j，side_port 5659+10*j；开 HiSparse 前先规整内核页）
+echo 1 &gt; /proc/sys/vm/compact_memory
+export VLLM_NIXL_SIDE_CHANNEL_HOST=&lt;本机IP&gt; VLLM_NIXL_SIDE_CHANNEL_PORT=&lt;5659+10*j&gt; VLLM_PORT=30000
+export VLLM_HUMMING_MOE_GEMM_TYPE=indexed VLLM_HUMMING_INPUT_QUANT_CONFIG='{"dtype":"float8e4m3","group_size":0}'
+/dockerdata/.vllm_hisparse/bin/python -m vllm.entrypoints.cli.main serve \
+  /dockerdata/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4-Pro/snapshots/b5968e9190ef611bbf34a7229255be88a0e937c1 \
+  --served-model-name dsv4-flash --trust-remote-code --reasoning-parser deepseek_v4 --kv-cache-dtype fp8_ds_mla \
+  --max-model-len 262144 --enable-chunked-prefill --tensor-parallel-size 8 --enable-expert-parallel --seed 42 \
+  --no-enable-log-requests --host 0.0.0.0 --port &lt;8200+j&gt; \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":2,"draft_sample_method":"probabilistic"}' \
+  --prefix-cache-retention-interval 2048 --enable-prefix-caching --max-num-batched-tokens 2048 \
+  --attention-config '{"backend":"FLASHMLA_SPARSE_DSV4"}' --moe-backend humming \
+  --gpu-memory-utilization 0.93 --max-num-seqs 256 --distributed-executor-backend mp \
+  --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[3,12,24,48,96,192,288,384,480,576,672,768]}' \
+  --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_consumer"},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_consumer"},{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":256}}]}}'
+
+# [D] 头节点代理（5P3D 为例，--pd-protocol nixl，先发 P 再发 D）
+/dockerdata/.vllm_hisparse/bin/python scripts12n/mc_proxy.py --port 8192 \
+  --prefiller-hosts 28.12.26.15 28.12.25.88 28.12.128.37 28.12.131.87 28.12.25.175 --prefiller-ports 8100 8101 8102 8103 8104 \
+  --decoder-hosts 28.12.25.81 28.12.128.166 28.12.25.181 --decoder-ports 8200 8201 8202 \
+  --inject-thinking-high --request-log requests.jsonl --handoff-log handoff.jsonl \
+  --prefill-routing session --decode-routing least_loaded --pd-protocol nixl
+
+# [E] 头节点 AIPerf 压测客户端（以 p384 为例，128/256/320 同理改变 --concurrency 与 --num-dataset-entries）
+/dockerdata/ukv3m/agentx_repro/aiperf-venv/bin/python -m aiperf profile \
+  --scenario inferencex-agentx-mvp --url http://127.0.0.1:8192 --endpoint-type chat --model dsv4-flash \
+  --concurrency 384 --benchmark-duration 2700.0 --random-seed 42 --use-server-token-count \
+  --artifact-dir ./perf_out/aiperf --ui simple --tokenizer sgl-project/DeepSeek-V4-Flash-FP8 \
+  --request-timeout-seconds 10800.0 --benchmark-grace-period 600.0 --max-context-length 262144 \
+  --num-dataset-entries 384 --hf-weka-dataset /dockerdata/.cache/huggingface/hub/datasets--semianalysisai--cc-traces-weka-062126-256k/snapshots/8fecd2fc56694469f758f0afbbb6335ad3043740 \
+  --unsafe-override --burst-phase-starts</pre>
+
+  <h3>四 · 测试与分析脚本完整源码清单（与仓库文件逐字节一致，点击展开）</h3>
+  {{repro_scripts}}
+  </section>
+
+  <section class="sec">
+  <h2 id="detail">逐实例明细 <small>统计段内（第 15–45 分钟）；包含每个 D 实例的 HiSparse 热缓冲显存、Miss Rate、H2D 带宽、主机池占用与 Pending 页传输</small></h2>
+  <div class="scroll">{{inst_tables}}</div>
+  </section>
+
+  <h2 id="summary">汇总表</h2>
+  <div id="tables" class="sec"></div>
+
+  <section class="sec">
+  <h2 id="caveat">口径与偏差</h2>
+  <ul>
+    <li><b>来源：</b>本文档单独汇总 <code>report_agentx_64card_burst_detail.html</code> 中以 Humming MoE 为 Prefill 后端的全部 PR #53592 树实验（12 档 NIXL / NIXL+HiSparse + 1 档 Mooncake 对照），剔除了 P-Marlin 与原生 cc1d020 系列。</li>
+    <li><b>补跑与异常记录：</b>5P3D NIXL 关 p128（<code>B8m_5p3d_nx_b_r2_p128</code>）为补跑（首次因 AIPerf record processor 故障作废）；P 端停摆兜底按批次触发并避免了早期死锁；统计段内客户端 <code>ServerDisconnectedError</code> 每档 0–2 条（共 5 条，代理与引擎均 0 报错）。</li>
+    <li><b>数据文件：</b><code>data/main_formal/{summary,bn,steptime}_{A8m_4p4d,B8m_5p3d}_{nx,hs}_b_p*.json</code>、<code>B8m_5p3d_nx_b_r2_p128</code>、<code>A8m_4p4d_mc_b_p256</code>、<code>hstl_B8m_5p3d_*.json</code> 及 <code>data/pbench/{humming,marlin}.json</code>；生成脚本 <code>build_hisparse_humming_detail.py</code>。</li>
+  </ul>
+  </section>
+
+  <footer>DeepSeek V4 Pro · 8 节点 64 卡 · PR #53592（P Humming MoE + NIXL / HiSparse）AgentX burst 实验报告 · 生成时间 2026-11-14</footer>
+</main>

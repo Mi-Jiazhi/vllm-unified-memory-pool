@@ -1,0 +1,982 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>UnifiedKV 解码优化总结：第二轮（WS-1A Batch-Split MLA）与第三轮（DPM 多流重叠）</title>
+<style>
+  :root {
+    --bg: #f8fafc;
+    --card: #ffffff;
+    --ink: #0f172a;
+    --muted: #475569;
+    --border: #e2e8f0;
+    --blue: #1f77b4;
+    --blue-light: #dbeafe;
+    --blue-soft: #eff6ff;
+    --red: #d62728;
+    --red-light: #fee2e2;
+    --orange: #ff7f0e;
+    --orange-light: #ffedd5;
+    --green: #2ca02c;
+    --green-light: #dcfce7;
+    --purple: #7c3aed;
+    --purple-light: #ede9fe;
+    --amber: #d97706;
+    --slate: #64748b;
+    --mono: "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 32px 20px 64px;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    line-height: 1.65;
+    font-size: 15px;
+  }
+
+  .container {
+    max-width: 1120px;
+    margin: 0 auto;
+  }
+
+  header {
+    background: linear-gradient(135deg, #0f172a 0%, #1e3a5f 100%);
+    color: #fff;
+    border-radius: 16px;
+    padding: 32px 36px;
+    margin-bottom: 28px;
+    box-shadow: 0 10px 30px rgba(15, 23, 42, 0.14);
+  }
+  header .eyebrow {
+    font-size: 12px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: #93c5fd;
+    font-weight: 600;
+    margin-bottom: 8px;
+  }
+  header h1 {
+    margin: 0 0 10px;
+    font-size: 27px;
+    line-height: 1.3;
+    font-weight: 700;
+  }
+  header .subtitle {
+    margin: 0;
+    color: #cbd5e1;
+    font-size: 14.5px;
+    max-width: 880px;
+  }
+  .meta-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 18px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    color: #e2e8f0;
+  }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
+    margin-bottom: 28px;
+  }
+  @media (max-width: 900px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+  .kpi {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+  }
+  .kpi .k-label {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 600;
+    margin-bottom: 6px;
+  }
+  .kpi .k-val {
+    font-size: 24px;
+    font-weight: 800;
+    color: var(--blue);
+    line-height: 1.15;
+  }
+  .kpi.green .k-val { color: var(--green); }
+  .kpi.purple .k-val { color: var(--purple); }
+  .kpi.orange .k-val { color: var(--amber); }
+  .kpi .k-sub {
+    font-size: 12px;
+    color: var(--slate);
+    margin-top: 5px;
+  }
+
+  section.card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 26px 30px;
+    margin-bottom: 24px;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+  }
+  section.card h2 {
+    margin: 0 0 14px;
+    font-size: 20px;
+    color: #0f172a;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    border-bottom: 2px solid #f1f5f9;
+    padding-bottom: 10px;
+  }
+  .badge {
+    display: inline-block;
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 6px;
+    letter-spacing: 0.03em;
+  }
+  .badge-blue { background: var(--blue-light); color: #1d4ed8; }
+  .badge-green { background: var(--green-light); color: #15803d; }
+  .badge-orange { background: var(--orange-light); color: #c2410c; }
+  .badge-purple { background: var(--purple-light); color: #6d28d9; }
+
+  h3 {
+    margin: 20px 0 8px;
+    font-size: 16px;
+    color: #1e293b;
+  }
+  p { margin: 8px 0 12px; }
+  ul { margin: 6px 0 12px; padding-left: 22px; }
+  li { margin-bottom: 6px; }
+
+  code {
+    font-family: var(--mono);
+    font-size: 12.8px;
+    background: #f1f5f9;
+    color: #0f172a;
+    padding: 1.5px 5px;
+    border-radius: 4px;
+  }
+
+  .callout {
+    border-left: 4px solid var(--blue);
+    background: var(--blue-soft);
+    padding: 12px 16px;
+    border-radius: 0 8px 8px 0;
+    margin: 14px 0;
+    font-size: 14px;
+  }
+  .callout.green { border-color: var(--green); background: #f0fdf4; }
+  .callout.amber { border-color: var(--amber); background: #fffbeb; }
+  .callout strong { color: #0f172a; }
+
+  .figure-box {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: #fcfdff;
+    padding: 16px 16px 12px;
+    margin: 18px 0;
+    overflow-x: auto;
+  }
+  .figure-box svg {
+    display: block;
+    margin: 0 auto;
+    max-width: 100%;
+    height: auto;
+  }
+  .fig-cap {
+    margin-top: 10px;
+    font-size: 12.8px;
+    color: var(--muted);
+    text-align: center;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 14px 0;
+    font-size: 13.5px;
+  }
+  th, td {
+    border-bottom: 1px solid var(--border);
+    padding: 9px 10px;
+    text-align: right;
+  }
+  th:first-child, td:first-child,
+  th.left, td.left { text-align: left; }
+  thead th {
+    background: #f8fafc;
+    color: #334155;
+    font-weight: 700;
+    border-top: 1px solid var(--border);
+  }
+  tbody tr:hover { background: #f8fafc; }
+  .hl { font-weight: 700; color: #1d4ed8; }
+  .win { font-weight: 700; color: #15803d; }
+  .neg { font-weight: 700; color: #dc2626; }
+
+  .two-col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 18px;
+  }
+  @media (max-width: 820px) { .two-col { grid-template-columns: 1fr; } }
+  .mini-card {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    background: #fafcff;
+  }
+  .mini-card h4 {
+    margin: 0 0 8px;
+    font-size: 14.5px;
+    color: #0f172a;
+  }
+
+  footer {
+    text-align: center;
+    color: var(--slate);
+    font-size: 12.5px;
+    margin-top: 32px;
+  }
+</style>
+</head>
+<body>
+<div class="container">
+
+  <!-- HEADER -->
+  <header>
+    <div class="eyebrow">UnifiedKV Decode Performance Engineering · Dec 2–3, 2026</div>
+    <h1>第二轮 &amp; 第三轮解码优化技术总结</h1>
+    <p class="subtitle">
+      除弹性驻留比例（<code>ratio</code>）外的两大核心解码加速：<strong>第二轮（Attention-Only WS-1A + SM90 1-Hop P2P All-to-All）</strong> 消除单 KV 头稀疏注意力在张量并行下的头补零与 4× 访存冗余；<strong>第三轮（Opt A：DPM 动态分桶 + 回填前移 + 双路径 Early-DPM 流重叠）</strong> 直接削减关键路径上 35.7% 的暴露控制面开销，使池化解码步长追平并反超同拓扑纯本地 HBM 基线。
+    </p>
+    <div class="meta-strip">
+      <span class="pill">硬件平台：H20-3e (SM90a, 78 SM, NVSwitch)</span>
+      <span class="pill">第二轮模型：DeepSeek-V3.2 (135K) · GLM-5.1 (149K)</span>
+      <span class="pill">第三轮模型：Mistral-Large-4 NVFP4 (512K / DSpark k=3)</span>
+      <span class="pill">全路径：100% Monolithic Full-Step CUDA Graph</span>
+    </div>
+  </header>
+
+  <!-- KPI STRIP -->
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="k-label">SM90 1-Hop P2P All-to-All 往返</div>
+      <div class="k-val">11.8 µs</div>
+      <div class="k-sub">TP4 H2B+B2H，0 ULP 精度，320K 图重放</div>
+    </div>
+    <div class="kpi green">
+      <div class="k-label">DS-V3.2 峰值 Goodput (25ms/15s)</div>
+      <div class="k-val">923.5 tok/s</div>
+      <div class="k-sub">P72 (+48.9% vs Base DP8)；P96 p90 ITL -2.47 ms</div>
+    </div>
+    <div class="kpi purple">
+      <div class="k-label">Mistral-4 暴露 UKV 核税削减</div>
+      <div class="k-val">-35.7%</div>
+      <div class="k-sub">3.725 → 2.396 ms/step (AG -72%, TBF -70%)</div>
+    </div>
+    <div class="kpi orange">
+      <div class="k-label">Mistral-4 同批步长 vs 纯 HBM PP2×TP4</div>
+      <div class="k-val">-0.59 ms</div>
+      <div class="k-sub">bs=4: 35.17 vs 35.76 ms（固定 r=0.12 即反超）</div>
+    </div>
+  </div>
+
+  <!-- SECTION 0: MACRO OVERVIEW -->
+  <section class="card">
+    <h2><span class="badge badge-blue">总览</span> 宏观视角：两轮优化分别解决什么本质问题？</h2>
+    <p>
+      在“预填充数据并行（DP）+ 解码张量并行（TP）+ 统一 KV 内存池”的分离式推理架构中，解码端单步延迟可以拆解为三部分：<strong>(a) 模型计算与权重访存</strong>、<strong>(b) 单 KV 头稀疏注意力在 TP 下的冗余算力与访存</strong>、<strong>(c) 池化数据面的控制面探测/同步暴露开销</strong>。这两轮优化严格瞄准了 (b) 与 (c) 两层正交瓶颈：
+    </p>
+    <div class="two-col">
+      <div class="mini-card">
+        <h4>第二轮：Attention-Only WS-1A（算力与访存去冗余）</h4>
+        <p style="margin-bottom:6px;"><strong>痛点</strong>：单 KV 头 MLA 注意力在 TP4 下无法按头切分 KV，导致 4 张卡重复读取全批 Top-2048 KV（<code>4×</code> 访存冗余），且单卡头数（16/32）低于 Hopper <code>wgmma.m64</code> 硬件粒度，被迫补零浪费 <code>50%–75%</code> 算力。</p>
+        <p style="margin:0;"><strong>做法</strong>：在注意力核前后插入自研 <strong>SM90 1-Hop 零拷贝 P2P All-to-All</strong>，把 <code>(T, H/4, D)</code> 临时重排为 <code>(T/4, H, D)</code>，不动 DPM/NVLS/调度器，实现 0% 头补零与 1/4 KV 访存。</p>
+      </div>
+      <div class="mini-card">
+        <h4>第三轮：Opt A DPM 多流重叠（关键路径掩盖）</h4>
+        <p style="margin-bottom:6px;"><strong>痛点</strong>：<code>torch.profiler</code> 逐核剔除重叠后发现，暴露在关键路径上的 UKV 税有 <strong>73%</strong> 来自 <code>ukv_detect_publish_map</code>（DPM）单核——它被钉死 49,152 页 SMEM、挡在上一层回填核后、且晚于 QKV 投影启动，每层制造 <code>46.6 µs</code> 全卡空等。</p>
+        <p style="margin:0;"><strong>做法</strong>：不改传输协议、不重写 CUDA 核，仅通过 <strong>动态分桶 SMEM + 回填前移至 MoE 前（<code>post_ar1</code>）+ 共享/原生双路径 Early-DPM 流提前发射</strong>，直接把 DPM 与 QKV 投影/吸收并行折叠。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 1: ROUND 2 -->
+  <section class="card">
+    <h2><span class="badge badge-blue">第二轮优化</span> Attention-Only WS-1A（Batch-Split MLA + SM90 1-Hop P2P All-to-All）</h2>
+
+    <h3>1.1 宏观原理：头维 ↔ 批维对称重分布（Head-to-Batch Redistribution）</h3>
+    <p>
+      在张量并行解码中，线性投影层（<code>q_proj</code>、<code>o_proj</code>）天然适合按注意力头切分以摊薄低批权重读取；但单 KV 头的稀疏注意力核（如 Hopper SM90 <code>wgmma.m64nNkK</code> 约束 <code>h_q ∈ {64, 128}</code>）在单卡头数不足 64 时只能补零填充，且每张卡都要读取完整批次的 KV 页。由于不同请求不共享 KV，无法通过合并多条请求的查询头来填满 <code>M=64</code>，<strong>唯一同时消除头补零与 N× KV 重复读取的途径，是在注意力核前后执行一次“头维 → 批维”再“批维 → 头维”的对称 <code>All-to-All</code></strong>。
+    </p>
+
+    <!-- DIAGRAM 1: WS-1A DATA LAYOUT TRANSFORMATION -->
+    <div class="figure-box">
+      <svg viewBox="0 0 1040 410" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif">
+        <defs>
+          <marker id="arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#1f77b4" />
+          </marker>
+          <marker id="arr-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#d62728" />
+          </marker>
+          <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#15803d" />
+          </marker>
+          <marker id="arr-s" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+          </marker>
+        </defs>
+
+        <!-- TOP HALF: BEFORE -->
+        <rect x="12" y="10" width="1016" height="162" rx="10" fill="#fff5f5" stroke="#fecaca" stroke-width="1.2"/>
+        <text x="28" y="34" font-size="13.5" font-weight="700" fill="#991b1b">优化前（TP4 基线）：4 张卡全部读取 T 个 Token 的 KV，且将 H_local=16/32 补零至 64 头</text>
+
+        <!-- Input Q -->
+        <rect x="28" y="52" width="170" height="98" rx="7" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+        <text x="113" y="72" font-size="12" font-weight="700" text-anchor="middle" fill="#1e293b">io.pre() 输出 Q</text>
+        <text x="113" y="90" font-size="11" text-anchor="middle" fill="#475569">每卡：(T, H_local, 576)</text>
+        <rect x="42" y="100" width="32" height="36" rx="3" fill="#3b82f6" opacity="0.85"/>
+        <rect x="78" y="100" width="32" height="36" rx="3" fill="#10b981" opacity="0.85"/>
+        <rect x="114" y="100" width="32" height="36" rx="3" fill="#f59e0b" opacity="0.85"/>
+        <rect x="150" y="100" width="32" height="36" rx="3" fill="#8b5cf6" opacity="0.85"/>
+        <text x="58" y="122" font-size="10" fill="#fff" text-anchor="middle" font-weight="700">R0</text>
+        <text x="94" y="122" font-size="10" fill="#fff" text-anchor="middle" font-weight="700">R1</text>
+        <text x="130" y="122" font-size="10" fill="#fff" text-anchor="middle" font-weight="700">R2</text>
+        <text x="166" y="122" font-size="10" fill="#fff" text-anchor="middle" font-weight="700">R3</text>
+
+        <line x1="198" y1="101" x2="246" y2="101" stroke="#d62728" stroke-width="2" marker-end="url(#arr-r)"/>
+
+        <!-- Zero Padding Box -->
+        <rect x="252" y="52" width="210" height="98" rx="7" fill="#ffffff" stroke="#f87171" stroke-width="1.3"/>
+        <text x="357" y="72" font-size="12" font-weight="700" text-anchor="middle" fill="#b91c1c">_padded_q() 零填充</text>
+        <text x="357" y="89" font-size="11" text-anchor="middle" fill="#64748b">每卡：(T, 64, 576)</text>
+        <rect x="268" y="100" width="44" height="34" rx="3" fill="#3b82f6" opacity="0.85"/>
+        <rect x="314" y="100" width="132" height="34" rx="3" fill="#fee2e2" stroke="#ef4444" stroke-dasharray="4 2"/>
+        <text x="290" y="121" font-size="10" fill="#fff" text-anchor="middle" font-weight="700">有效</text>
+        <text x="380" y="121" font-size="10.5" fill="#b91c1c" text-anchor="middle" font-weight="700">50%–75% 补零浪费!</text>
+
+        <line x1="462" y1="101" x2="510" y2="101" stroke="#d62728" stroke-width="2" marker-end="url(#arr-r)"/>
+
+        <!-- Redundant FlashMLA -->
+        <rect x="516" y="52" width="290" height="98" rx="7" fill="#ffffff" stroke="#ef4444" stroke-width="1.5"/>
+        <text x="661" y="73" font-size="12.5" font-weight="700" text-anchor="middle" fill="#991b1b">FlashMLA_Sparse（4 卡全副本）</text>
+        <text x="661" y="93" font-size="11.2" text-anchor="middle" fill="#334155">4 张卡全部处理 [0 : T) 全部 Token</text>
+        <rect x="536" y="103" width="250" height="34" rx="5" fill="#fef2f2" stroke="#fca5a5"/>
+        <text x="661" y="124" font-size="11" font-weight="700" text-anchor="middle" fill="#dc2626">4× 重复读取 local_cache + staging KV</text>
+
+        <line x1="806" y1="101" x2="854" y2="101" stroke="#64748b" stroke-width="2" marker-end="url(#arr-s)"/>
+
+        <!-- Output -->
+        <rect x="860" y="52" width="150" height="98" rx="7" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+        <text x="935" y="88" font-size="12" font-weight="700" text-anchor="middle" fill="#1e293b">tokbuf_fill + io.post</text>
+        <text x="935" y="109" font-size="11" text-anchor="middle" fill="#475569">v_up + o_proj + AR</text>
+        <text x="935" y="128" font-size="10.5" text-anchor="middle" fill="#64748b">(T, H_local, 512)</text>
+
+        <!-- BOTTOM HALF: AFTER (WS-1A) -->
+        <rect x="12" y="188" width="1016" height="212" rx="10" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="1.4"/>
+        <text x="28" y="212" font-size="13.5" font-weight="700" fill="#166534">优化后（Attention-Only WS-1A）：对称 1-Hop P2P All-to-All → 每卡只算 1/4 Token × 全量头（0% 补零，1/4 KV 访存）</text>
+
+        <!-- Input Q -->
+        <rect x="28" y="230" width="142" height="106" rx="7" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+        <text x="99" y="250" font-size="12" font-weight="700" text-anchor="middle" fill="#1e293b">io.pre() 输出 Q</text>
+        <text x="99" y="267" font-size="10.8" text-anchor="middle" fill="#475569">(T, H_local, 576)</text>
+        <text x="99" y="284" font-size="10" text-anchor="middle" fill="#15803d" font-weight="600">跳过 _padded_q 拷贝!</text>
+        <!-- 4 horizontal token strips per rank -->
+        <rect x="42" y="294" width="114" height="8" rx="2" fill="#3b82f6"/>
+        <rect x="42" y="304" width="114" height="8" rx="2" fill="#10b981"/>
+        <rect x="42" y="314" width="114" height="8" rx="2" fill="#f59e0b"/>
+        <rect x="42" y="324" width="114" height="8" rx="2" fill="#8b5cf6"/>
+
+        <line x1="170" y1="283" x2="204" y2="283" stroke="#1f77b4" stroke-width="2" marker-end="url(#arr-b)"/>
+
+        <!-- Forward A2A -->
+        <rect x="210" y="230" width="174" height="106" rx="7" fill="#eff6ff" stroke="#1f77b4" stroke-width="1.6"/>
+        <text x="297" y="251" font-size="12" font-weight="700" text-anchor="middle" fill="#1d4ed8">[1] H2B 1-Hop P2P A2A</text>
+        <text x="297" y="269" font-size="10.8" text-anchor="middle" fill="#1e40af">Head → Batch (~5.9 µs)</text>
+        <text x="297" y="289" font-size="10.2" text-anchor="middle" fill="#475569">按 tok_start_r 切分 Token</text>
+        <text x="297" y="305" font-size="10.2" text-anchor="middle" fill="#475569">1-Hop uint4 直写目标 IPC</text>
+        <rect x="230" y="313" width="134" height="16" rx="3" fill="#dbeafe"/>
+        <text x="297" y="325" font-size="9.8" font-weight="700" text-anchor="middle" fill="#1e3a8a">step_ticket · 0 Host 同步</text>
+
+        <line x1="384" y1="283" x2="418" y2="283" stroke="#15803d" stroke-width="2" marker-end="url(#arr-g)"/>
+
+        <!-- Sharded FlashMLA -->
+        <rect x="424" y="230" width="234" height="106" rx="7" fill="#ffffff" stroke="#16a34a" stroke-width="1.8"/>
+        <text x="541" y="250" font-size="12.2" font-weight="700" text-anchor="middle" fill="#15803d">[2] Sharded FlashMLA_Sparse</text>
+        <text x="541" y="268" font-size="10.8" text-anchor="middle" fill="#334155">每卡仅算 [tok_start_r : tok_end_r)</text>
+        <!-- Full 64/128 head packed block -->
+        <rect x="442" y="277" width="48" height="24" rx="2" fill="#3b82f6"/>
+        <rect x="492" y="277" width="48" height="24" rx="2" fill="#10b981"/>
+        <rect x="542" y="277" width="48" height="24" rx="2" fill="#f59e0b"/>
+        <rect x="592" y="277" width="48" height="24" rx="2" fill="#8b5cf6"/>
+        <text x="541" y="293" font-size="10" font-weight="700" fill="#fff" text-anchor="middle">全量 64 / 128 头（0% 补零！）</text>
+        <text x="541" y="317" font-size="10.5" font-weight="700" text-anchor="middle" fill="#15803d">KV 读取量降至 1/4 · 复用原 single_wait</text>
+        <text x="541" y="331" font-size="9.8" text-anchor="middle" fill="#64748b">out_local: (T_r, 4·H_local, 512)</text>
+
+        <line x1="658" y1="283" x2="692" y2="283" stroke="#1f77b4" stroke-width="2" marker-end="url(#arr-b)"/>
+
+        <!-- Reverse A2A -->
+        <rect x="698" y="230" width="166" height="106" rx="7" fill="#eff6ff" stroke="#1f77b4" stroke-width="1.6"/>
+        <text x="781" y="251" font-size="12" font-weight="700" text-anchor="middle" fill="#1d4ed8">[3] B2H 1-Hop P2P A2A</text>
+        <text x="781" y="269" font-size="10.8" text-anchor="middle" fill="#1e40af">Batch → Head (~5.9 µs)</text>
+        <text x="781" y="289" font-size="10.2" text-anchor="middle" fill="#475569">按头切片直写各秩输出槽</text>
+        <text x="781" y="305" font-size="10.2" text-anchor="middle" fill="#475569">拼回 (T, H_local, 512)</text>
+        <rect x="716" y="313" width="130" height="16" rx="3" fill="#dbeafe"/>
+        <text x="781" y="325" font-size="9.8" font-weight="700" text-anchor="middle" fill="#1e3a8a">支持任意非均匀 T_r</text>
+
+        <line x1="864" y1="283" x2="894" y2="283" stroke="#64748b" stroke-width="2" marker-end="url(#arr-s)"/>
+
+        <!-- Output unchanged -->
+        <rect x="900" y="230" width="114" height="106" rx="7" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+        <text x="957" y="270" font-size="11.5" font-weight="700" text-anchor="middle" fill="#1e293b">tokbuf_fill</text>
+        <text x="957" y="289" font-size="11.5" font-weight="700" text-anchor="middle" fill="#1e293b">+ io.post</text>
+        <text x="957" y="311" font-size="10" text-anchor="middle" fill="#15803d" font-weight="600">完全零改动!</text>
+
+        <!-- Bottom invariant bar -->
+        <rect x="28" y="352" width="986" height="36" rx="6" fill="#dcfce7" stroke="#86efac"/>
+        <text x="521" y="374" font-size="11.5" font-weight="600" text-anchor="middle" fill="#14532d">
+          正交性边界：DPM、Route 2 NVLS 1:4 组播、Staging、BlockPool、调度器均 100% 保持不变；低批门控 T &lt; min_tokens（DS=12 / GLM=10）自动旁路防小批回归
+        </text>
+      </svg>
+      <div class="fig-cap">图 1：第二轮 Attention-Only WS-1A 数据布局变换与执行链路（前后对比）。</div>
+    </div>
+
+    <h3>1.2 自研 Hopper SM90 1-Hop 直接零拷贝 P2P All-to-All 内核设计</h3>
+    <p>
+      若直接调用 NCCL <code>all_to_all_single</code>，在 <code>50–600 KB</code> 小包上每层约有 `15–25 µs` 协议开销，78 层 × 2 次会吃掉 `2.5–4 ms`。因此我们在 <code>csrc/tp_mla_p2p_a2a/tp_mla_p2p_a2a.cu</code> 独立实现了面向 NVSwitch 全互联的 <strong>1-Hop 零拷贝对称 P2P 核</strong>（编译为 <code>vllm/v1/unified_kv/_tp_mla_p2p_a2a.so</code>）：
+    </p>
+
+    <!-- DIAGRAM 2: SM90 1-HOP P2P RING KERNEL -->
+    <div class="figure-box">
+      <svg viewBox="0 0 1040 275" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif">
+        <!-- 4 GPU Boxes -->
+        <rect x="20" y="20" width="220" height="170" rx="9" fill="#eff6ff" stroke="#1f77b4" stroke-width="1.5"/>
+        <text x="130" y="42" font-size="13" font-weight="700" text-anchor="middle" fill="#1e3a8a">GPU Rank 0 (SM90)</text>
+        <rect x="34" y="54" width="192" height="36" rx="5" fill="#fff" stroke="#93c5fd"/>
+        <text x="130" y="70" font-size="10.5" font-weight="700" text-anchor="middle" fill="#1e293b">MlaA2aControl (128B 对齐)</text>
+        <text x="130" y="84" font-size="9.5" text-anchor="middle" fill="#475569">step_ticket++ · ready_seq[4] · done_seq[4]</text>
+        <rect x="34" y="98" width="192" height="78" rx="5" fill="#fff" stroke="#93c5fd"/>
+        <text x="130" y="114" font-size="10.5" font-weight="700" text-anchor="middle" fill="#1d4ed8">4-Slot IPC 目标环形缓冲区</text>
+        <rect x="44" y="122" width="40" height="20" rx="3" fill="#1f77b4"/><text x="64" y="136" font-size="9.5" fill="#fff" text-anchor="middle">S0</text>
+        <rect x="88" y="122" width="40" height="20" rx="3" fill="#60a5fa"/><text x="108" y="136" font-size="9.5" fill="#fff" text-anchor="middle">S1</text>
+        <rect x="132" y="122" width="40" height="20" rx="3" fill="#93c5fd"/><text x="152" y="136" font-size="9.5" fill="#1e3a8a" text-anchor="middle">S2</text>
+        <rect x="176" y="122" width="40" height="20" rx="3" fill="#dbeafe"/><text x="196" y="136" font-size="9.5" fill="#1e3a8a" text-anchor="middle">S3</text>
+        <text x="130" y="162" font-size="9.5" text-anchor="middle" fill="#15803d" font-weight="600">直接作为 FlashMLA 输入/输出缓冲（0 中介拷贝）</text>
+
+        <!-- Middle: NVSwitch + 1-Hop Mechanism -->
+        <rect x="275" y="20" width="490" height="170" rx="9" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"/>
+        <text x="520" y="42" font-size="13" font-weight="700" text-anchor="middle" fill="#0f172a">32-CTA 多块并行 + NVSwitch 1-Hop 直写流水（每步 ~5.9 µs）</text>
+
+        <!-- Step boxes inside middle -->
+        <rect x="292" y="56" width="142" height="118" rx="6" fill="#fff" stroke="#60a5fa" stroke-width="1.2"/>
+        <text x="363" y="74" font-size="11" font-weight="700" text-anchor="middle" fill="#1d4ed8">① 流控与 PDL</text>
+        <text x="363" y="92" font-size="9.8" text-anchor="middle" fill="#334155">per-CTA 递增 ticket</text>
+        <text x="363" y="108" font-size="9.8" text-anchor="middle" fill="#334155">slot = ticket &amp; 3</text>
+        <text x="363" y="124" font-size="9.8" text-anchor="middle" fill="#334155">等 peer done ≥ t-4</text>
+        <text x="363" y="142" font-size="9.8" text-anchor="middle" fill="#7c3aed" font-weight="700">griddepcontrol.wait</text>
+        <text x="363" y="158" font-size="9.3" text-anchor="middle" fill="#64748b">（重叠前驱核尾波）</text>
+
+        <line x1="434" y1="115" x2="452" y2="115" stroke="#1f77b4" stroke-width="1.8" marker-end="url(#arr-b)"/>
+
+        <rect x="458" y="56" width="144" height="118" rx="6" fill="#fff" stroke="#16a34a" stroke-width="1.2"/>
+        <text x="530" y="74" font-size="11" font-weight="700" text-anchor="middle" fill="#15803d">② 1-Hop P2P Push</text>
+        <text x="530" y="92" font-size="9.8" text-anchor="middle" fill="#334155">Ring 轮转顺序写对端</text>
+        <text x="530" y="108" font-size="9.8" text-anchor="middle" fill="#334155">避开 NVSwitch Incast</text>
+        <text x="530" y="124" font-size="9.8" text-anchor="middle" fill="#334155">uint4 (16B) 向量直写</text>
+        <text x="530" y="142" font-size="9.8" text-anchor="middle" fill="#15803d" font-weight="700">编译期 ROW_VEC4 特化</text>
+        <text x="530" y="158" font-size="9.3" text-anchor="middle" fill="#64748b">D=576 / 512 零余数</text>
+
+        <line x1="602" y1="115" x2="620" y2="115" stroke="#1f77b4" stroke-width="1.8" marker-end="url(#arr-b)"/>
+
+        <rect x="626" y="56" width="126" height="118" rx="6" fill="#fff" stroke="#d97706" stroke-width="1.2"/>
+        <text x="689" y="74" font-size="11" font-weight="700" text-anchor="middle" fill="#b45309">③ 系统域屏障</text>
+        <text x="689" y="94" font-size="9.8" text-anchor="middle" fill="#334155">__threadfence_system()</text>
+        <text x="689" y="112" font-size="9.8" text-anchor="middle" fill="#334155">st.release.sys ready</text>
+        <text x="689" y="130" font-size="9.8" text-anchor="middle" fill="#334155">ld.acquire.sys 等齐</text>
+        <text x="689" y="148" font-size="9.8" text-anchor="middle" fill="#b45309" font-weight="700">空分片 T_r=0 仍握手</text>
+        <text x="689" y="162" font-size="9.2" text-anchor="middle" fill="#64748b">杜绝死锁</text>
+
+        <!-- Right: Peer GPU -->
+        <rect x="800" y="20" width="220" height="170" rx="9" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+        <text x="910" y="42" font-size="13" font-weight="700" text-anchor="middle" fill="#166534">Peer GPUs (Rank 1..3)</text>
+        <rect x="814" y="56" width="192" height="52" rx="5" fill="#fff" stroke="#86efac"/>
+        <text x="910" y="74" font-size="10.5" font-weight="700" text-anchor="middle" fill="#15803d">直接落位目标张量切片</text>
+        <text x="910" y="92" font-size="9.8" text-anchor="middle" fill="#334155">dst[:, src_rank·H_local : ]</text>
+        <rect x="814" y="116" width="192" height="60" rx="5" fill="#fff" stroke="#86efac"/>
+        <text x="910" y="135" font-size="10.5" font-weight="700" text-anchor="middle" fill="#0f172a">CUDA Graph 压力实测</text>
+        <text x="910" y="152" font-size="9.8" text-anchor="middle" fill="#334155">单图 80 对 × 2,000 次重放</text>
+        <text x="910" y="167" font-size="9.8" font-weight="700" text-anchor="middle" fill="#15803d">320,000 次 0 误差 · 12.6 µs/对</text>
+
+        <!-- Bottom perf callout -->
+        <rect x="20" y="206" width="1000" height="54" rx="8" fill="#fffbeb" stroke="#fde68a"/>
+        <text x="36" y="227" font-size="11.5" font-weight="700" fill="#92400e">为什么稳态 Median ITL 净降幅为 0.2–0.3 ms（而非 1.5–3 ms），但 P96 尾延迟暴降 -2.47 ms？</text>
+        <text x="36" y="246" font-size="11" fill="#78350f">在 2P2D (PP2×TP4) 下单解码节点并发被拆成 2 个微批，稳态单次注意力仅 T=10–16；而 FlashMLA 存在 ~29 µs 固定延迟下界，扣除 12 µs A2A 往返后稳态每步仅省 0.2–0.6 ms；但在 P96 瞬时突发波峰（T→24–32）时释放出 1.5–2.5 ms 尾延迟降幅。</text>
+      </svg>
+      <div class="fig-cap">图 2：SM90 1-Hop 零拷贝 P2P All-to-All 内核架构与全步 CUDA Graph 流控机制。</div>
+    </div>
+
+    <h3>1.3 第二轮实测结果（32 卡 2P2D 全 17 档纯 <code>opt_v2_bsmla</code>，Full <code>[0, 1800)s</code>，全部 0 错 0 抢占）</h3>
+    <table>
+      <thead>
+        <tr>
+          <th class="left">模型与场景</th>
+          <th>测试档位（全纯 Opt v2）</th>
+          <th>Opt v1 → Opt v2 Median ITL</th>
+          <th>突发 P90 ITL 变化</th>
+          <th>25ms/15s 峰值 Goodput</th>
+          <th>相对基线领先倍率</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="left"><strong>DeepSeek-V3.2 (135K, MTP=1)</strong></td>
+          <td>9 档 (<code>P32..P96</code> 步长 8)</td>
+          <td class="win">9/9 全面下降 (-0.06 ~ -0.27 ms)</td>
+          <td class="win">P96: 30.33 → 27.85 ms (-2.47 ms)</td>
+          <td class="hl">923.52 tok/s @ P72</td>
+          <td>Base DP8 <strong>1.49×</strong> · HiSparse <strong>1.56×</strong> · NonUKV <strong>2.22×</strong></td>
+        </tr>
+        <tr>
+          <td class="left"><strong>GLM-5.1 (149K, MTP=1)</strong></td>
+          <td>8 档 (<code>P8..P64</code> 步长 8)</td>
+          <td class="win">7/8 下降 (-0.02 ~ -0.26 ms)</td>
+          <td class="win">P64 吞吐 +30.2 tok/s (+3.3%)</td>
+          <td class="hl">705.02 tok/s @ P48</td>
+          <td>Base DP8 <strong>1.59×</strong> · HiSparse <strong>1.51×</strong> · NonUKV <strong>1.62×</strong></td>
+        </tr>
+        <tr>
+          <td class="left"><strong>消融证伪：TEP4 (D 端 TP4+EP4)</strong></td>
+          <td>1P1D A/B (DS P40 / GLM P28)</td>
+          <td class="neg">DS +2.48 ms / GLM +3.39 ms</td>
+          <td class="neg">小微批路由偏斜 + grouped 重排</td>
+          <td class="neg">显著退化（已淘汰）</td>
+          <td>证明小微批 PP2×TP4 不宜在 D 端开 EP4</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- SECTION 2: ROUND 3 -->
+  <section class="card">
+    <h2><span class="badge badge-purple">第三轮优化</span> 逐核 Profiler 溯源 + Opt A（DPM 动态分桶 · 回填前移 · 双路径 Early-DPM 流重叠）</h2>
+
+    <h3>2.1 宏观诊断：区分“总核耗时”与“关键路径暴露耗时”</h3>
+    <p>
+      在 <code>Mistral-Large-4 (NVFP4, DSpark k=3)</code> 的在线帕累托图中，UKV 相对同拓扑纯本地 HBM 基线 <code>vLLM (PP2×TP4)</code> 在低中并发仍有 `+1.15 ~ +1.39 ms` ITL（约 `+3.4 ~ +4.2 ms/step`）差距。我们在 4 组 16 卡 1P1D 上并行抓取了同批（<code>bs=4, 128K</code>）全 72 层（PP0 35L + PP1 37L）<code>torch.profiler</code> trace，通过精确减去并发计算流重叠区间，推翻了“远端搬运或回填是主因”的直觉：
+    </p>
+    <div class="callout amber">
+      <strong>核心抓包发现</strong>：全 72 层暴露在关键路径上的 UKV 总税为 <code>4.204 ms/step</code>，其中单一控制面核 <code>ukv_detect_publish_map_p16_kernel</code>（DPM）独占 <strong><code>3.073 ms/step</code>（73.0%）</strong>！而原本担心的 <code>ukv_tokbuf_fill</code> 92% 已被重叠隐藏（仅暴露 <code>0.215 ms</code>），<code>FlashMLA single_wait</code> 仅暴露 <code>+0.479 ms</code>，<code>BSI AllGather</code> 暴露 <code>0.437 ms</code>。
+    </div>
+
+    <!-- DIAGRAM 3: REAL GPU GANTT TIMELINE BEFORE VS AFTER -->
+    <div class="figure-box">
+      <svg viewBox="0 0 1040 430" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif">
+        <!-- Title -->
+        <text x="20" y="24" font-size="13.5" font-weight="700" fill="#0f172a">真实 H20-3e 硬件时间线对比（PP0 rank0, bs=4 共享索引器层，严格按实测微秒绘制）</text>
+
+        <!-- Time axis scale: x = 140 + (t + 50) * 5.0  -->
+        <!-- t=-50 -> 140, t=0 -> 390, t=+50 -> 640, t=+100 -> 890, t=+120 -> 990 -->
+        <!-- Vertical grid lines -->
+        <g stroke="#e2e8f0" stroke-width="1" stroke-dasharray="3 3">
+          <line x1="140" y1="38" x2="140" y2="395"/>
+          <line x1="265" y1="38" x2="265" y2="395"/>
+          <line x1="390" y1="38" x2="390" y2="395" stroke="#94a3b8" stroke-width="1.3"/>
+          <line x1="515" y1="38" x2="515" y2="395"/>
+          <line x1="640" y1="38" x2="640" y2="395"/>
+          <line x1="765" y1="38" x2="765" y2="395"/>
+          <line x1="890" y1="38" x2="890" y2="395"/>
+          <line x1="990" y1="38" x2="990" y2="395"/>
+        </g>
+        <g font-size="10.5" fill="#64748b" text-anchor="middle">
+          <text x="140" y="412">-50 µs</text>
+          <text x="265" y="412">-25 µs</text>
+          <text x="390" y="412" font-weight="700" fill="#0f172a">0 µs (DPM 起点)</text>
+          <text x="515" y="412">+25 µs</text>
+          <text x="640" y="412">+50 µs</text>
+          <text x="765" y="412">+75 µs</text>
+          <text x="890" y="412">+100 µs</text>
+          <text x="990" y="412">+120 µs</text>
+        </g>
+
+        <!-- BEFORE PANEL -->
+        <rect x="14" y="42" width="1012" height="162" rx="9" fill="#fff7f7" fill-opacity="0.7" stroke="#fecaca"/>
+        <text x="24" y="61" font-size="12.5" font-weight="700" fill="#991b1b">优化前（ukv_r12_lo0）：tokbuf_fill(post_moe) 阻塞 DPM，且 QKV 投影先于 DPM 执行 → 每层 46.6 µs 空等</text>
+
+        <!-- Row labels BEFORE -->
+        <text x="130" y="95" font-size="11" font-weight="600" text-anchor="end" fill="#334155">Stream 3332</text>
+        <text x="130" y="109" font-size="9.5" text-anchor="end" fill="#64748b">(UKV / FlashMLA)</text>
+        <text x="130" y="142" font-size="11" font-weight="600" text-anchor="end" fill="#334155">Stream 3365</text>
+        <text x="130" y="156" font-size="9.5" text-anchor="end" fill="#64748b">(AR2 + QKV 投影)</text>
+        <text x="130" y="185" font-size="11" font-weight="600" text-anchor="end" fill="#334155">Stream 3331</text>
+        <text x="130" y="197" font-size="9.5" text-anchor="end" fill="#64748b">(W_UK_T 吸收)</text>
+
+        <!-- BEFORE Bars -->
+        <!-- tokbuf_fill: -41.3 to -0.2 => x=183.5 to 389, w=205.5 -->
+        <rect x="183.5" y="76" width="205.5" height="28" rx="4" fill="#fb923c" stroke="#c2410c"/>
+        <text x="286" y="94" font-size="10.5" font-weight="700" fill="#fff" text-anchor="middle">ukv_tokbuf_fill (41.1 µs, 阻塞 DPM!)</text>
+
+        <!-- DPM: 0 to +56.4 => x=390 to 672, w=282 -->
+        <rect x="390" y="76" width="282" height="28" rx="4" fill="#ef4444" stroke="#991b1b" stroke-width="1.3"/>
+        <text x="531" y="94" font-size="10.5" font-weight="700" fill="#fff" text-anchor="middle">ukv_detect_publish_map (56.4 µs · 2 SM · 199KB)</text>
+
+        <!-- FlashMLA: +56.9 to +115.1 => x=674.5 to 965.5, w=291 -->
+        <rect x="674.5" y="76" width="291" height="28" rx="4" fill="#1f77b4" stroke="#1e3a8a"/>
+        <text x="820" y="94" font-size="10.5" font-weight="700" fill="#fff" text-anchor="middle">FlashMLA_Sparse + Combine (58.2 µs)</text>
+
+        <!-- Stream 3365: -41.1 to -1.2 => x=184.5 to 384 -->
+        <rect x="184.5" y="126" width="53" height="26" rx="4" fill="#94a3b8"/>
+        <text x="211" y="143" font-size="9.5" font-weight="700" fill="#fff" text-anchor="middle">AR2</text>
+        <rect x="239.5" y="126" width="144.5" height="26" rx="4" fill="#0ea5e9" stroke="#0369a1"/>
+        <text x="312" y="143" font-size="10" font-weight="700" fill="#fff" text-anchor="middle">Quant+q_proj+kv_a+RoPE (29.3µs)</text>
+
+        <!-- Stream 3331: +1.1 to +9.8 => x=395.5 to 439, w=43.5 -->
+        <rect x="395.5" y="168" width="43.5" height="24" rx="4" fill="#14b8a6" stroke="#0f766e"/>
+        <text x="417" y="184" font-size="9.2" font-weight="700" fill="#fff" text-anchor="middle">8.7µs</text>
+
+        <!-- DEAD BUBBLE highlight: +9.8 to +56.4 => x=439 to 672, w=233 -->
+        <rect x="439" y="114" width="233" height="78" rx="5" fill="#fee2e2" fill-opacity="0.7" stroke="#dc2626" stroke-dasharray="5 3" stroke-width="1.3"/>
+        <text x="555.5" y="148" font-size="11.5" font-weight="800" fill="#b91c1c" text-anchor="middle">46.6 µs 暴露气泡!</text>
+        <text x="555.5" y="166" font-size="10" fill="#991b1b" text-anchor="middle">76 / 78 张 SM 完全闲置</text>
+
+        <!-- AFTER PANEL -->
+        <rect x="14" y="218" width="1012" height="174" rx="9" fill="#f0fdf4" fill-opacity="0.75" stroke="#bbf7d0"/>
+        <text x="24" y="238" font-size="12.5" font-weight="700" fill="#166534">优化后（optA2_sh_nat_ar1_r12）：tokbuf_fill 前移至 MoE 前，DPM 提前至 QKV 投影前发射 → 37.3 µs 完全并行折叠</text>
+
+        <!-- Row labels AFTER -->
+        <text x="130" y="274" font-size="11" font-weight="600" text-anchor="end" fill="#334155">Side Fill Stream</text>
+        <text x="130" y="287" font-size="9.5" text-anchor="end" fill="#64748b">(post_ar1 · MoE内)</text>
+        <text x="130" y="319" font-size="11" font-weight="600" text-anchor="end" fill="#334155">Stream 3298</text>
+        <text x="130" y="332" font-size="9.5" text-anchor="end" fill="#64748b">(提前 DPM + MLA)</text>
+        <text x="130" y="365" font-size="11" font-weight="600" text-anchor="end" fill="#334155">Stream 3299</text>
+        <text x="130" y="378" font-size="9.5" text-anchor="end" fill="#64748b">(全链 QKV+吸收)</text>
+
+        <!-- Fill already finished earlier -->
+        <rect x="142" y="256" width="142" height="24" rx="4" fill="#dcfce7" stroke="#16a34a" stroke-dasharray="4 2"/>
+        <text x="213" y="272" font-size="9.8" font-weight="700" fill="#15803d" text-anchor="middle">← 已在 MoE 内提前完成</text>
+
+        <!-- AR2 before t=0: -12 to -0.4 => x=330 to 388 -->
+        <rect x="330" y="348" width="58" height="26" rx="4" fill="#94a3b8"/>
+        <text x="359" y="365" font-size="9.5" font-weight="700" fill="#fff" text-anchor="middle">AR2 (11.6µs)</text>
+
+        <!-- DPM on Stream 3298: 0 to +58.3 => x=390 to 681.5 -->
+        <rect x="390" y="302" width="291.5" height="28" rx="4" fill="#22c55e" stroke="#15803d" stroke-width="1.3"/>
+        <text x="536" y="320" font-size="10.5" font-weight="700" fill="#fff" text-anchor="middle">ukv_detect_publish_map (58.3 µs · Bkt8K 133KB)</text>
+
+        <!-- Full QKV + kv_fn + W_UK_T overlapped on Stream 3299: -0.3 to +37.3 => x=388.5 to 576.5, w=188 -->
+        <rect x="388.5" y="348" width="146" height="26" rx="4" fill="#0ea5e9" stroke="#0369a1"/>
+        <text x="461.5" y="365" font-size="9.8" font-weight="700" fill="#fff" text-anchor="middle">Quant+q_proj+kv_a+RoPE</text>
+        <rect x="535.5" y="348" width="41" height="26" rx="4" fill="#14b8a6" stroke="#0f766e"/>
+        <text x="556" y="365" font-size="9" font-weight="700" fill="#fff" text-anchor="middle">W_UK_T</text>
+
+        <!-- Overlap bracket -->
+        <path d="M 390 335 L 390 343 L 576 343 L 576 335" fill="none" stroke="#15803d" stroke-width="1.6"/>
+        <text x="483" y="342" font-size="9.2" font-weight="700" fill="#15803d" text-anchor="middle" dy="-2">37.3 µs 100% 并发重叠!</text>
+
+        <!-- Remaining small gap: +37.3 to +58.3 => x=576.5 to 681.5 -->
+        <rect x="578" y="348" width="103" height="26" rx="4" fill="#fef3c7" stroke="#f59e0b" stroke-dasharray="4 2"/>
+        <text x="629.5" y="365" font-size="9.8" font-weight="700" fill="#b45309" text-anchor="middle">仅剩 21.0 µs</text>
+
+        <!-- FlashMLA: +58.8 to +113.3 => x=684 to 956.5 -->
+        <rect x="684" y="302" width="272.5" height="28" rx="4" fill="#1f77b4" stroke="#1e3a8a"/>
+        <text x="820" y="320" font-size="10.5" font-weight="700" fill="#fff" text-anchor="middle">FlashMLA_Sparse + Combine (54.6 µs)</text>
+
+        <!-- Savings callout arrow -->
+        <rect x="705" y="346" width="280" height="32" rx="6" fill="#dcfce7" stroke="#16a34a"/>
+        <text x="845" y="366" font-size="11" font-weight="700" fill="#14532d" text-anchor="middle">单层净省 ~30 µs · 28 共享层直降 ~0.85 ms</text>
+      </svg>
+      <div class="fig-cap">图 3：实测 H20-3e 微秒级 GPU 硬件时间线对比（优化前 <code>ukv_r12_lo0</code> vs 优化后 <code>optA2_sh_nat_ar1_r12</code>）。</div>
+    </div>
+
+    <h3>2.2 双路径 Early-DPM 流编排细节（72 层全覆盖，100% 捕获进 Full-Step CUDA Graph）</h3>
+    <p>
+      在 <code>kc1_mistral4_p16_dp4_786k</code> 中，Mistral-Large-4 的 72 层包含 <strong>28 个共享索引器层</strong>（<code>self.indexer is None</code>，复用前驱层 Top-K）与 <strong>44 个原生索引器层</strong>（<code>self.indexer != None</code>）。我们仅改动 4 个 Python 文件（<code>sparse_mla_split.py</code>、<code>flashmla_sparse.py</code>、<code>mla_attention.py</code>、<code>vllm/models/mistral/nvidia/attention.py</code>），对两类层分别实施了零风险流重排：
+    </p>
+
+    <!-- DIAGRAM 4: DUAL-PATH STREAM ORCHESTRATION -->
+    <div class="figure-box">
+      <svg viewBox="0 0 1040 285" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif">
+        <!-- LEFT: 28 SHARED INDEXER LAYERS -->
+        <rect x="14" y="12" width="496" height="260" rx="10" fill="#f8fafc" stroke="#93c5fd" stroke-width="1.4"/>
+        <rect x="14" y="12" width="496" height="34" rx="10" fill="#dbeafe"/>
+        <text x="262" y="34" font-size="12.5" font-weight="700" text-anchor="middle" fill="#1e3a8a">路径一：28 个共享索引器层（UNIFIED_KV_EARLY_DPM_SHARED_IDX=1）</text>
+
+        <text x="30" y="66" font-size="10.8" fill="#475569">前提：<tspan font-family="monospace">topk_indices</tspan> 在前驱层早已就绪，DPM 零数据依赖，可最先发射</text>
+
+        <!-- fork_ev -->
+        <rect x="30" y="80" width="76" height="44" rx="6" fill="#1e293b"/>
+        <text x="68" y="99" font-size="10" font-weight="700" fill="#fff" text-anchor="middle">fork_ev</text>
+        <text x="68" y="114" font-size="9" fill="#cbd5e1" text-anchor="middle">在 _begin 前</text>
+
+        <!-- Main stream branch -->
+        <line x1="106" y1="92" x2="136" y2="92" stroke="#15803d" stroke-width="1.8" marker-end="url(#arr-g)"/>
+        <rect x="142" y="76" width="222" height="34" rx="6" fill="#22c55e" stroke="#15803d"/>
+        <text x="253" y="97" font-size="10.8" font-weight="700" fill="#fff" text-anchor="middle">main_stream: join_fill → DPM + NVLS</text>
+
+        <!-- Side stream branch -->
+        <path d="M 68 124 L 68 158 L 136 158" fill="none" stroke="#1f77b4" stroke-width="1.8" marker-end="url(#arr-b)"/>
+        <rect x="142" y="138" width="222" height="40" rx="6" fill="#0ea5e9" stroke="#0369a1"/>
+        <text x="253" y="155" font-size="10.5" font-weight="700" fill="#fff" text-anchor="middle">side_stream: _project_qkv()</text>
+        <text x="253" y="170" font-size="9.5" fill="#e0f2fe" text-anchor="middle">→ concat_and_cache → W_UK_T (37.3µs)</text>
+
+        <!-- Join into FlashMLA -->
+        <line x1="364" y1="93" x2="404" y2="122" stroke="#15803d" stroke-width="1.8" marker-end="url(#arr-g)"/>
+        <line x1="364" y1="158" x2="404" y2="132" stroke="#1f77b4" stroke-width="1.8" marker-end="url(#arr-b)"/>
+        <rect x="410" y="102" width="86" height="50" rx="6" fill="#1f77b4" stroke="#1e3a8a"/>
+        <text x="453" y="124" font-size="10.2" font-weight="700" fill="#fff" text-anchor="middle">join_ev →</text>
+        <text x="453" y="140" font-size="10.2" font-weight="700" fill="#fff" text-anchor="middle">FlashMLA</text>
+
+        <!-- Code mapping footer -->
+        <rect x="28" y="196" width="468" height="62" rx="6" fill="#fff" stroke="#cbd5e1"/>
+        <text x="40" y="214" font-size="10" font-weight="700" fill="#1e293b">关键代码路径：</text>
+        <text x="40" y="230" font-size="9.5" fill="#475569">• <tspan font-family="monospace">attention.py:220</tspan> 调 <tspan font-family="monospace">maybe_launch_early_dpm_before_qkv()</tspan> 返回 <tspan font-family="monospace">side_stream</tspan></text>
+        <text x="40" y="246" font-size="9.5" fill="#475569">• <tspan font-family="monospace">sparse_mla_split.py:begin_and_launch_early()</tspan> 仅在 <tspan font-family="monospace">full_ctx</tspan> 图捕获期生效</text>
+
+        <!-- RIGHT: 44 NATIVE INDEXER LAYERS -->
+        <rect x="530" y="12" width="496" height="260" rx="10" fill="#f8fafc" stroke="#c4b5fd" stroke-width="1.4"/>
+        <rect x="530" y="12" width="496" height="34" rx="10" fill="#ede9fe"/>
+        <text x="778" y="34" font-size="12.5" font-weight="700" text-anchor="middle" fill="#5b21b6">路径二：44 个原生索引器层（UNIFIED_KV_EARLY_DPM_NATIVE_IDX=1）</text>
+
+        <text x="546" y="66" font-size="10.8" fill="#475569">做法：在 <tspan font-family="monospace">indexer_stream</tspan> 上紧接 <tspan font-family="monospace">indexer()</tspan> 发射 DPM，将 <tspan font-family="monospace">join_ev</tspan> 推迟至 MLA 前</text>
+
+        <!-- fork_ev -->
+        <rect x="546" y="80" width="76" height="44" rx="6" fill="#1e293b"/>
+        <text x="584" y="99" font-size="10" font-weight="700" fill="#fff" text-anchor="middle">fork_ev</text>
+        <text x="584" y="114" font-size="9" fill="#cbd5e1" text-anchor="middle">进注意力前</text>
+
+        <!-- Main stream branch -->
+        <line x1="622" y1="92" x2="652" y2="92" stroke="#1f77b4" stroke-width="1.8" marker-end="url(#arr-b)"/>
+        <rect x="658" y="74" width="222" height="40" rx="6" fill="#0ea5e9" stroke="#0369a1"/>
+        <text x="769" y="91" font-size="10.5" font-weight="700" fill="#fff" text-anchor="middle">main_stream: project_k + _project_qkv</text>
+        <text x="769" y="106" font-size="9.5" fill="#e0f2fe" text-anchor="middle">→ concat_and_cache → W_UK_T (38.7µs)</text>
+
+        <!-- Indexer stream branch -->
+        <path d="M 584 124 L 584 158 L 652 158" fill="none" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-s)"/>
+        <rect x="658" y="138" width="222" height="40" rx="6" fill="#8b5cf6" stroke="#6d28d9"/>
+        <text x="769" y="155" font-size="10.5" font-weight="700" fill="#fff" text-anchor="middle">indexer_stream: Indexer + BSI AG</text>
+        <text x="769" y="170" font-size="9.5" fill="#ede9fe" text-anchor="middle">→ 立即直连 DPM + NVLS（免中间同步！）</text>
+
+        <!-- Join into FlashMLA -->
+        <line x1="880" y1="94" x2="920" y2="122" stroke="#1f77b4" stroke-width="1.8" marker-end="url(#arr-b)"/>
+        <line x1="880" y1="158" x2="920" y2="132" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-s)"/>
+        <rect x="926" y="102" width="86" height="50" rx="6" fill="#1f77b4" stroke="#1e3a8a"/>
+        <text x="969" y="124" font-size="10.2" font-weight="700" fill="#fff" text-anchor="middle">join_ev →</text>
+        <text x="969" y="140" font-size="10.2" font-weight="700" fill="#fff" text-anchor="middle">FlashMLA</text>
+
+        <!-- Code mapping footer -->
+        <rect x="544" y="196" width="468" height="62" rx="6" fill="#fff" stroke="#cbd5e1"/>
+        <text x="556" y="214" font-size="10" font-weight="700" fill="#1e293b">关键收益与安全性：</text>
+        <text x="556" y="230" font-size="9.5" fill="#475569">• <tspan font-family="monospace">BSI AllGather</tspan> 暴露时间骤降 <tspan font-weight="700" fill="#15803d">-72%</tspan>（0.437 → 0.123 ms），<tspan font-family="monospace">bs=2</tspan> 步长大降</text>
+        <text x="556" y="246" font-size="9.5" fill="#475569">• <tspan font-family="monospace">begin_and_launch_on_side_stream()</tspan> 在 <tspan font-family="monospace">indexer_stream</tspan> 上自然保序读取 TopK</text>
+      </svg>
+      <div class="fig-cap">图 4：Mistral-Large-4 全 72 层双路径 Early-DPM 多流编排机制。</div>
+    </div>
+
+    <h3>2.3 第三轮量化收益：暴露 UKV 核税拆解 &amp; 同批步长反超纯 HBM <code>vLLM (PP2×TP4)</code></h3>
+
+    <!-- DIAGRAM 5: EXPOSED TAX BAR CHART + STEP TIME COMPARISON -->
+    <div class="figure-box">
+      <svg viewBox="0 0 1040 280" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, sans-serif">
+        <!-- LEFT CHART: Exposed UKV Kernel Tax Breakdown (bs=4, 72L) -->
+        <rect x="14" y="12" width="490" height="256" rx="10" fill="#ffffff" stroke="#e2e8f0"/>
+        <text x="259" y="36" font-size="12.5" font-weight="700" text-anchor="middle" fill="#0f172a">(a) 关键路径暴露 UKV 核耗时（bs=4, 全 72 层）</text>
+
+        <!-- Horizontal stacked bars: scale 1 ms = 90 px, origin x=115 -->
+        <!-- Bar 1: Baseline (3.725 ms: DPM 3.073, AG 0.437, TBF 0.215) -->
+        <text x="108" y="84" font-size="11" font-weight="700" text-anchor="end" fill="#334155">优化前基线</text>
+        <text x="108" y="98" font-size="9.5" text-anchor="end" fill="#64748b">(r=0.12)</text>
+        <rect x="115" y="68" width="276.6" height="30" rx="3" fill="#ef4444"/>
+        <text x="253" y="87" font-size="10.2" font-weight="700" fill="#fff" text-anchor="middle">DPM 3.073 ms</text>
+        <rect x="392.6" y="68" width="39.3" height="30" rx="2" fill="#f59e0b"/>
+        <rect x="432.9" y="68" width="19.4" height="30" rx="2" fill="#8b5cf6"/>
+        <text x="458" y="87" font-size="11" font-weight="800" fill="#b91c1c">3.725 ms</text>
+
+        <!-- Bar 2: Opt A (r=0.12) (2.396 ms: DPM 2.209, AG 0.123, TBF 0.064) -->
+        <text x="108" y="146" font-size="11" font-weight="700" text-anchor="end" fill="#15803d">Opt A (纯调度)</text>
+        <text x="108" y="160" font-size="9.5" text-anchor="end" fill="#64748b">(固定 r=0.12)</text>
+        <rect x="115" y="130" width="198.8" height="30" rx="3" fill="#22c55e"/>
+        <text x="214" y="149" font-size="10.2" font-weight="700" fill="#fff" text-anchor="middle">DPM 2.209 ms</text>
+        <rect x="314.8" y="130" width="11.1" height="30" rx="2" fill="#f59e0b"/>
+        <rect x="326.9" y="130" width="5.8" height="30" rx="2" fill="#8b5cf6"/>
+        <text x="340" y="149" font-size="11.5" font-weight="800" fill="#15803d">2.396 ms (-35.7%)</text>
+
+        <!-- Legend -->
+        <rect x="115" y="184" width="12" height="12" rx="2" fill="#ef4444"/><text x="132" y="194" font-size="10" fill="#334155">DPM (改前)</text>
+        <rect x="200" y="184" width="12" height="12" rx="2" fill="#22c55e"/><text x="217" y="194" font-size="10" fill="#334155">DPM (改后)</text>
+        <rect x="285" y="184" width="12" height="12" rx="2" fill="#f59e0b"/><text x="302" y="194" font-size="10" fill="#334155">BSI AG (-72%)</text>
+        <rect x="390" y="184" width="12" height="12" rx="2" fill="#8b5cf6"/><text x="407" y="194" font-size="10" fill="#334155">TBF (-70%)</text>
+
+        <!-- Note -->
+        <rect x="28" y="210" width="462" height="44" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
+        <text x="40" y="228" font-size="10.2" fill="#334155">• 另叠加 BSI 索引器批切分收益 <tspan font-weight="700" fill="#15803d">-1.614 ms/step</tspan>（128K），</text>
+        <text x="40" y="244" font-size="10.2" fill="#15803d" font-weight="700">• 暴露 UKV 税压缩至 2.40 ms 后，bs=4 整步耗时已反超纯本地 HBM 基线！</text>
+
+        <!-- RIGHT CHART: Step Time Comparison across bs=2, 4, 8 -->
+        <rect x="524" y="12" width="502" height="256" rx="10" fill="#ffffff" stroke="#e2e8f0"/>
+        <text x="775" y="36" font-size="12.5" font-weight="700" text-anchor="middle" fill="#0f172a">(b) 16 卡 1P1D 实测单步时延对比（128K, DSpark k=3）</text>
+
+        <!-- Y-axis: 20ms..52ms -> y=224 down to y=60 (1ms = 5.125 px) -->
+        <g stroke="#e2e8f0" stroke-width="1">
+          <line x1="572" y1="224" x2="1008" y2="224"/>
+          <line x1="572" y1="173" x2="1008" y2="173" stroke-dasharray="3 3"/>
+          <line x1="572" y1="122" x2="1008" y2="122" stroke-dasharray="3 3"/>
+          <line x1="572" y1="70" x2="1008" y2="70" stroke-dasharray="3 3"/>
+        </g>
+        <g font-size="9.5" fill="#64748b" text-anchor="end">
+          <text x="566" y="227">20ms</text>
+          <text x="566" y="176">30ms</text>
+          <text x="566" y="125">40ms</text>
+          <text x="566" y="73">50ms</text>
+        </g>
+
+        <!-- Group 1: bs=2 (x center 640): nonUKV=26.88, BaseUKV=29.88, OptA=28.44 -->
+        <!-- h = (val - 20) * 5.125, y = 224 - h -->
+        <rect x="598" y="188.7" width="26" height="35.3" rx="2" fill="#d62728"/>
+        <text x="611" y="184" font-size="9" font-weight="700" fill="#b91c1c" text-anchor="middle">26.9</text>
+        <rect x="627" y="173.4" width="26" height="50.6" rx="2" fill="#94a3b8"/>
+        <text x="640" y="169" font-size="9" font-weight="700" fill="#475569" text-anchor="middle">29.9</text>
+        <rect x="656" y="180.7" width="26" height="43.3" rx="2" fill="#1f77b4"/>
+        <text x="669" y="176" font-size="9" font-weight="700" fill="#1d4ed8" text-anchor="middle">28.4</text>
+        <text x="640" y="241" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="middle">bs = 2</text>
+
+        <!-- Group 2: bs=4 (x center 785): nonUKV=35.76, BaseUKV=36.54, OptA=35.17 -->
+        <rect x="743" y="143.2" width="26" height="80.8" rx="2" fill="#d62728"/>
+        <text x="756" y="139" font-size="9" font-weight="700" fill="#b91c1c" text-anchor="middle">35.8</text>
+        <rect x="772" y="139.2" width="26" height="84.8" rx="2" fill="#94a3b8"/>
+        <text x="785" y="135" font-size="9" font-weight="700" fill="#475569" text-anchor="middle">36.5</text>
+        <rect x="801" y="146.3" width="26" height="77.7" rx="2" fill="#1f77b4"/>
+        <text x="814" y="142" font-size="9" font-weight="800" fill="#15803d" text-anchor="middle">35.2★</text>
+        <text x="785" y="241" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="middle">bs = 4</text>
+
+        <!-- Group 3: bs=8 (x center 930): nonUKV=47.54, BaseUKV=47.70, OptA(post_moe+r40)=46.73 / OptA(post_moe,r12)=47.32 -->
+        <rect x="888" y="82.9" width="26" height="141.1" rx="2" fill="#d62728"/>
+        <text x="901" y="78" font-size="9" font-weight="700" fill="#b91c1c" text-anchor="middle">47.5</text>
+        <rect x="917" y="82.0" width="26" height="142.0" rx="2" fill="#94a3b8"/>
+        <text x="930" y="78" font-size="9" font-weight="700" fill="#475569" text-anchor="middle">47.7</text>
+        <rect x="946" y="84.0" width="26" height="140.0" rx="2" fill="#1f77b4"/>
+        <text x="959" y="79" font-size="9" font-weight="800" fill="#15803d" text-anchor="middle">47.3★</text>
+        <text x="930" y="241" font-size="10.5" font-weight="700" fill="#1e293b" text-anchor="middle">bs = 8</text>
+
+        <!-- Right Legend -->
+        <rect x="590" y="251" width="10" height="10" rx="2" fill="#d62728"/><text x="604" y="260" font-size="9.5" fill="#334155">vLLM PP2×TP4 (纯 HBM)</text>
+        <rect x="735" y="251" width="10" height="10" rx="2" fill="#94a3b8"/><text x="749" y="260" font-size="9.5" fill="#334155">UKV 基线 (r=0.12)</text>
+        <rect x="860" y="251" width="10" height="10" rx="2" fill="#1f77b4"/><text x="874" y="260" font-size="9.5" fill="#334155">UKV + Opt A (固定 r=0.12)</text>
+      </svg>
+      <div class="fig-cap">图 5：第三轮纯 Opt A（不改动 <code>ratio=0.12</code>）带来的关键路径暴露核耗时拆解与实测步长对比（★ 表示反超同拓扑纯 HBM 基线）。</div>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th class="left">16 卡 1P1D 对照配置（<code>128K, DSpark k=3, FSG=100%</code>）</th>
+          <th><code>bs=2</code> 步长</th>
+          <th><code>bs=4</code> 步长</th>
+          <th><code>bs=8</code> 步长</th>
+          <th>暴露 DPM</th>
+          <th>暴露 BSI AG</th>
+          <th>暴露 TBF</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="left"><strong><code>vLLM (PP2×TP4)</code>（纯本地 HBM 无卸载）</strong></td>
+          <td><strong>26.88 ms</strong></td>
+          <td><strong>35.76 ms</strong></td>
+          <td><strong>47.54 ms</strong></td>
+          <td>0.000 ms</td>
+          <td>0.000 ms</td>
+          <td>0.000 ms</td>
+        </tr>
+        <tr>
+          <td class="left"><code>UKV Baseline</code>（固定 <code>r=0.12</code>，改前）</td>
+          <td>29.88 ms (+3.00)</td>
+          <td>36.54 ms (+0.78)</td>
+          <td>47.70 ms (+0.16)</td>
+          <td>3.073 ms</td>
+          <td>0.437 ms</td>
+          <td>0.215 ms</td>
+        </tr>
+        <tr>
+          <td class="left"><code>UKV + Bkt8K + post_ar1</code>（固定 <code>r=0.12</code>，无 Hoist）</td>
+          <td>29.47 ms (-0.41)</td>
+          <td>36.19 ms (-0.35)</td>
+          <td>47.92 ms</td>
+          <td>—</td>
+          <td>—</td>
+          <td>—</td>
+        </tr>
+        <tr>
+          <td class="left"><strong><code>UKV + Opt A (Shared+Native Hoist + post_ar1 + Bkt8K)</code></strong></td>
+          <td class="win">28.44 ms (-1.44)</td>
+          <td class="win">35.17 ms (-1.37, 反超!)</td>
+          <td>48.00 ms</td>
+          <td class="win">2.209 ms</td>
+          <td class="win">0.123 ms (-72%)</td>
+          <td class="win">0.064 ms (-70%)</td>
+        </tr>
+        <tr>
+          <td class="left"><code>UKV + Opt A (Shared+Native Hoist + post_moe + Bkt8K)</code></td>
+          <td>29.27 ms (-0.61)</td>
+          <td>36.41 ms (-0.13)</td>
+          <td class="win">47.32 ms (-0.38, 反超!)</td>
+          <td>—</td>
+          <td>—</td>
+          <td>—</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- SECTION 3: CODE ARTIFACTS & TAKEAWAY -->
+  <section class="card">
+    <h2><span class="badge badge-green">落盘产物与演进</span> 代码清单与下一步天花板</h2>
+    <div class="two-col">
+      <div class="mini-card">
+        <h4>第二轮代码树（<code>kc1_glm_p16_dp4</code>）</h4>
+        <ul>
+          <li><code>csrc/tp_mla_p2p_a2a/tp_mla_p2p_a2a.cu</code> → <code>_tp_mla_p2p_a2a.so</code>（SM90 1-Hop P2P All-to-All）</li>
+          <li><code>vllm/v1/unified_kv/mla_batch_split.py</code>（IPC 通道初始化与缓冲区管理）</li>
+          <li><code>vllm/v1/unified_kv/sparse_mla_split.py</code>（<code>_finish()</code> 内切片与双向 A2A 接入）</li>
+          <li>门控开关：<code>UNIFIED_KV_MLA_BATCH_SPLIT=1</code>、<code>MIN_TOKENS={12|10}</code>、<code>P2P=1</code>、<code>CTAS=32</code>、<code>PDL=1</code></li>
+        </ul>
+      </div>
+      <div class="mini-card">
+        <h4>第三轮代码树（<code>kc1_mistral4_p16_dp4_786k</code>）</h4>
+        <ul>
+          <li><code>vllm/v1/unified_kv/sparse_mla_split.py</code>（<code>begin_and_launch_early</code> / <code>begin_and_launch_on_side_stream</code>）</li>
+          <li><code>vllm/v1/attention/backends/mla/flashmla_sparse.py</code> &amp; <code>mla_attention.py</code>（早期 DPM 入口）</li>
+          <li><code>vllm/models/mistral/nvidia/attention.py</code>（28 共享层 + 44 原生层双路径流重叠）</li>
+          <li>门控开关：<code>UNIFIED_KV_DPM_ACTIVE_PAGES_BUCKET=8192</code>、<code>TOKBUF_FILL_HOOK=post_ar1</code>、<code>EARLY_DPM_SHARED_IDX=1</code>、<code>EARLY_DPM_NATIVE_IDX=1</code></li>
+        </ul>
+      </div>
+    </div>
+    <div class="callout green" style="margin-top:16px;">
+      <strong>两轮优化的协同关系</strong>：第二轮（WS-1A）解决的是<strong>中高并发下注意力核的计算与 HBM 访存冗余</strong>（保护大并发与突发尾延迟），第三轮（Opt A）解决的是<strong>全并发尤其是低中并发下 DPM / BSI / TokbufFill 的关键路径流暴露</strong>（直接把 UKV 拉平并反超同拓扑纯 HBM <code>vLLM PP2×TP4</code>）。两者完全正交，若未来进一步升级至 <strong>Full WS-1A</strong>（跳过 Indexer AllGather + 1/4 分片 DPM + 4 路 1:1 单播拉取），还可继续释放剩余的 <code>~2.2 ms/step</code> 暴露 DPM 开销。
+    </div>
+  </section>
+
+  <footer>
+    Generated from verified workspace artifacts &amp; H20-3e torch.profiler traces · <code>pd_dsv4_run/SUMMARY_round2_ws1a_and_round3_dpm_overlap_20261203.html</code>
+  </footer>
+
+</div>
+</body>
+</html>

@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>Mooncake store 的 key、读取量与“碎 key”：M3 vs M2 详解</title>
+<style>
+body{font:14.5px/1.7 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1080px;margin:28px auto;padding:0 22px;color:#1f2328}
+h1{font-size:23px;margin-bottom:4px} h2{font-size:18.5px;border-bottom:1px solid #d0d7de;padding-bottom:5px;margin-top:38px}
+h3{font-size:15.5px;margin-top:24px}
+.sub{color:#57606a;font-size:13px}
+.tldr{background:#f0f7ff;border-left:4px solid #0969da;padding:10px 16px;margin:16px 0}
+.warn{background:#fff8e6;border-left:4px solid #d4a72c;padding:10px 16px;margin:16px 0}
+.ok{background:#effaf1;border-left:4px solid #2da44e;padding:10px 16px;margin:16px 0}
+table{border-collapse:collapse;margin:10px 0;font-size:13.5px}
+th,td{border:1px solid #d0d7de;padding:5px 10px;text-align:right;vertical-align:top}
+th{background:#f6f8fa} td.l,th.l{text-align:left}
+code{background:#f6f8fa;padding:1px 5px;border-radius:3px;font-size:12.5px}
+.key{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;background:#f6f8fa;padding:8px 12px;border-radius:6px;overflow-x:auto;white-space:nowrap}
+.key b{color:#0969da} .key i{color:#8250df;font-style:normal} .key u{color:#cf222e;text-decoration:none}
+svg text{font-family:-apple-system,"PingFang SC",sans-serif}
+.fig{border:1px solid #eaeef2;border-radius:6px;padding:10px;margin:12px 0;background:#fff}
+.cap{color:#57606a;font-size:12.5px;margin-top:4px}
+ol li,ul li{margin:3px 0}
+.eq{background:#f6f8fa;padding:8px 14px;border-radius:6px;font-family:ui-monospace,Menlo,monospace;font-size:13px;margin:8px 0}
+</style>
+</head>
+<body>
+
+<h1>Mooncake store 的 key、读取量与“碎 key”：M3 vs M2 详解</h1>
+<div class="sub">双机完整 DeepSeek V4 Pro · AgentX p64 · 诊断重跑（2026-10-31 11:45，甲对 M3 unified KV / 丙对 M2 原生，均为 PP2×TP4，P 端 MooncakeStore 600 GB）· 数据取 30 分钟发送窗口</div>
+
+<div class="tldr">
+<b>三个问题的直接回答</b>
+<ol>
+<li><b>key 是什么？</b> 是分布式 KV 存储里“一个对象的名字”。每个对象（value）装的是：<b>某一个 GPU worker 上、某一个 KV 缓存组、某一个 KV 块</b>的全部字节。key 本身只是一串约 170 字节的字符串，用来寻址。</li>
+<li><b>读取量 653 GB / 136 GB 统计的是什么？</b> 只是<b>对象内容（KV 数据本身）的字节数</b>，不含 key 字符串。“token”也不是另外读的东西——token 的 KV 就是对象内容。</li>
+<li><b>为什么 M3 读得多 4.8 倍？</b> 不是因为 key 碎。两种模式每个 worker 每 256 个 token 读的字节<b>一字节不差（706,048 B）</b>；差别在于<b>从 store 读回的 token 数</b>：M3 2,714 万、M2 596 万（4.55 倍）。M2 的前缀 87% 直接留在 P 的显存里复用，根本不用读 store；M3 的本地前缀被挤掉，89% 只能从 store 读回。</li>
+</ol>
+“碎”影响的是<b>对象个数</b>（M3 每 token 2.0 个 key，M2 每 30 个 token 才 1 个，61 倍），而不是字节数。
+</div>
+
+<h2>1. 通用原理</h2>
+
+<h3>1.1 键值对象存储：名字和内容是两回事</h3>
+<p>分布式 KV 缓存池是一个<b>键值对象存储</b>：写入时提交 (名字, 内容)，读取时按名字取回内容。名字只用于寻址——客户端先把一批名字发给元数据服务查到对象所在的内存段，再用 RDMA 把内容直接读进 GPU 显存。<b>“读取了多少字节”统计的是内容</b>；名字的字符串开销是另一笔、很小的元数据开销，通常不计入。</p>
+
+<h3>1.2 缓存的复用单元：块，以及块的“组”</h3>
+<p>推理引擎的 KV 缓存按固定 token 数切成<b>块</b>；块的内容由它所在位置之前的全部 token 决定，所以用前缀的哈希作为块的身份，同一前缀的块可以在不同请求间复用。混合注意力模型里，不同类型的层（全注意力、滑动窗口、压缩器状态……）的 KV 形状不同，引擎把形状相同的层归为一个<b>组</b>，一个组共用一张块表、一种块大小。存到外部缓存时，自然的对象粒度就是<b>“一个组的一个块”</b>，对象内容是这个组里各层在该块上的数据拼在一起。</p>
+
+<h3>1.3 同样的字节可以切成很多或很少个对象</h3>
+<p>同一段前缀的 KV 总字节数由模型结构决定（层数 × 每层每 token 的字节），与怎么切无关。但对象个数取决于切分方式：</p>
+<div class="eq">每 token 的对象数 = Σ<sub>每个组</sub> 1 / 该组块大小（token）&nbsp;&nbsp;&nbsp; 每 token 的字节数 = Σ<sub>每个组</sub> 该组每块字节 / 该组块大小</div>
+<p>把多层合在一个大组里（块大、组少）→ 对象少而大；每层单独成组、块又小 → 对象多而小。对象多会放大每个对象的固定成本（元数据查询、描述符构造、RPC 中逐 key 的处理），但<b>不改变要搬运的字节数</b>。</p>
+
+<h3>1.4 读取量 = 从外部缓存命中的 token 数 × 每 token 字节数</h3>
+<p>一个请求的前缀可以从三个地方来：本 GPU 的前缀缓存（零搬运）、外部缓存（要读回）、重新计算。读取量只和“外部缓存命中的那部分 token”成正比。两个系统每 token 字节相同时，读取量之比就等于外部命中 token 之比——<b>本地缓存留得住的系统，外部读取量就小</b>。</p>
+
+<h3>1.5 张量并行下的副本读取</h3>
+<p>MLA 类注意力的压缩 KV 在张量并行的各 rank 上是<b>复制的</b>（每个 rank 都要完整的 latent KV）。外部缓存里只存一份（各 rank 分摊写入），但读取时<b>每个 rank 都要把整份读进自己的显存</b>，所以按 rank 累计的读取字节 = 一份逻辑 KV × TP 数。这对两种模式是同一个系数，不影响比较。</p>
+
+<h2>2. 映射到本仓库：key 与 value 的具体内容</h2>
+
+<h3>2.1 key 的格式</h3>
+<p>由 <code>vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/data.py</code> 的 <code>PoolKey.build_prefix()</code> / <code>build_key_string()</code> 生成；PP&gt;1 时 <code>worker.py</code> 再加上层切分指纹前缀：</p>
+<div class="key"><b>ppsplit:&lt;16 位层切分指纹&gt;</b>@<i>b5968e9190ef611bbf34a7229255be88a0e937c1</i>@tp_rank:<u>0</u>@pcp0@dcp0@pp_rank:<u>0</u>@group:<u>12</u>@<b>&lt;块哈希 hex&gt;</b></div>
+<table>
+<tr><th class="l">字段</th><th class="l">含义</th></tr>
+<tr><td class="l"><code>ppsplit:…</code></td><td class="l">PP 的层切分指纹：切法不同的部署永不共用 key（每个阶段的对象只含本阶段的层）</td></tr>
+<tr><td class="l">模型名</td><td class="l">模型目录名（这里是 Pro 快照的 commit sha）</td></tr>
+<tr><td class="l"><code>tp_rank:0</code></td><td class="l">DSv4 按 MLA 处理：<code>num_kv_head=1 &lt; tp_size</code>，于是 <code>put_step = tp_size</code>、<code>head_or_tp_rank = 0</code>——同一阶段 4 个 TP rank <b>共用一套 key</b>，写入按块轮流分摊，读取时每个 rank 都读全套（§1.5）</td></tr>
+<tr><td class="l"><code>pp_rank</code></td><td class="l">流水线阶段（0 = 层 0–30，1 = 层 31–60）</td></tr>
+<tr><td class="l"><code>group</code></td><td class="l">KV 缓存组号（§2.3）</td></tr>
+<tr><td class="l">块哈希</td><td class="l">该块所在前缀的哈希：前缀相同 → key 相同 → 可复用</td></tr>
+</table>
+<p>整串约 170 字节。<b>它只是名字</b>。</p>
+
+<h3>2.2 value：一个 worker、一个组、一个块的各层切片</h3>
+<p><code>ChunkedTokenDatabase.prepare_value()</code>（每个组一个实例，<code>worker.py</code> 的 <code>token_databases</code>）为每个块给出一组 GPU 地址和长度：该组在本 worker 上每一层的那一页。读取时 <code>KVCacheStoreRecvingThread._handle_request()</code> 对每个组、每个需要的块生成一个 key，按每批 ≤ <code>max_keys_per_batch</code> 个 key 调用一次 <code>batch_get</code>，把对象内容经 RDMA 直接写到这些地址。读取量指标 <code>vllm:mooncake_store_operation_bytes_total{operation="load_get"}</code> 记的是 <code>_record_operation("load_get", …, num_bytes=batch_bytes)</code>，即这批所有对象内容长度之和——<b>不含 key 字符串</b>。</p>
+
+<h3>2.3 两种模式的组划分（P 的 PP 阶段 0；阶段 1 对称）</h3>
+<p>启动日志 <code>packed group …</code> 与 worker 的 <code>Registered KV caches … bytes per group block</code>：</p>
+<table>
+<tr><th class="l">模式</th><th class="l">组</th><th>层数</th><th>块大小（token）</th><th>每块对象字节（本 worker）</th><th class="l">store 读取时</th></tr>
+<tr><td class="l" rowspan="4">M2 原生</td><td class="l">组 0：全部压缩全注意力 + indexer</td><td>46</td><td>256</td><td>706,048</td><td class="l">读整个前缀</td></tr>
+<tr><td class="l">组 1–2：滑动窗口（SWA）</td><td>16 / 15</td><td>64</td><td>598,016 / 560,640</td><td class="l">只读窗口内几块</td></tr>
+<tr><td class="l">组 3：C128 压缩器状态</td><td>16</td><td>8</td><td>524,288</td><td class="l">只读末尾</td></tr>
+<tr><td class="l">组 4：C4 压缩器状态</td><td>30</td><td>4</td><td>614,400</td><td class="l">只读末尾</td></tr>
+<tr><td class="l" rowspan="4">M3 unified KV</td><td class="l">组 0：C4 indexer + C128A（31 层合 1 组）</td><td>31</td><td>256</td><td>145,408</td><td class="l">读整个前缀</td></tr>
+<tr><td class="l"><b>组 1–15：每个 C4A 层单独一组</b></td><td>1 × 15</td><td><b>64</b></td><td><b>9,344</b> × 15</td><td class="l">读整个前缀</td></tr>
+<tr><td class="l">SWA 组（4 个，8/8/8/7 层）</td><td>31</td><td>64</td><td>299,008 / 261,632</td><td class="l">只读窗口内几块</td></tr>
+<tr><td class="l">压缩器状态组（5 个）</td><td>—</td><td>8 / 4</td><td>122,880–262,144</td><td class="l">只读末尾</td></tr>
+</table>
+<p><b>为什么 unified KV 要把 15 个 C4A 层拆成 15 个组？</b> 部分驻留要求<b>每个 C4A 层独立决定哪些页常驻在 D、哪些留在 P</b>（按稀疏注意力的热度），所以每层必须有自己的块表；块也取 64 token 以便按页换入换出。这是 unified KV 的设计需要；代价是外部缓存的对象粒度随之变细。</p>
+
+<h2>3. 每 256 个 token，一个 worker 读什么</h2>
+
+<div class="fig">
+<svg viewBox="0 0 1000 250" width="100%">
+  <text x="10" y="22" font-size="14" font-weight="600">一个 worker、256 个 token 的前缀（主体部分：读整个前缀的那些组）</text>
+  <!-- M2 -->
+  <text x="10" y="70" font-size="13" font-weight="600">M2 原生</text>
+  <rect x="120" y="50" width="840" height="34" fill="#59a14f"/>
+  <text x="540" y="72" font-size="12.5" fill="#fff" text-anchor="middle">1 个 key · 组 0 · 706,048 B（46 层合在一个对象里）</text>
+  <!-- M3 -->
+  <text x="10" y="140" font-size="13" font-weight="600">M3 unified KV</text>
+  <rect x="120" y="120" width="173" height="34" fill="#4e79a7"/>
+  <text x="206" y="142" font-size="11.5" fill="#fff" text-anchor="middle">1 key · 组 0 · 145,408 B</text>
+  <g id="c4a">
+  </g>
+  <text x="625" y="178" font-size="12" text-anchor="middle" fill="#57606a">60 个 key = 15 个 C4A 组 × 4 块（每块 64 token）× 9,344 B = 560,640 B</text>
+  <text x="10" y="215" font-size="12.5">合计：M2 706,048 B / 1 个 key；M3 145,408 + 560,640 = <b>706,048 B / 61 个 key</b> —— 字节完全相同，key 数 61 倍</text>
+  <text x="10" y="238" font-size="12" fill="#57606a">（每 token 2,758 B/worker；两个阶段 × 4 个 TP rank = 8 个 worker 都读 → 约 22 KB/token，再加 SWA 窗口和状态末尾的少量固定开销）</text>
+</svg>
+<script>
+(function(){var g=document.getElementById('c4a');var ns='http://www.w3.org/2000/svg';var x0=295,w=(960-x0)/60;
+for(var i=0;i<60;i++){var r=document.createElementNS(ns,'rect');r.setAttribute('x',(x0+i*w).toFixed(1));r.setAttribute('y','120');
+r.setAttribute('width',(w-1).toFixed(1));r.setAttribute('height','34');r.setAttribute('fill',i%4==0?'#e15759':'#f28e8c');g.appendChild(r);}})();
+</script>
+<div class="cap">图 1 · 同一段前缀在两种模式下被切成的对象。字节数来自 P worker 启动日志 <code>bytes per group block</code>（阶段 0；阶段 1 为 144,240 + 15×9,344，同理）。</div>
+</div>
+
+<h3>3.1 由组划分推出的数字与实测完全吻合</h3>
+<table>
+<tr><th class="l">量</th><th>M2 原生</th><th>M3 unified KV</th><th>M3 / M2</th><th class="l">推导（每 worker）</th></tr>
+<tr><td class="l">每 token 的 key 数（8 个 worker 合计）· 推导</td><td>8/256 = 0.031</td><td>8 × (1/256 + 15/64) = 1.91</td><td>61×</td><td class="l">主体组；SWA / 状态组每请求只读几块</td></tr>
+<tr><td class="l">每 token 的 key 数 · <b>实测</b></td><td>0.0326（每 30.7 token 1 个）</td><td><b>2.00</b></td><td><b>61.3×</b></td><td class="l">窗口内 load_get keys ÷ store 命中 token</td></tr>
+<tr><td class="l">每 token 字节（主体）· 推导</td><td>8 × 2,758 = 22.1 KB</td><td>8 × 2,758 = 22.1 KB</td><td>1.00</td><td class="l">706,048 / 256 = 2,758 B</td></tr>
+<tr><td class="l">每 token 字节 · <b>实测</b></td><td>22.8 KB</td><td>24.1 KB</td><td>1.06</td><td class="l">差额来自 SWA 窗口与状态末尾的每请求固定开销</td></tr>
+<tr><td class="l">每个 key 平均大小 · 实测</td><td>698 KB</td><td>12.0 KB</td><td>1/58</td><td class="l"></td></tr>
+</table>
+
+<h2>4. 653 GB 和 136 GB 是怎么来的</h2>
+
+<div class="eq">读取量 = store 命中 token 数 × 每 token 字节数
+<br>M3：27.14 M token × 24.07 KB = 653.3 GB
+<br>M2：&nbsp;5.96 M token × 22.77 KB = 135.7 GB
+<br>比值：4.81 = 4.55（token 数之比）× 1.06（每 token 字节之比）</div>
+
+<p>决定性的是第一项：<b>谁需要从 store 读</b>。按 vLLM 每个请求只记一次的准确指标 <code>vllm:prompt_tokens_by_source</code>（窗口内）：</p>
+
+<table>
+<tr><th class="l">P 的 prompt token 来源</th><th>M2 原生</th><th>M3 unified KV</th></tr>
+<tr><td class="l">P 本 GPU 前缀缓存命中（零搬运）</td><td><b>67.04 M（86.8%）</b></td><td>1.06 M（3.5%）</td></tr>
+<tr><td class="l">从 Mooncake store 读回</td><td>5.96 M（7.7%）</td><td><b>27.14 M（88.8%）</b></td></tr>
+<tr><td class="l">新计算</td><td>4.25 M（5.5%）</td><td>2.37 M（7.7%）</td></tr>
+<tr><td class="l">合计</td><td>77.25 M</td><td>30.57 M</td></tr>
+</table>
+
+<div class="fig">
+<svg viewBox="0 0 1000 200" width="100%">
+  <text x="10" y="20" font-size="14" font-weight="600">窗口内 P 处理的 prompt token 去向（条长按 token 数）</text>
+  <text x="10" y="62" font-size="13" font-weight="600">M2</text>
+  <rect x="60" y="45" width="768" height="28" fill="#59a14f"/><text x="444" y="64" font-size="12" fill="#fff" text-anchor="middle">本地前缀命中 67.0M</text>
+  <rect x="828" y="45" width="68" height="28" fill="#4e79a7"/><text x="862" y="64" font-size="11" fill="#fff" text-anchor="middle">store 6.0M</text>
+  <rect x="896" y="45" width="49" height="28" fill="#f28e2b"/><text x="920" y="64" font-size="10.5" fill="#fff" text-anchor="middle">算 4.3M</text>
+  <text x="10" y="122" font-size="13" font-weight="600">M3</text>
+  <rect x="60" y="105" width="12" height="28" fill="#59a14f"/>
+  <rect x="72" y="105" width="311" height="28" fill="#4e79a7"/><text x="227" y="124" font-size="12" fill="#fff" text-anchor="middle">store 27.1M</text>
+  <rect x="383" y="105" width="27" height="28" fill="#f28e2b"/>
+  <text x="420" y="124" font-size="11.5" fill="#57606a">（本地 1.1M · 算 2.4M）</text>
+  <text x="10" y="170" font-size="12.5">store 读取量只跟<tspan fill="#4e79a7" font-weight="600">蓝色段</tspan>成正比：M3 27.1M 对 M2 6.0M（4.55×）→ 653 GB 对 136 GB。M2 处理的 prompt 总量反而是 M3 的 2.5 倍。</text>
+  <text x="10" y="192" font-size="12" fill="#57606a">M3 本地留不住前缀的原因：守恒池让 D 的冷页长期占着 P 的 KV 池（窗口内 P KV 占用 83%），前缀缓存被挤掉。</text>
+</svg>
+<div class="cap">图 2 · prompt token 来源（窗口内，<code>vllm:prompt_tokens_by_source</code>）。</div>
+</div>
+
+<div class="ok"><b>结论：</b>653 GB 和 136 GB 都是“KV 内容字节”。两者之差几乎全部来自 M3 把 89% 的前缀改成从 store 读回（M2 只有 8%），每 token 字节几乎相同（相差 6%），与 key 的粒度无关。</div>
+
+<h2>5. 碎 key 真正改变了什么</h2>
+
+<table>
+<tr><th class="l">窗口内 store 读取（load_get，全部 8 个 worker 合计）</th><th>M2 原生</th><th>M3 unified KV</th><th>M3 / M2</th></tr>
+<tr><td class="l">读取字节（对象内容）</td><td>135.7 GB</td><td>653.3 GB</td><td>4.8×</td></tr>
+<tr><td class="l">读取的 key 数</td><td>19.4 万</td><td>5,435 万</td><td>280×</td></tr>
+<tr><td class="l">batch_get 调用次数</td><td>536</td><td>107,324</td><td>200×</td></tr>
+<tr><td class="l">每次调用：key 数 / 字节</td><td>363 / 253 MB</td><td>506 / 6.1 MB</td><td></td></tr>
+<tr><td class="l">每次调用平均耗时</td><td>49.9 ms</td><td>4.1 ms</td><td></td></tr>
+<tr><td class="l">每次调用的有效带宽</td><td>5.1 GB/s</td><td>1.5 GB/s</td><td>0.29×</td></tr>
+<tr><td class="l">每个 key 的平均耗时</td><td>137 µs</td><td>8.1 µs</td><td></td></tr>
+<tr><td class="l">key 名字的元数据量（估算，~170 B/key，不计入读取量）</td><td>≈ 0.03 GB</td><td>≈ 9 GB</td><td></td></tr>
+<tr><td class="l">存在性查询 lookup_exists：key 数 / 每次调用耗时</td><td>1,365 万 / 18.7 ms</td><td>3,149 万 / 145 ms</td><td></td></tr>
+</table>
+<p>key 数比（280×）大于“每 token key 数比”（61×）乘以“token 数比”（4.55×）≈ 279×——三个数互相印证。碎 key 带来的是：对象个数和调用次数成百倍增加、每次调用里每字节的固定开销变大（有效带宽降到 1/3）、名字元数据从几十 MB 变成几 GB、存在性查询每次要查更多 key（145 ms/次）。</p>
+
+<div class="warn">
+<b>对上一轮说法的更正：</b>我之前说“碎 key 让每次搬运要 30 秒”，这个因果<b>没有被数据支持</b>。
+<ul>
+<li>M3 里从 store 命中的请求，从接纳到加载完成平均 <b>29.9 s</b>（p50 24.9 s，p90 54.5 s）；用 Little 定律交叉验证：窗口内平均 4.8 个请求处于“等 store 加载”状态 ÷ 约 0.17 个/秒的到达率 ≈ 29 s，一致。</li>
+<li>但 batch_get 调用的总耗时只有 107,324 × 4.1 ms ≈ 440 s（8 个 worker 合计），每个 worker 约 55 s，<b>只占 1,800 s 窗口的 3%</b>；摊到每个请求、每个 worker 约 <b>0.2 s</b>。</li>
+</ul>
+所以这 30 秒的大头<b>不在 RDMA 读取调用里</b>，而在加载路径的其它地方。尚未验证的候选：每个 worker 只有 1 个加载接收线程串行处理请求，每个请求要在 Python 里逐 key 构造约 2.4 万个 key 与地址（M2 约 400 个），并与 eager 模式下 Python 很重的主线程争抢 GIL；或者加载完成信号的回传/汇总延迟。确认需要在 worker 的 <code>KVCacheStoreRecvingThread</code> 上加观测（每个请求入队、开始、各阶段、完成的时间戳），可以用同样的诊断钩子方式在空闲机器上重跑一次 p64（约 1.7 小时）。
+</div>
+
+<h2>6. 补充：30 秒“加载”的实测拆分（2026-10-31 21:41 第二次诊断）</h2>
+<p>在当前代码（<code>headrb1_fix</code>）上重跑 M3 p64，在 P 的调度器与 8 个 worker 的加载线程上逐请求打时间戳
+（<code>diag3m/hooks2/sitecustomize.py</code>，拆分脚本 <code>diag3m/timeline_diag.py</code>）。窗口内 277 个 store 命中请求：</p>
+<table>
+<tr><th class="l">段</th><th>均值 s</th><th>p50</th><th>p90</th><th class="l">含义</th></tr>
+<tr><td class="l">a 接纳 → 下发加载</td><td>2.13</td><td>1.87</td><td>4.14</td><td class="l">加载只在下一个模型步的 <code>get_finished</code> 里交给接收线程</td></tr>
+<tr><td class="l">b 接收线程排队</td><td>0.88</td><td>0.65</td><td>2.23</td><td class="l">每个 worker 1 个线程串行（8 个 worker 取最慢）</td></tr>
+<tr><td class="l"><b>c 实际读取</b>（其中 batch_get）</td><td><b>0.34</b>（0.23）</td><td>0.32</td><td>0.59</td><td class="l">每 worker 约 2.45 万 key、295 MB；非 get 开销约 4 µs/key</td></tr>
+<tr><td class="l">d 读完 → worker 回报</td><td>3.60</td><td>3.80</td><td>5.64</td><td class="l">等下一个模型步的 <code>get_finished</code></td></tr>
+<tr><td class="l">e 回报 → 调度器得知</td><td>1.50</td><td>2.30</td><td>3.67</td><td class="l">跨 worker、跨 PP 阶段汇总</td></tr>
+<tr><td class="l">f 得知 → 状态提升</td><td>8.82</td><td>1.35</td><td>29.0</td><td class="l">调度器遍历等待队列时才提升，前面被挡住时就迟迟轮不到</td></tr>
+<tr><td class="l">g 提升 → 开始计算</td><td>14.25</td><td>3.30</td><td>53.0</td><td class="l">新 token 的块需另行申请（异步加载接纳时 <code>num_new_tokens = 0</code>），在拥挤的 P 上排队</td></tr>
+<tr><td class="l">h 计算 → 完成</td><td>2.79</td><td>0.00</td><td>7.61</td><td class="l">平均只需算 5.5K token</td></tr>
+<tr><td class="l"><b>合计</b></td><td><b>35.6</b></td><td>23.7</td><td>87.4</td><td class="l"></td></tr>
+</table>
+<div class="ok"><b>结论：</b>真正的 store 读取只占 1%（0.34 s），碎 key 不是原因。约 23% 是按模型步对齐的下发、回报、汇总延迟（P 的步间隔约 1.4–4.7 s）；约 65% 是加载完成后在 P 上等调度——P 平均只跑约 1 个请求、KV 约 90%、门外 15 个在排队；同时每个请求在这 35 秒里一直占着约 10 万 token 的已加载 KV（按 Little 定律约占 P 池的 38%），进一步压缩了 P 的可用容量。§5 里“Python 逐 key 构造、GIL 争抢”的候选已被排除。</div>
+
+<h2>7. 口径与数据来源</h2>
+<ul>
+<li>运行：甲对 <code>28.12.25.181:/dockerdata/agentx_repro/runs3m/diag_m3_p64_1031_1145/</code>、丙对 <code>28.12.25.81:/dockerdata/ukv3m/agentx_repro/runs3m/diag_m2_p64_1031_1145/</code>；吞吐与正式压测一致（M3 158.2 tok/s、M2 336.3 tok/s）。</li>
+<li>读取量、key 数、调用次数：<code>scripts3m/store_report.py</code> 对 <code>vllm:mooncake_store_operation_{bytes,keys,time_seconds}_total</code> 在发送窗口两端取差；所有 worker 合计（每个 TP rank 各自读，§1.5）。</li>
+<li>token 来源：<code>vllm:prompt_tokens_by_source</code>（每个请求 prefill 完成时记一次）。</li>
+<li>组划分与每块字节：P 启动日志 <code>packed group …</code> 与 <code>Registered KV caches … bytes per group block</code>。</li>
+<li>加载阶段时长：诊断钩子 <code>diag3m/hooks/sitecustomize.py</code> 记录的首次成功分配到第二次分配调用（加载完成后重新调度）之间的时间。</li>
+<li>key 字符串长度 ~170 B 为按格式估算，不是实测。</li>
+</ul>
+
+</body>
+</html>

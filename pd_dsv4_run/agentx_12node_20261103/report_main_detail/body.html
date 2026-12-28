@@ -1,0 +1,708 @@
+<header>
+  <h1>AgentX 256K 压测实验报告 · DeepSeek V4 Pro（b5968e91）· 4 节点 32 卡 / 8 节点 64 卡 · 原生 vLLM main（MooncakeConnector 交接 + MooncakeStore）</h1>
+  <div class="sub">TP8 2P2D（4 × TP8，每实例一台）/ PP2×TP4 2P2D（4 × PP2×TP4，每对主机一 P 一 D，Model Runner V1 与 V2 各一组）× p128 / p256；
+    补测 3P1D 两组 × p128：TP8 3P1D（3 × TP8 P + 1 × TP8 D）、混合 3P1D（两台组成 PP2×TP4 的 1P1D，另两台各一个 TP8 P）· vLLM 上游 cc1d020 + 修正 ·
+    chunked prefill 8192 · Mooncake store 700 GB · P 会话粘性、D 按在途字节选路 · 1800 s 发送窗口 + 600 s grace · AIPerf 0.12.0 seed 42 · thinking=high · 每档全栈重启 ·
+    2026-11-04 至 11-05 正式窗口共八档（组 M：28.12.25.175 / 26.15 / 25.88 / 128.37；混合 3P1D 在组 N：28.12.27.241 / 27.103 / 130.9 / 24.230）·
+    <b>扩到 8 节点 64 卡</b>（11-06，两组并行）：模式 A（全 TP8）4P4D / 5P3D、模式 B（V2）PP2×TP4 4P4D / 混合 5P3D（三对 PP2×TP4 1P1D + 2 × TP8 P）× p128 / p256，store 1,400 GB，共八档 ·
+    <b>D 换成 MTP k=2 + Humming W4A8</b>（11-07，同样两组 × 四布局 × 两档，另加只开 Humming 的对照两档，以及 PP2×TP4 4P4D / 5P3D 的 p384 两档，store 1.8 TB）·
+    <b>p384 稳态复查</b>（11-07 至 11-08）：两档按 2 分钟拆开、只取第 15–30 分钟重算，PP2×TP4 5P3D p384 以 1 小时窗口重跑、只统计第 30–60 分钟（AIPerf burst 起步）·
+    <b>burst 起步 × p256 / p384</b>（11-08，组 Q / 组 R 两组并行）：MTP + Humming D 的四个布局各两档，2700 s 窗口只统计第 15–45 分钟 ·
+    <b>Unified KV 对照</b>（11-07，组 V 同一批 8 台）：Unified KV 分支的 PP2×TP4 4P4D、Humming D、不开 MTP × p128</div>
+</header>
+<main>
+  <nav class="toc">目录：
+    <a href="#concl">核心结论</a><a href="#scale8">扩到 64 卡</a><a href="#mtp64">MTP + Humming D</a><a href="#steady">p384 稳态复查</a><a href="#burst64">burst p256 / p384</a><a href="#ukv64">Unified KV 对照</a><a href="#design">实验设计与原理</a><a href="#env">环境与配置</a><a href="#smoke">冒烟与单请求基线</a>
+    <a href="#trend">趋势图</a><a href="#decomp">窗口合计与分解</a><a href="#bn">瓶颈分析</a><a href="#mech">两个调度死锁</a>
+    <a href="#answers">问题的回答</a><a href="#advice">建议</a><a href="#detail">逐实例明细</a><a href="#summary">汇总表</a><a href="#caveat">口径与偏差</a>
+  </nav>
+
+  <div class="callout">
+    <b>口径提示</b><br>
+    <span class="pill">代码</span>本轮的 baseline 是上游 vLLM <code>cc1d020</code>（2026-07-05）加修正，<b>不是参考报告的代码</b>：参考实验（25.181，10-22 至 10-26）跑的是 <code>bbc4ddeca</code>
+    （2026-09-24，新 3,463 个提交，D 用 Model Runner V2）。与参考的差距不能只归因于交接方式或布局。<br>
+    <span class="pill">修正</span>两个配置的全部档位都是 cc1d020 + 两处 bug 修正 + 上游雪崩修复 #49675 +“队首阻塞”死锁修复（第四处修正，移植自 headrb1）。TP8 p128 实际跑在只有前三处修正的树上：
+    该档没有死锁、停摆兜底 0 触发，第四处修正针对的情形未出现，结果与带第四处修正等价。<b>修复前的两个版本（原始 cc1d020、只带 #49675 的 TP8）会在高并发下死锁，已从本报告移除；缺陷机制见「两个调度死锁」。</b><br>
+    <span class="pill">V1 / V2</span>TP8 与“PP2×TP4 2P2D”两组用 Model Runner V1；“PP2×TP4 2P2D V2”（橙色）在同一份代码上改用 Model Runner V2（<code>VLLM_USE_V2_MODEL_RUNNER=1</code>），另加第五处修正（V2 的 <code>fp8_ds_mla</code> KV 形状），其余配置不变。
+    V2 在流水线并行下把采样 token 回传改成旁路流异步、隔 PP 步再解码、跳过不再需要的回传，消除了 V1 的流水线空泡（见原理六）；V2 的其他差异也会进入结果，例如 D 每实例 KV 多 3%。<br>
+    <span class="pill">3P1D</span>两组只跑 p128。TP8 3P1D（青色）与 TP8 2P2D 同一份代码、同一组机器（V1，①–④）。混合 3P1D（紫色）用 V2（①–⑤），另加第六处修正（上游 #56033：TP8 的 P 向 PP2 的 D 交接），
+    store 按布局分命名空间（TP8 与 PP2×TP4 写出的 store 对象布局不同，不能互读，见原理七）；它跑在另一组同型号的 4 台机器上（组 N，8 × H20-3e、驱动 535.247.01，软件逐字节一致）。
+    两组 3P1D 的 runner 不同，二者之差不全是布局的作用；与之对照的分别是 TP8 2P2D（V1）和 PP2×TP4 2P2D V2。<br>
+    <span class="pill">64 卡</span>8 节点的四个配置都是对应 4 节点配置的放大，实例参数与代码不变：TP8 4P4D / 5P3D 同 TP8 2P2D（V1，①–④），PP2×TP4 4P4D V2 同 PP2×TP4 2P2D V2（V2，①–⑥），
+    混合 5P3D V2 同混合 3P1D（V2，①–⑥，store 按布局分命名空间）。模式 A 在组 X（太极任务 1–3 的 8 台）、模式 B 在组 Y（任务 4 的 8 台），两组同型号硬件、软件逐字节一致但不是同一批机器。
+    唯一改动的公共参数是 store 池 700 → 1,400 GB（按吞吐翻倍放大，保持“store 不淘汰”）。同一并发档在 64 卡上每卡负载只有 32 卡的一半：<b>64 卡 p256 与 32 卡 p128 每卡都是 4 个并发</b>，两者才是同等负载。<br>
+    <span class="pill">“在等 D”指标</span>本设计里 D 先为请求预留块、P 再推送 KV，D 的 deferred 还包含被抢占后从 store 重载的请求，
+    「P 首 token 计数 − D 首 token 计数 − D deferred」常被减到 0，不再敏感（只有 D 严重受限的 TP8 p256 明显为正）；交接等待改用代理逐请求日志（P 返回 → D 首块）。<br>
+    <span class="pill">P 计算量</span>P 的新计算 token 取引擎日志 “Avg prompt throughput”（只计实际计算的 token）；<code>prompt_tokens_by_source</code> 只记首次 prefill，抢占后的重算不计入。
+  </div>
+
+  <h2 id="concl">核心结论</h2>
+  <table class="plain" style="max-width:880px">
+    <tr><th>窗口内输出 tok/s</th><th>p128</th><th>p256</th><th>每卡（p128）</th><th>实例 KV token（P / D）</th><th>D 抢占次数（p128 / p256）</th></tr>
+    <tr><td>TP8 2P2D</td><td><span class="best">886.7</span></td><td>759.4</td><td>27.7</td><td>0.87M / 1.03M</td><td>176 / 211</td></tr>
+    <tr><td>PP2×TP4 2P2D</td><td>760.8</td><td>801.0</td><td>23.8</td><td>1.79M / 2.11M</td><td>0 / 208</td></tr>
+    <tr><td>PP2×TP4 2P2D V2</td><td>882.2</td><td><span class="best">1,014.2</span></td><td>27.6</td><td>1.79M / 2.17M</td><td>0 / 259</td></tr>
+    <tr><td>TP8 3P1D</td><td>442.6</td><td>—</td><td>13.8</td><td>3 × 0.87M / 1.03M</td><td>96 / —</td></tr>
+    <tr><td>混合 3P1D V2（PP2×TP4 1P1D + 2 × TP8 P）</td><td>537.1</td><td>—</td><td>16.8</td><td>1.79M + 2 × 0.87M / 2.17M</td><td>21 / —</td></tr>
+    <tr><td>参考 1P1D（16 卡）/ 1P2D（24 卡）</td><td>452 / 585</td><td>450 / 552</td><td>28.3 / 24.4</td><td>— / 0.57M</td><td>1P1D 7 / 5 · 1P2D 9 / 10 §</td></tr>
+  </table>
+  <p class="small">TP8 p128 在只有前三处修正的树上跑出，该档未触发第四处修正（见口径提示）。参考值为参考报告的“发送窗口输出速度（估计）”。
+    § 参考报告只给出发生抢占的 10 s 格数（次数的下界）。</p>
+  <ul class="notes">
+    <li><b>固定 32 卡，把一个 D 换成 P（3P1D）是反方向：p128 吞吐只剩 2P2D 的一半到六成，瓶颈全在唯一的 D。</b>
+      TP8 3P1D 442.6 tok/s，比 TP8 2P2D（886.7）低 50%；混合 3P1D 537.1 tok/s，比 PP2×TP4 2P2D V2（882.2）低 39%。两组的三台 P 都很闲（GPU 34–52%、平均在跑不到 1 条），
+      D 的 GPU 93–96%、KV 93–98%；瓶颈判定 D 主导 + 同受限占 97%（TP8）/ 66%（混合）。AgentX 每个请求解码很长，系统产出由 D 的解码并发（KV 容量）和算力决定，P 的余量换不来吞吐。
+      两组都全程稳定：0 错误、取消 3 / 4 条、P→D 交接 0 失败（含混合布局里 TP8 P → PP2×TP4 D 的异构交接），D 本地重算 0。</li>
+    <li><b>同为 3P1D，混合布局比 TP8 高 21%、TTFT 低四分之三，原因是 D 的容量翻倍。</b>混合 3P1D 的 D 是 PP2×TP4（2.17M token，TP8 D 为 1.03M），平均 75 条在跑（TP8 D 36 条），
+      D 门外 capacity 队列 16 条（TP8 56 条），请求在 D 上排队 28 s（TP8 114 s）→ TTFT 30.1 s vs 122.9 s，D 生成 543 vs 469 tok/s。代价是 ITL：两段串行 + batch 翻倍，133.6 ms vs 76.6 ms。
+      store 按布局隔离的限制本轮没有造成代价：D 的 21 次抢占中约 11 条从 PP2×TP4 P 写的 store 重载、其余由 D 本地前缀缓存接回，D 日志里本地 prompt 计算全程为 0。</li>
+    <li><b>PP2×TP4 在 V1 下被流水线空泡拖累，换 V2 后 p128 与 TP8 持平、p256 比 TP8 高 34%。</b>V1 在流水线并行 + 异步调度下，每一步都要等末段把采样 token 同步回传给首段，
+      两段 GPU 交替执行、各空一半；P/D 分离的 P 每个请求只采 1 个 token 就交接，这次回传完全用不到，却把 P 的 prefill 能力砍掉一半（微基准：同一 P 实例 2,253 → 4,506 tok/s）。
+      只把 runner 换成 V2：p128 窗口 760.8 → 882.2 tok/s（+16%，TP8 为 886.7），p256 801.0 → 1,014.2（+27%，TP8 为 759.4）；TTFT 27.6 → 12.3 s、101.7 → 35.9 s；两档 0 引擎错误、交接 0 失败。</li>
+    <li><b>2P2D 在 p128 明显高于参考的 1P1D。</b>两个调度缺陷修掉之后，TP8 2P2D p128 窗口 886.7 tok/s、PP2×TP4 2P2D 760.8，分别是参考 1P1D（452）的 2.0 / 1.7 倍、1P2D（585）的 1.5 / 1.3 倍；
+      两档都 0 错误、取消 3 / 7 条、P→D 交接 0 失败。按每卡算，TP8 2P2D（27.7）与参考 1P1D（28.3）持平——多出的两台机器换来了接近线性的吞吐。</li>
+    <li><b>原生 cc1d020 在高并发下有两个调度死锁，上一轮“2P2D 不如 1P1D”主要是它们造成的。</b>
+      ① <b>零进展抢占雪崩</b>：异步调度下被抢占请求的块要等在途 step 完成才回池，调度器却抢占一个就立即重试分配，一步抢掉几乎整批（实测 D₀ 1 s 内 33 / 34 条、D₁ 单次最多 46 条）；上游 #49675 已修。
+      ② <b>异步加载 + 队首阻塞</b>：被抢占的请求从 store 重新加载时先预留整段前缀的块；加载完成后队首那个申请不到尾部的块，调度循环就整轮 <code>break</code>，
+      后面已加载完、握着显存的请求既不被放行也不可抢占——修复前的 TP8 p256 的 P 和 D 都卡在这里（P 运行 0、排队 ~200，窗口后半段归零）。参考实验跑的是更新的上游代码，含 ① 的修复，所以没遇到。
+      本轮档位都带两项修复；TP8 p256 上 ② 的停摆兜底触发了 13 次（D 上 0 次）——P 的接纳要求整段剩余 prompt 都放得下，单靠“跳过队首”解不开。</li>
+    <li><b>p128（V1）：TP8 吞吐高 17%、ITL 低 20%；PP2×TP4 容量翻倍、0 抢占。</b>TP8 的 D KV 均值 93%、窗口内抢占 176 次（每秒至多 2–4 次、分散在 130 多个不同的秒，无雪崩），D 的 GPU 90–92%；
+      PP2×TP4 的 D KV 只用到 51–52%（峰值 66%），0 抢占，但每个解码步串行两段，ITL 77.3 ms vs 61.7 ms。两种布局 p128 的 P 都接近算满（GPU 87–95%），瓶颈判定 P 主导 60% / 85%。
+      V2 下 PP2×TP4 的 P 排队从 16 降到 5、GPU 降到 78%，D 在跑的请求多 14%、生成快 14%，ITL 不变（76.8 ms，batch 同步变大），D KV 49%、0 抢占。</li>
+    <li><b>p256：两项修复后三组都全程稳定，PP2×TP4 V2 最高。</b>V2 1,014.2 tok/s（5 分钟窗 769 → 1046 → 1015 → 1052 → 1046 → 1158），2,349 条完成：P 新计算 9,657 tok/s（V1 7,545）、排队 26（V1 81），
+      两台 D 合计约 133 条在跑（V1 83），代价是单请求 ITL 132 ms（V1 100.5）、抢占 259 次、D KV 95%，瓶颈判定 P 主导 47%、同受限 52%。
+      PP2×TP4（V1）801.0 tok/s（5 分钟窗 554 → 801 → 914 → 839 → 906 → 793），1,740 条完成、5 条取消；D KV 96%、抢占 208 次（每秒至多 2–3 次）但 deferred 能被持续消化，
+      两台 D 合计保持约 83 条在跑。吞吐比 p128 只高 5%，TTFT 从 27.6 s 升到 101.7 s——P 已饱和（GPU 95–96%），增加的并发只变成 P 排队。
+      TP8 759.4 tok/s（低 5%）、1,565 条完成、3 条取消，TTFT 145.0 s vs 101.7 s、ITL 75.0 ms vs 100.5 ms：TP8 的 D 只有 1.03M token，KV 均值 98%、抢占 211 次（每秒至多 3 次），
+      D 门外 capacity 队列平均 107 条（PP2×TP4 为 24），两台 D 合计只有约 58 条在跑；P 另有约 9.4% 的时间在等 store 加载、无请求在跑（含 13 次停摆兜底前的 10 s 空转）。</li>
+    <li><b>交接本身不是瓶颈。</b>六档窗口内共约 1.1 万个请求的 P→D 交接（逐 rank 传输 9.1 万次）、0 失败；健康档位 D 首 token 距 P 返回 1.5–4.1 s（含 D 接纳排队），V2 p256 为 8.2 s（中位 2.9 s），TP8 p256 因 D 容量受限升到 23.2 s（中位 8.4 s）。PP2×TP4 每次交接只搬 4 份 MLA latent（TP8 搬 8 份），
+      p128 窗口内 2,844 GiB vs 6,180 GiB。</li>
+  </ul>
+
+  <h2 id="scale8">扩到 8 节点 64 卡：4P4D 与 5P3D</h2>
+  <div class="scroll"><table class="plain">
+    <tr><th>64 卡配置</th><th>p128 tok/s</th><th>p256 tok/s</th><th>每卡（p256）</th><th>TTFT 均值 p128 / p256</th><th>ITL p128 / p256</th><th>D KV 均值 p128 / p256</th><th>D 抢占 p128 / p256</th><th>32 卡 p128（每卡同为 4 并发）</th></tr>
+    <tr><td>TP8 4P4D</td><td><span class="best">1,563.9</span></td><td>1,682.7</td><td>26.3</td><td>7.9 / 28.8 s</td><td>36.0 / 63.2 ms</td><td>46% / 93%</td><td>0 / 356</td><td>TP8 2P2D 886.7 · ×1.90</td></tr>
+    <tr><td>TP8 5P3D</td><td>1,427.9</td><td>1,334.2</td><td>20.8</td><td>6.0 / 42.8 s</td><td>43.4 / 76.7 ms</td><td>62% / 97%</td><td>0 / 322</td><td>TP8 3P1D 442.6 · ×3.01</td></tr>
+    <tr><td>PP2×TP4 4P4D V2</td><td>1,331.4</td><td><span class="best">1,813.2</span></td><td><span class="best">28.3</span></td><td>5.9 / 12.1 s</td><td>50.1 / 70.9 ms</td><td>22% / 48%</td><td>0 / 0</td><td>PP2×TP4 2P2D V2 882.2 · ×2.06</td></tr>
+    <tr><td>混合 5P3D V2</td><td>1,161.9</td><td>1,668.4</td><td>26.1</td><td>5.3 / 10.2 s</td><td>58.2 / 81.8 ms</td><td>31% / 65%</td><td>0 / 0</td><td>混合 3P1D V2 537.1 · ×3.11</td></tr>
+  </table></div>
+  <p class="small">窗口内输出吞吐，口径同上。混合 5P3D V2 = 三对 PP2×TP4 1P1D + 2 × TP8 P。最后一列的倍数为 64 卡 p256 ÷ 32 卡 p128（每卡同为 4 并发）。八档全部 0 引擎错误、0 客户端错误、P→D 交接 0 失败（TP8 4P4D p256 另有 1 条 P 请求在收尾关停代理时被断开），停摆兜底（第四处修正）0 触发。</p>
+  <ul class="notes">
+    <li><b>同等每卡负载下接近线性扩展。</b>64 卡 p256 与 32 卡 p128 每卡都是 4 个并发：TP8 4P4D 1,682.7 vs TP8 2P2D 886.7 tok/s（×1.90），PP2×TP4 4P4D V2 1,813.2 vs 882.2（×2.06）；
+      每卡 26.3 / 28.3 vs 27.7 / 27.6 tok/s，TTFT 28.8 vs 29.9 s、12.1 vs 12.3 s，ITL 63.2 vs 61.7 ms、70.9 vs 76.8 ms，几乎一一对应。P/D 分离按实例对横向放大没有引入新的瓶颈：
+      代理、单个 store pool owner（峰值 267–481 GB / 1,400 GB）与 P→D 交接（健康档位 D 首 token 距 P 返回 0.5–4.2 s）都没有成为限制。</li>
+    <li><b>p256：PP2×TP4 4P4D V2 最高，TP8 4P4D 已逼近 D 的容量。</b>PP2×TP4 4P4D V2 1,813.2 vs TP8 4P4D 1,682.7 tok/s（+8%），TTFT 12.1 vs 28.8 s，D KV 48% vs 93%、抢占 0 vs 356 次。
+      TP8 4P4D 的瓶颈判定为 P 44% / 同受限 51%：四台 P 的 GPU 92–95%、合计排队 36 条（P 排队 18.3 s 是 TTFT 的大头），四台 D 的 KV 93%、合计 104 条在跑；
+      PP2×TP4 4P4D V2 为 P 主导 85%（P GPU 79–85%），D 显存只用一半、合计 131 条在跑。代价仍是 ITL（70.9 vs 63.2 ms）。与 32 卡的结论一致：用 V2 时选 PP2×TP4。</li>
+    <li><b>p128 在 64 卡上负载偏轻，单步更快的 TP8 吞吐高 17%。</b>TP8 4P4D 1,563.9 vs PP2×TP4 4P4D V2 1,331.4 tok/s，ITL 36.0 vs 50.1 ms。四个配置的 D 都 0 抢占、KV 只用 22–62%，P 的 GPU 45–73%，
+      瓶颈判定里“负载节奏限制”占 28–70%。这时吞吐 ≈ D 上在跑的请求数 ÷ ITL：TP8 4P4D 56 条 ÷ 36.0 ms ≈ 1,556 tok/s，PP2×TP4 4P4D V2 65 条 ÷ 50.1 ms ≈ 1,297 tok/s，与 D 的生成速率（1,545 / 1,295）吻合——
+      并发不足时谁的单步短谁赢。D 的 GPU 利用率虽是 99%，只说明一直有核在跑：小 batch 解码受权重读取带宽限制，并发翻倍到 p256 后，同样的 D 在跑请求数翻倍（65 → 131）而 ITL 只涨 41%，吞吐 +36%（混合 5P3D +44%）。</li>
+    <li><b>5P3D 两种模式都不如 4P4D，差多少取决于 D 的容量。</b>p128：TP8 5P3D −9%、混合 5P3D −13%——D 少一台，每台 D 的 batch 更大、ITL 更高（43.4 vs 36.0、58.2 vs 50.1 ms），多出的 P 只换来略低的 TTFT。
+      p256：TP8 5P3D 1,334.2 tok/s，比 TP8 4P4D 低 21%，也比它自己的 p128 低 7%：三台 TP8 D 的 KV 97%、抢占 322 次、D 门外 capacity 队列合计 62 条，D 首 token 距 P 返回 32.8 s，TTFT 42.8 s，
+      瓶颈判定 D 20% / 同受限 72%，五台 P 的 GPU 只有 58–71%。混合 5P3D 只比 PP2×TP4 4P4D V2 低 8%（1,668.4 vs 1,813.2）：它的三台 D 是 PP2×TP4（每台 2.2M token），KV 65%、0 抢占、capacity 队列 0，
+      合计 139 条在跑，瓶颈仍在 P（78.5%），TTFT 10.2 s 为 p256 四个配置中最低。与 32 卡的 3P1D（比 2P2D 低 39–50%）相比，5 : 3 比 3 : 1 更接近 1 : 1，所以代价小得多；若必须少配 D，D 仍应选容量大的 PP2×TP4。</li>
+  </ul>
+
+  <h2 id="mtp64">D 换成 MTP k=2 + Humming W4A8（64 卡，2026-11-07）</h2>
+  <p class="small">同一套 8 台 × 2 组的布局（模式 A 组 U = 上一轮组 X 的 8 台；模式 B 组 V = 25.175、25.81 + 太极任务 1 的 6 台，与上一轮组 Y 不是同一批机器），
+    本轮同时改了四项：D 的投机（MTP k=2，<code>draft_sample_method=probabilistic</code>，P 跑同一草稿层）、D 的 MoE（Humming W4A8 + indexed GEMM）、
+    D 的 <code>--max-num-batched-tokens</code>（8192 → 2048，D 的 KV 约 2.5×）、runner（全部 V2；树 <code>vllm_main_ab</code> + ⑦–⑪，模式 B 另加 ⑫）；P 的 retention 16384 → 2048。
+    与上一轮的差距不能全记在 MTP + Humming 上。混合 5P3D 的两台额外 P 由 TP8 改成单机 PP2×TP4（store 统一命名空间）。左侧为上一轮（Marlin D）、右侧加粗为本轮。
+    p384 只测了 PP2×TP4 的 4P4D / 5P3D，在组 U 上跑（p128 / p256 的这两个布局在组 V），store 池 1.8 TB（p384 峰值 1.58 TB，超过原来的 1.4 TB 池）；上一轮没有 p384，表中左侧为“—”。</p>
+  <p class="small">5P3D 相对 4P4D（同组机器、同档，窗口内输出 tok/s）：</p>
+  <div class="scroll"><table class="plain">
+    <tr><th>模式</th><th>D</th><th>p128</th><th>p256</th><th>p384</th></tr>
+    <tr><td rowspan="2">A（全 TP8）</td><td>上一轮 Marlin</td><td>1,563.9 → 1,427.9（−8.7%）</td><td>1,682.7 → 1,334.2（−20.7%）</td><td>—</td></tr>
+    <tr><td>MTP + Humming</td><td>2,064.6 → 2,019.9（−2.2%）</td><td>1,970.4 → 2,356.2（<b>+19.6%</b>）</td><td>—</td></tr>
+    <tr><td rowspan="2">B（PP2×TP4）</td><td>上一轮 Marlin（5P3D 的两台额外 P 为 TP8）</td><td>1,331.4 → 1,161.9（−12.7%）</td><td>1,813.2 → 1,668.4（−8.0%）</td><td>—</td></tr>
+    <tr><td>MTP + Humming</td><td>1,879.7 → 1,724.1（−8.3%）</td><td>2,488.0 → 2,448.6（−1.6%）</td><td>2,601.8 → 2,733.6（<b>+5.1%</b>）</td></tr>
+  </table></div>
+  <p class="small">格式：4P4D → 5P3D（5P3D 相对 4P4D）。单次波动约 ±2% 吞吐。B8m p128 为重跑（首跑在 warmup 中被 AIPerf 偶发问题中止）。</p>
+  <div class="scroll"><table class="plain">
+    <tr><th>配置</th><th>档</th><th>窗口 tok/s</th><th>倍数</th><th>TTFT 均值</th><th>ITL 均值</th><th>完成</th><th>D 接受长度</th><th>瓶颈 P / D / 同受限 / 节奏 %</th></tr>
+    {{mtp_rows}}
+  </table></div>
+  <div class="scroll"><table class="plain">
+    <tr><th>配置</th><th>档</th><th>每台 D 在跑</th><th>D KV 均值</th><th>D 抢占</th><th>D GPU</th><th>P 排队（各 P 之和）</th><th>P GPU</th><th>P 的 prompt token 来源：GPU 命中 / store / 新计算 %</th><th>P 新计算 tok/s</th></tr>
+    {{mtp_inner_rows}}
+  </table></div>
+  <p class="small">每台 D 的单轮验证耗时（逐 D、10 s 窗口按在跑数分档后合并；格式：单轮 ms / 接受长度 / <b>每 token ms</b>（窗口数））：</p>
+  <div class="scroll"><table class="plain">
+    <tr><th>配置</th><th>档</th><th>在跑 10–20</th><th>20–30</th><th>30–40</th><th>40–50</th><th>50+</th></tr>
+    {{steptime_rows}}
+  </table></div>
+  <p class="small">归因对照（p256，同一布局）：上一轮 Marlin D / 本轮只开 Humming 的 D（P、D 都无 MTP，其余同 MTP 轮：V2、D chunk 2048、retention 2048）/ MTP + Humming D。
+    PP2×TP4 的对照与 MTP 档在同一批机器（组 V）；TP8 的对照（A8h）因组 U 改测 p384 而改在组 V 的机器上跑，与 A8m（组 U）同型号硬件、同一份软件，但不是同一批机器。</p>
+  <div class="scroll"><table class="plain">
+    <tr><th>配置（p256）</th><th>窗口 tok/s</th><th>TTFT 均值</th><th>ITL 均值</th><th>完成</th><th>每台 D 在跑</th><th>D KV 均值</th><th>D 抢占</th><th>P 排队</th><th>P 的 prompt 来源 GPU / store / 新计算 %</th><th>瓶颈 P / D / 同受限 / 节奏 %</th></tr>
+    {{control_rows}}
+  </table></div>
+  <ul class="notes" id="mtp64-notes">
+    <li><b>每一档都比 Marlin D 高，p256 最高的是 PP2×TP4 4P4D：2,488 tok/s，比上一轮最好的配置（同布局 1,813）高 37%；全轮最高为 PP2×TP4 5P3D p384 的 2,734 tok/s。</b>
+      p128 ×1.32–1.48、p256 ×1.17–1.77；单请求 ITL 约减半（p256：TP8 4P4D 63.2 → 21.2 ms、PP2×TP4 4P4D 70.9 → 36.0 ms）。
+      各档 D 的接受长度都是 2.19–2.22（各位置约 0.80 / 0.42），与 1P1D 一致，PP2×TP4 的 D（⑫）与 TP8 的 D 相同。
+      全部档位 0 引擎错误、P→D 交接 0 失败；B8m p128 首跑在 warmup 中被 AIPerf 偶发问题中止（记录处理器 300 s 未收到数据集配置），已重跑。</li>
+    <li><b>瓶颈转到 P。</b>每一档的“P 主导”占比都上升（TP8 4P4D p256 44% → 89%、PP2×TP4 4P4D p256 85% → 99%），P 排队增加到 1.2–3.7 倍、p256 下 P 的 GPU 79–99%；
+      每台 D 在跑的请求数反而下降（D 解码更快，请求在 D 上停留更短）。4P4D 的 TTFT 因此上升（TP8 p256 28.8 → 54.7 s、PP2×TP4 p256 12.1 → 18.6 s）。</li>
+    <li><b>加压后 5P3D 追上并反超 4P4D：模式 A 在 p256（+19.6%），模式 B 要到 p384（+5.1%）。</b>闭环负载下吞吐 ≈ 有效并发 ÷ 每请求端到端时延；
+      把一台 D 换成 P，P 侧排队变短、D 侧 batch 变大，只有 P 侧省下的时间大于 D 侧多花的时间才赢。
+      <ul>
+        <li>模式 A p256：TP8 5P3D 2,356 vs 4P4D 1,970 tok/s，端到端 56.2 vs 74.8 s——P 排队从 45.2 s 降到 13.0 s、TTFT 从 54.7 s 降到 23.1 s（省 31.6 s），D 解码从 19.4 s 升到 31.2 s（多 11.8 s）；
+          瓶颈从 P 主导 89% 变为 P 33% / 同受限 66%。p128（负载偏轻）5P3D 低 2.2%。</li>
+        <li>模式 B p256 打平（2,449 vs 2,488，−1.6%，在波动内）：两者端到端都是 51.6 s 左右——P 排队 + prefill 从 15.1 s 降到 7.9 s、TTFT 从 18.6 s 降到 10.4 s（省 8.2 s），
+          D 解码从 30.4 s 升到 37.3 s（多 6.9 s）；每台 D 从 22 条在跑升到 37 条，三台 D 的总生成（2,401 tok/s）与四台（2,465）几乎相同，代价是 ITL 36.0 → 45.5 ms；
+          第五台 P 没吃满（五台 P 的 GPU 77–82%、每台排队约 2 条）。PP2×TP4 的 P 有 1.58M token KV，开 MTP 后 GPU 前缀命中仍有 63–71%，4P4D 的 P 忙但没“淹”，
+          不像 TP8 的 P（0.77M token、命中 1–2%、排队 45 s）。</li>
+        <li>模式 B p384：4P4D 2,602 tok/s（每秒完成 2.98，比 p256 只多 7%）被 P 封顶——四台 P 的 GPU 99%、合计排队 86 条、P 排队 29.1 s，TTFT 39.7 s，
+          P 的 GPU 前缀命中掉到 21%；5P3D 2,734 tok/s（3.20 req/s），TTFT 17.4 s，ITL 62.0 ms，五台 P 的 GPU 90%。
+          5P3D 的上限换成了 D：每台 D 54.7 条在跑、KV 89%，模式 B 第一次出现 D 抢占（185 次），瓶颈 P 71% / 同受限 27%，每台 D 在跑 50 条以上时单轮 156 ms、每 token 71 ms。
+          两者都已接近各自上限，再加并发 5P3D 的领先也不会明显扩大。
+          这两档的 30 分钟窗口并非稳态（前约 15 分钟在爬坡）：只取第 15–30 分钟，5P3D 领先 2.8%（2,856 vs 2,778 tok/s），见「<a href="#steady">p384 稳态复查</a>」。</li>
+      </ul></li>
+    <li><b>TP8 4P4D 在 p256 比自己的 p128 还低（1,970 vs 2,065）：四台 TP8 P 全面饱和。</b>四台 P 排队合计 95 条、GPU 99%，P 的 GPU 前缀命中从上一轮的 23% 掉到 2%
+      （全部转成 store 命中，新计算份额不变，约 7%）：开 MTP 后 P 的有效前缀容量少约 20%（专项二），64 个会话 / P 的工作集远超容量，LRU 下命中归零。
+      同时 D 先为请求预留整段 KV、再等 P 推送：四台 D 合计 111 条“已预留、等 KV”，每台 D 只有 10 条在跑、KV 却 87%。5P3D 把每台 P 的会话降到约 51 个、排队降到 33，
+      P 的 GPU 命中回到 16%，D 合计在跑 83 条，吞吐 +20%。</li>
+    <li><b>归因（p256 对照）：PP2×TP4 4P4D 的 ×1.37 = 非投机改动 ×1.19 · MTP ×1.16；TP8 4P4D 的 ×1.17 全部来自非投机改动，MTP 这一档不加吞吐。</b>
+      PP2×TP4：Marlin 1,813 → 只开 Humming 2,153 → MTP + Humming 2,488 tok/s，ITL 70.9 → 53.0 → 36.0 ms，TTFT 12.1 → 13.7 → 18.6 s，P 主导 85% → 94% → 99%。
+      TP8：1,683 → 1,998 → 1,970（MTP −1.4%，在波动内），ITL 63.2 → 33.2 → 21.2 ms，TTFT 28.8 → 41.0 → 54.7 s——四台 TP8 P 已饱和（P 主导 95%），
+      D 再快也换不来吞吐，MTP 还让 P 的 KV 与有效前缀容量变小、prefill 变慢。
+      非投机部分同时包含 Humming W4A8、D 的 chunk 2048（D 的 KV：TP8 1.03M → 2.72M、PP2×TP4 2.20M → 5.48M token）与 V2 / retention 的差异，本轮没有再拆。</li>
+    <li><b>每台 D 在跑 30–40 时，MTP 的单 token 成本优势：TP8 D 只剩约 1.13 倍，PP2×TP4 D 约 1.30 倍。</b>同条件对照（Humming 单步 ÷ MTP 每 token，接受长度实测 2.20）：
+      PP2×TP4（E8h vs E8m，同一批机器）在跑 20–30 / 30–40 为 50.4 / 57.9 ms vs 37.2 / 44.4 ms → 1.35 / 1.30（在跑 1–10 为 1.40）；
+      TP8（A8h vs A8m / B8m）在跑 20–30 / 30–40 为 37.2 / 44.8 ms vs 32.0–33.5 / 39.8 ms → 1.11–1.16 / 1.13（30–40 档 A8h 只有 7 个 10 s 窗口，20–30 档两边各 150–270 个）。TP8 D 的干净阶梯（81,920 token 前缀、每档 +4 条）为
+      在跑 4–20 时 1.47–1.66、在跑 30–46 时 1.18–1.23。每轮要验证 3 个 token / 请求，batch 一大 MoE 的算力被占满，投机“用算力换延迟”的余地就小了；
+      PP2×TP4 的 D 每段只有一半层，同样在跑数下余量更大。</li>
+    <li><b>P 的 GPU 前缀命中下降主要是容量问题。</b>草稿层是不压缩的滑窗层，打包布局下每个物理块都为它留一份逐 token 的 KV，P 的 KV 少 12%；
+      实测 GPU 实际留住的前缀少约 20%（无投机 679K vs MTP 545K token）。LRU 下会话前缀能否活到下一轮取决于两轮之间流经 P 的前缀总量是否小于这个容量，
+      越过边界命中率整体归零（15 个 4 万 token 会话轮转：无投机 97%、MTP 0%）。同布局只差 MTP 的 E8h → E8m：P 的 GPU 命中 75% → 67%。
+      EAGLE 组的“前瞻块”只在上一轮 prompt 末尾落在 256 对齐边界后 1–64 token 时退回上一个 retention 检查点，损失 ≤ 一个 retention 间隔。</li>
+    <li><b>store 接近写满。</b>p256 的 store 峰值 1.10–1.23 TB（池 1.4 TB；上一轮 0.27–0.48 TB）：完成数多 6–62%，P 的 GPU 命中又转成 store 读写。
+      p384 两档把池扩到 1.8 TB，峰值 1.58 TB（头节点 2.2 TB 内存，开跑后可用约 350 GB）。再加并发需要把 store 分到多台主机。</li>
+  </ul>
+
+  <h2 id="steady">p384 稳态复查：30 分钟窗口不是稳态，1 小时窗口只统计后 30 分钟
+    <small>PP2×TP4 · MTP + Humming D · 组 U · 2 分钟分箱（<code>scripts12n/steady_12n.py</code>）</small></h2>
+  <p class="small">上面 p384 的两档（spread 回放、1800 s 窗口）在窗口的前约 15 分钟一直在爬坡。本节先把这两档拆成 2 分钟格，再只取第 15–30 分钟重算
+    （<code>analyze_12n.py / extract_bn_12n.py --skip-seconds 900</code>）；然后把 PP2×TP4 5P3D p384 以 3600 s 窗口重跑一档，只统计第 30–60 分钟
+    （<code>--skip-seconds 1800</code>；其余与 p384 两档相同：组 U、<code>vllm_main_ab12</code>、store 1.8 TB）。为缩短 warmup，这一档打开了 AIPerf 的 <code>--burst-phase-starts</code>；
+    这个开关同时把 PROFILING 的起点也压成同时发出，使这一档的负载点与 spread 两档不同（第二张表与下方第 5 条）。</p>
+  <div class="scroll"><table class="plain">
+    <tr><th>配置</th><th>回放</th><th>统计段</th><th>窗口 tok/s</th><th>req/s</th><th>TTFT / ITL</th><th>端到端</th><th>客户端在途</th>
+      <th>P 在跑 / 排队</th><th>P GPU</th><th>P 排队</th><th>D 在跑 / capacity / deferred</th><th>D KV</th><th>D 抢占</th>
+      <th>瓶颈 P / D / 同受限 / 节奏 %</th><th>P 的 prompt 来源 GPU / store / 新计算 %</th></tr>
+    {{steady_rows}}
+  </table></div>
+  <p class="small">P / D 的在跑与排队为各实例之和的时间均值；P 排队为 P 上请求直方图的排队时间均值；D 抢占为统计段内的计数器增量（spread 5P3D 的 185 次全部发生在第 14 分钟之后）；
+    逐请求指标（req/s、TTFT、ITL、端到端）只统计该段内发出的请求。</p>
+  <div class="scroll"><table class="plain">
+    <tr><th>档</th><th>warmup</th><th>PROFILING 起点（首请求铺开）</th><th>前 10 s 发出首请求的根会话 / 流</th><th>前 10 min</th><th>会话树峰值</th>
+      <th>平台段</th><th>在途请求</th><th>在途上下文</th><th>D 已用 KV / D KV 池</th><th>D KV 需求 ÷ 池</th></tr>
+    {{steady_lane_rows}}
+  </table></div>
+  <p class="small">首请求铺开取自 AIPerf 日志（<code>PROFILING execute … first-request spread</code>）；根会话 / 流按它们在 PROFILING 中第一个请求的发出时刻计数（含 lane 回收后的新会话）。
+    平台段的在途、在途上下文与 D 已用 KV 为 2 分钟格均值；D 已用 KV = 各 D 的 KV 占用均值 × D 的 KV 池（每台 PP2×TP4 D 5.06M token）。
+    D KV 需求 = {{steady_kv_ratio}} × 在途上下文，{{steady_kv_ratio}} 为 spread 两档里所有 D 都未满（最满的 D &lt; 95%）的格子上「D 已用 KV ÷ 在途上下文」的中位数。</p>
+  <p class="small">逐 2 分钟时间线（横轴为 PROFILING 开始后的分钟；淡紫底色为 1 小时档的统计段；纵轴按未隐藏曲线的数据范围缩放、不一定从 0 开始；
+    点击图例显示 / 隐藏，双击只看这一项——例如隐藏 burst 档后，spread 两档的时延曲线会按 40–120 s 放大）：</p>
+  <div class="grid" id="steady-charts"></div>
+  <ul class="notes">
+    <li><b>30 分钟窗口不是稳态，爬坡约 15 分钟。</b>两档 spread 的客户端在途请求都从约 133 条爬到约 250 条，第 14–16 分钟进入平台。
+      增量几乎全部来自子代理：活跃子代理会话从 91–95 条涨到 140–167 条，根会话基本不变；每 2 分钟发出的请求数（约 300–430 条）与平均输入长度（约 80–100K token）都不随时间变化。
+      吞吐已经封顶，多出来的活跃会话只能变成排队，端到端时延随之上升。</li>
+    <li><b>D 的 KV 占用由在途上下文决定，与布局无关；3 台 D 的池在第 14–16 分钟被打满。</b>代理把每个请求同时发给 P 和 D，D 接纳时就为整段 prompt 预留块，
+      请求还在 P 排队时就已占着 D 的 KV。除开头一格外，每一格的「D 已用 KV ÷ 在途上下文」都落在 0.57–0.64，两档 D 实际占用的 KV 几乎相同（第 14–30 分钟 14–15.6M token），差别只在池子：
+      3 台 D 15.2M、4 台 D 20.3M。5P3D 的需求在第 14–16 分钟撞上 15.2M，之后 KV 98–99%，capacity 等待与抢占才出现（抢占计数器从第 14 分钟的 1 涨到窗口末的 185）；
+      4P4D 同样的需求只占到 77%，全程没有 capacity 等待。</li>
+    <li><b>只看平台期（第 15–30 分钟），5P3D 领先 2.8%，小于全窗口的 5.1%。</b>5P3D 2,856 vs 4P4D 2,778 tok/s，TTFT 15.7 vs 42.4 s，ITL 74.5 vs 45.2 ms。
+      5P3D 的 D KV 98%、capacity 等待 8.5 条，瓶颈 P 43% / 同受限 54%；4P4D 仍是 P 主导 99%（P GPU 99%、排队 99 条）。全窗口的领先有一部分来自爬坡期：那时 5P3D 的 D 还没满。</li>
+    <li><b>1 小时档的第 30–60 分钟是稳态：D 整小时被 KV 卡住，capacity 等待不会随时间消退。</b>第 30–60 分钟在途 433–504 条、D capacity 等待 196–245 条、KV 99%，
+      5 分钟窗口 2,537–2,760 tok/s；capacity 等待从开头起就一直存在。统计段内 D 抢占 539 次（约 18 次 / 分钟、匀速），被抢占的请求从 store 重载，D 本地重算为 0。</li>
+    <li><b>但 <code>--burst-phase-starts</code> 改变了负载，这一档不能与 spread 档直接比较。</b>spread 回放保留每条轨迹从切点到下一个请求的录制间隔，
+      AIPerf 记录的首请求铺开长达 427,102 s（约 4.9 天）：下一个请求在几小时、几天之后的 lane，在整个窗口里都不活跃。burst 把这段间隔压成 0——
+      前 10 s 内 384 个根会话全部发出（spread 62 个），会话树峰值 384（spread 328），整小时在途约 460–500 条、在途上下文约 43M token（spread 平台约 250 条 / 24M），
+      D 的 KV 需求约为 3 台 D 池容量的 1.73 倍（spread 0.99 倍）。负载更重，吞吐反而更低：2,664 vs spread 平台 2,856 tok/s（−7%），TTFT 75.4 s、ITL 91.5 ms——
+      D 过度订阅时，准入排队、抢占重载与更大的解码 batch 一起吃掉了产出。P 的本地前缀缓存几乎被挤空（GPU 命中 1%，spread 59%），92% 的前缀来自 store；
+      store 峰值 1,580 GB，约为池的 90% 驱逐水位。要与 4P4D 公平比较，需要 4P4D 在同一模式下重跑，或让 burst 只作用于 warmup。</li>
+    <li><b>burst 起步暴露了两个客户端侧问题，前两次运行因此中止，已修复。</b>
+      ① 363 个 warmup 请求同时到达，代理每个在途请求占约 3 个文件描述符（客户端、P、D），超过 SSH 会话 1024 的软限（<code>Too many open files</code>）；
+      <code>run_case_12n.py</code> 启动时把软限提到硬限，并在 AIPerf 日志出现 “aborting run early” 时把这一档判为失败（AIPerf 此时仍以 0 退出）。
+      ② P₄ 最后一次握手结束 4.88 s 后，burst 复用了这条空闲连接，正好撞上 vLLM 服务端 5 s 的 keep-alive 超时，prefill 请求报 <code>ReadError('')</code>；
+      代理只打印失败，D 端则一直等 KV，warmup 卡在 362 / 363。<code>mc_proxy.py</code> 的连接空闲过期改为 2 s（<code>keepalive_expiry=2.0</code>）。
+      burst warmup 用时 2,099 s，spread 为 5,811–6,098 s。</li>
+  </ul>
+
+  <h2 id="burst64">burst 起步：MTP + Humming D 四布局 × p256 / p384（64 卡，2026-11-08）
+    <small>AIPerf <code>--burst-phase-starts</code> · 2700 s 窗口、只统计第 15–45 分钟 · TP8 在组 Q、PP2×TP4 在组 R，两组并行 · 计划 <code>PLAN_agentx_64card_burst_p256_p384.md</code></small></h2>
+  <p class="small">spread 回放下，每条 lane 要先等完录制里从切点到下一个请求的空闲才发首请求；按 AIPerf 的种子规则逐 lane 重算，第 15–30 分钟平均只有 62–64% 的 lane 活跃，
+    1 小时内仍有约 28% 的 lane 一次都不发。burst（<code>AGX_BURST_PHASE_STARTS=1</code>）把每条 lane 的首请求放到 0 时刻：全部 lane 同时活跃、同步起跑，
+    约等于 spread 下名义并发 ÷ 0.62 的负载。前约 15 分钟是同步起跑造成的积压消化，所以每档窗口 2700 s、只统计第 15–45 分钟
+    （上节 1 小时档上，第 15–45 分钟与第 30–60 分钟相比吞吐差 0.3%、ITL 1.4%、TTFT 4%）。其余配置同 MTP + Humming 轮（V2；P、D 都开 MTP k=2；D 为 Humming W4A8 indexed、
+    chunk 2048；retention 2048），store 1.8 TB。组 Q（TP8，<code>vllm_main_ab</code>）与组 R（PP2×TP4，<code>vllm_main_ab12</code>）是两批不同的 8 台机器：
+    同组内 4P4D 与 5P3D 的比较可靠，跨组比较要注明机器不同。本节结果只在 burst 内部比较；与上文 spread 档只比较同模式 5P3D ÷ 4P4D 的方向。
+    这八档也作为「… MTP burst」四个系列出现在下方的<a href="#trend">趋势图</a>、<a href="#decomp">窗口合计与分解</a>、<a href="#bn">瓶颈分析</a>（含时间线对比与配置对比）、
+    <a href="#detail">逐实例明细</a>与<a href="#summary">汇总表</a>里；页首图例的「只看 burst」按钮可只留这几个系列。</p>
+  <div class="scroll"><table class="plain">
+    <tr><th>配置</th><th>档</th><th>机器</th><th>窗口 tok/s</th><th>req/s</th><th>TTFT / ITL</th><th>客户端在途</th><th>完成 / 取消 / 错误</th>
+      <th>每台 D 在跑</th><th>D KV</th><th>D capacity / deferred</th><th>D 抢占</th><th>D 接受长度</th><th>P 排队（各 P 之和）</th><th>P GPU</th>
+      <th>P 的 prompt 来源 GPU / store / 新计算 %</th><th>瓶颈 P / D / 同受限 / 节奏 %</th><th>5 分钟窗口（最大偏离）</th><th>warmup s</th></tr>
+    {{burst_rows}}
+  </table></div>
+  <p class="small">窗口 tok/s 后括号内为相对同模式、同档 4P4D 的差。逐请求指标（req/s、TTFT、ITL、完成、错误）只统计第 15–45 分钟内发出的请求，取消为全程计数；
+    D / P 的在跑、排队、KV、capacity / deferred 为该段时间均值（各实例之和或平均，见列名），D 抢占为该段内的计数器增量；D 接受长度 = 1 + 接受 token ÷ 验证轮数；
+    5 分钟窗口为该段 6 个窗口吞吐的最小–最大值，括号内为相对均值的最大偏离。</p>
+  <div class="scroll"><table class="plain">
+    <tr><th>模式</th><th>档</th><th>spread 4P4D → 5P3D（11-07，第 0–30 min）</th><th>burst 4P4D → 5P3D（第 15–45 min）</th>
+      <th>burst TTFT</th><th>burst ITL</th><th>burst P 排队</th><th>burst D KV</th></tr>
+    {{burst_rank_rows}}
+  </table></div>
+  <div class="scroll"><table class="plain">
+    <tr><th>复现（PP2×TP4 5P3D p384，burst，第 15–45 min）</th><th>窗口 tok/s</th><th>TTFT s</th><th>ITL ms</th><th>客户端在途</th><th>D capacity 等待</th><th>吞吐差</th></tr>
+    {{burst_repro_rows}}
+  </table></div>
+  <ul class="notes">
+    <li><b>D 的 KV 上限与估算一致：p256 只有 PP2×TP4 4P4D 没贴上限，p384 四档全部贴满。</b>D 先为整段 prompt 预留块、P 再推送，D 的 KV 占用 ≈ 0.62 × 在途上下文，与布局无关，
+      在途上下文由客户端决定。按每个活跃 lane 56–69K token 估算，p256 的需求 ÷ D 池为 TP8 4P4D 1.5–1.8×、TP8 5P3D 2.0–2.4×、PP2×TP4 4P4D 0.76–0.87×、PP2×TP4 5P3D 1.0–1.2×，
+      p384 约 1.3–3.5×。实测 PP2×TP4 4P4D p256 的 D KV 75%、capacity 等待 0、抢占 0；其余七档 D KV 98–99%，capacity 等待全程存在，抢占 430–666 次，
+      被抢占的请求全部从 store 重载（八档 D 本地重算都是 0）。</li>
+    <li><b>4P4D 与 5P3D 谁好取决于哪一级先满：TP8 下 5P3D 两档都赢（+16.6% / +18.1%），PP2×TP4 下 p256 是 4P4D 领先 14%，p384 是 5P3D 小胜 2.6%。</b>
+      闭环两级流水线的吞吐受较慢的一级限制，把一台 D 换成 P 只有在 P 是那一级时才划算。TP8 的 P 只有 0.77M token KV：4P4D 的四个 P 排队合计 208（p256）/ 445（p384）条、
+      GPU 前缀命中 0%、GPU 98–99%；5P3D 把排队降到 133 / 379 条，吞吐 +17–18%，TTFT 低 21–32%（104.0 → 70.8 s、215.8 → 170.7 s）。PP2×TP4 的 P 有 1.60M token：
+      p256 时 4P4D 的 D 还有余量，5P3D 少一台 D 后每台 D 在跑 73 条、KV 99%、抢占 430 次，ITL 44 → 85 ms，吞吐 −12.4%；p384 时两种布局的 D 都已满，
+      5P3D 的 P 排队 46 vs 252 条、TTFT 73 vs 92 s，吞吐 +2.6%（只略超 ±2% 的单次波动）。计划里“burst 下 4P4D 大概率不低于 5P3D”的预期只在 PP2×TP4 p256 成立。</li>
+    <li><b>与 spread 相比方向基本一致，PP2×TP4 p256 例外。</b>spread 下 TP8 p256 5P3D +19.6%、PP2×TP4 p256 −1.6%（打平）、p384 +5.1%（平台期 +2.8%）；
+      burst 下 PP2×TP4 p256 变成 4P4D 领先：burst 的客户端在途约为 spread 全窗口均值的 1.9 倍（p256 258–293 vs 139–155 条，p384 481–525 vs 219–224 条），3 台 D 的池先满。
+      spread 档与 burst 档不在同一批机器上（spread 的 TP8 在组 U、PP2×TP4 p256 在组 V、p384 在组 U）。</li>
+    <li><b>过了饱和点，加并发只增加排队与抢占。</b>p256 → p384：TP8 4P4D −8.1%、TP8 5P3D −7.0%、PP2×TP4 4P4D −14.3%、PP2×TP4 5P3D +0.4%；TTFT 升到原来的 2.1–5.3 倍。
+      store 在八档中的七档达到 1,580 GB（1.8 TB 池的 90% 驱逐水位）；除 PP2×TP4 p256 两档（P 的 GPU 命中 17% / 60%）外，P 的前缀 92–94% 来自 store。</li>
+    <li><b>复现：组 R 的 PP2×TP4 5P3D p384 与 11-07 组 U 的 1 小时 burst 档第 15–45 分钟几乎相同。</b>不同机器、同一份代码与参数，吞吐差见上表（在 ±3% 的判据内）；ITL 相同，TTFT、客户端在途、capacity 等待分别差 +1.5%、+0.2%、+1.3%：
+      burst 的负载点可复现。</li>
+    <li><b>平稳性：八档里只有 TP8 5P3D p256 的 6 个 5 分钟窗口都在均值 ±5% 内。</b>PP2×TP4 4P4D p256 在第 15–45 分钟仍在爬升（2,782 → 3,252）；p384 四档最大偏离 6.5–17.3%，
+      TP8 4P4D p384 最差（第 15–20 分钟只有 1,614，最后一窗 2,227）：burst 的积压在 45 分钟内尚未完全松弛。每档只跑一次，吞吐单次波动约 ±2%。</li>
+    <li><b>运行中发现并修复了 store 池换档时的内存竞争：1.8 TB 池在 store 进程退出后还要 80–90 s 才释放完，下一档立即分配会让物理机全局 OOM。</b>
+      组 R 首次运行的第二档在 05:57 触发全局 OOM，内核杀掉了宿主机上的 NetworkManager、systemd-journal 与监控 agent；11-07 组 U 的两次换档（p384 两档交界 15:49、1 小时档重跑 22:37）
+      在内核日志里也有同样的 OOM，当时未被注意。<code>store_12n.sh</code> 现在起池前等 <code>MemAvailable</code> ≥ 池 + 300 GiB（本轮每次换档约等 1.5 分钟），
+      并在 <code>STORE_DROP_CACHES=1</code> 时于池建好后丢弃干净的 page cache；首次运行的第一档里头节点 D₀ 的 worker 在 pinned 内存分配上报 <code>cudaErrorInvalidValue</code>
+      （当时 free 32 GB、page cache 348 GB，单独复现未成功），加上这一步后八档的头节点引擎都正常启动、没有新的 OOM。</li>
+  </ul>
+
+  <h2 id="ukv64">对照：Unified KV · PP2×TP4 4P4D · 不开 MTP（64 卡 p128，2026-11-07）
+    <small>不是原生 vLLM；运行 <code>nomtp4p4d_p128_11072239</code>，导入脚本 <code>scripts12n/ukv_import_12n.py</code></small></h2>
+  <p class="small">与 E8m 同一批 8 台（组 V）、同一布局（四对主机各一个 PP2×TP4 P 与 D，第 k 段在第 k 台）、同一份 AgentX 负载
+    （<code>inferencex-agentx-mvp</code>、p128、seed 42、thinking=high、1800 s 窗口 + 600 s grace、请求超时 10,800 s；窗口 tok/s 用同一个函数 <code>analyze.py::_send_window_output_rate</code>）。
+    服务端换成 Unified KV 分支（树 <code>ppbmtp2</code>），D 用 Humming W4A8 indexed，P、D 都不开 MTP。原生对照里没有“只开 Humming、不开 MTP”的 p128 档（E8h 只跑了 p256），
+    所以下表并列的是上一轮 Marlin D 的 E8（组 Y，不是同一批机器）与 MTP + Humming D 的 E8m。</p>
+  <div class="scroll"><table class="plain">
+    <tr><th>配置（p128）</th><th>机器</th><th>窗口 tok/s</th><th>TTFT 均值 / p90</th><th>ITL 均值 / p90</th><th>完成 / 错误</th><th>每台 D 在跑</th>
+      <th>D 每 token ms（在跑 10–20）</th><th>D KV 均值</th><th>D 抢占</th><th>P 在跑 / 排队（各 P 之和）</th><th>P 的 prompt 来源 GPU / store / 新计算 %</th><th>实例 KV token（P / D）</th></tr>
+    {{ukv_rows}}
+  </table></div>
+  <p class="small">† Unified KV 的 D KV 是本地常驻池（C4A 页 40% 常驻，其余按需从同一主机上 P 的池经 CUDA IPC 取页），与原生 D 的 KV 不是同一概念；表中 KV token 为每段的 “GPU KV cache size”。
+    * 这棵树没有 <code>prompt_tokens_by_source</code>，P 的来源用 <code>prefix_cache_hits</code> / <code>external_prefix_cache_hits</code> ÷ <code>prefix_cache_queries</code> 估计（P 排队时 queries 会重复计数，只作参考）。
+    ‡ 采样器没有生成 token 计数器，Unified KV 的 D 每 token 耗时取自 D 引擎每 10 s 一行的 “Avg generation throughput” 与同一行的 “Running”（打日志时刻的在跑数），
+    分档后取 Σ在跑 ÷ Σ生成速率；原生为 <code>step_time_12n.py</code> 的逐 D 10 s 窗口。P 的 GPU 利用率在 Unified KV 下恒约 100%（P 上常驻 peer fetch 拷贝引擎的 CTA），表中不列。</p>
+  <p class="small">D 每 token 耗时（ms）按每台 D 的在跑数分档（括号内为 10 s 窗口数）：</p>
+  <div class="scroll"><table class="plain">
+    <tr><th>D</th><th>档</th><th>在跑 1–10</th><th>10–20</th><th>20–30</th><th>30–40</th></tr>
+    {{ukv_step_rows}}
+  </table></div>
+  <div class="scroll"><table class="plain">
+    <tr><th>与原生 E8m 的部署差异</th><th>Unified KV 无 MTP</th><th>原生 E8m</th></tr>
+    <tr><td>P→D 交接</td><td>Unified KV peer fetch：D 经 CUDA IPC 读同一对主机上 P 的 KV 池（部分常驻 + 按需取页）</td><td>MooncakeConnector：D 先预留、P 经 RDMA 推整段 KV</td></tr>
+    <tr><td>路由</td><td>会话粘到某一对，P 与 D 都是该对的（CUDA IPC 只能同主机）；新会话给活跃会话最少的对</td><td>会话粘到某个 P；D 按在途字节最少选（任意 P → 任意 D）</td></tr>
+    <tr><td>runner</td><td>V1 + PP 解码节奏（每请求隔 2 步解码）</td><td>V2 + ⑫</td></tr>
+    <tr><td>D</td><td>Humming W4A8 indexed + 留 1 SM + 异步 PP 元数据，不开 EP，chunk 8192，cudagraph 捕获到 128，token 级 miss 缓冲 256 槽</td><td>Humming W4A8 indexed + MTP k=2，chunk 2048，捕获到 768</td></tr>
+    <tr><td>P</td><td>Marlin，<code>--no-async-scheduling</code>，retention 4096，SM 预留 4，C4A 重排</td><td>Marlin + MTP k=2，retention 2048</td></tr>
+    <tr><td>store</td><td>每对一个 Mooncake store（4 × 600 GB），P 在交接时导出 prompt，会话不跨对</td><td>一个 store 1,400 GB</td></tr>
+  </table></div>
+  <p class="small">各对（窗口内；请求按前端代理的 <code>prefill_index</code> 计，路由 100% pair-locked）：</p>
+  <div class="scroll"><table class="plain">
+    <tr><th>对</th><th>请求</th><th>会话</th><th>D 在跑</th><th>D KV</th><th>P 在跑 / 排队</th><th>P 命中 GPU / store</th></tr>
+    {{ukv_pair_rows}}
+  </table></div>
+  <ul class="notes">
+    <li><b>吞吐是 E8m 的 0.79、E8 的 1.12；差距在 ITL，不在 D 的并发。</b>1,488.3 vs 1,879.7 / 1,331.4 tok/s。每台 D 在跑 12.8 条，与 E8m 的 12.7 相同；
+      p128 下吞吐 ≈ D 在跑 ÷ ITL：4 × 12.8 ÷ 35.3 ms ≈ 1,450 tok/s，4 × 12.7 ÷ 27.5 ms ≈ 1,850 tok/s。</li>
+    <li><b>不开 MTP 时，Unified KV 的 D 单 token 成本与原生 Humming D 相当或略低；MTP 的优势约 1.28 倍。</b>每台 D 在跑 10–20：Unified KV 35.7 ms，
+      原生只开 Humming 的 E8h（p256 档的同一分档）38.3 ms，E8m 27.8 ms；在跑 20–30 为 45.7 vs 50.4 ms。所以与 E8m 的吞吐差距基本就是 MTP 的那一份。</li>
+    <li><b>TTFT 偏高来自 P：P 的前缀几乎全部从 store 读。</b>TTFT 15.5 vs 7.3 s（p90 30.6 vs 15.4 s），四个 P 合计排队 11.6 vs 4.3。守恒池下 P 的前缀缓存很小，
+      P 的 prompt 命中约 2% 在 GPU、90% 来自 store（原生 E8m 为 GPU 87% / store 7%），每一轮都要从 store 重新加载前缀。warmup 串行冷 prefill 约 10,568 字符/s，与 Unified KV 自身的无 MTP 基线（q19，10,207）一致。</li>
+    <li><b>pair-locked 路由造成各对负载不均。</b>P 与 D 必须同在一对主机上，四对窗口内请求 632–783 条、P 排队 1.3–5.4 条；原生的 D 可以跨 P 选，负载更均衡。</li>
+    <li><b>不开 MTP 后，开 MTP 时被关掉的 Unified KV 优化都已生效。</b>四对日志逐项核对：D 的 token 级 miss 缓冲 8/8 个 worker 启用（256 槽）；P 的 C4A 重排启用，
+      窗口内每个 P 重排约 700–770 个请求；D 的增量块表提交与 Unified KV 无 MTP 基线相同。稳态 decode 路径（rows-stable 的 writeback 延后、稳态元数据刷新、C4A 组堆叠）与 sparse-SWA decode 组
+      只以“无投机”为门控，没有日志标识。生成 token 归档（archive）默认关；APC restore 的生成段回灌只对非 thinking 的请求生效，
+      AgentX 全是 thinking，窗口内 D 的 restore 记录 3,096 次跳过（prompt 已在交接时导出），13 次提交全是冒烟与短请求、写回 0 字节。</li>
+    <li><b>2 个错误，都不是引擎崩溃。</b>① pd 的 P 上一条请求 C4A 重排失败（全部 30 个 C4A 层缺 warm 候选），调度器 fail closed、返回 500，引擎继续服务；这条路径开 MTP 时被关掉，此前未出现过。
+      ② 前端代理向 pa 的 D 发流式请求时 <code>httpx.ReadError</code>，pa 的 P / D 当时无异常，与上一节 ② 的 keep-alive 超时同类，<code>ukv_pair_proxy.py</code> 还没有把连接空闲过期调短。
+      正式这一轮之前另有两次启动在压测前中止：B 机日志经 <code>ssh tail -F | awk</code> 转发时 mawk 按块缓冲管道输入，最后几行 peer fetch READY 被扣住约 10 分钟，启动脚本误判超时（已改为 <code>awk -W interactive</code>）；
+      以及重启时上一轮的 store 池所有者还在注销 600 GB RDMA 内存，新 store 挂载失败。</li>
+  </ul>
+
+  <section class="sec">
+  <h2 id="design">实验设计与原理</h2>
+  <h3>两种布局与要回答的问题</h3>
+  <table class="txt">
+    <tr><th>配置</th><th>机器怎么放</th><th>回答的问题</th><th>实例 KV token（P / D）</th></tr>
+    <tr><td>TP8 2P2D</td><td>四个 TP8 实例各占一台：P₀ 25.175、P₁ 26.15、D₀ 25.88、D₁ 128.37（EP8，MoE 走 Marlin）</td>
+      <td>与参考同一套交接与 store 口径下，2P2D 是否不低于 1P1D？</td><td>2 × 0.87M / 2 × 1.03M</td></tr>
+    <tr><td>PP2×TP4 2P2D</td><td>两对主机（25.175 + 26.15、25.88 + 128.37），每对放一个 P（每台 GPU 0–3）和一个 D（每台 GPU 4–7），段 k 在该对的第 k 台</td>
+      <td>同样 32 卡，换成跨机 PP2 的实例，容量与吞吐如何变化？高并发是否稳定？</td><td>2 × 1.79M / 2 × 2.11M</td></tr>
+    <tr><td>PP2×TP4 2P2D V2</td><td>同上，runner 换成 Model Runner V2</td>
+      <td>V1 在 PP 下的采样 token 回传空泡，对端到端吞吐影响多大？</td><td>2 × 1.79M / 2 × 2.17M</td></tr>
+    <tr><td>TP8 3P1D</td><td>四个 TP8 实例各占一台：P₀ 25.175、P₁ 26.15、P₂ 25.88、D₀ 128.37（V1）</td>
+      <td>固定 32 卡，把一个 D 换成 P，能否缓解 P 侧排队？</td><td>3 × 0.87M / 1.03M</td></tr>
+    <tr><td>混合 3P1D V2</td><td>组 N：27.241 + 27.103 组成一个 PP2×TP4 的 1P1D（P₀ 用每台 GPU 0–3、D₀ 用 4–7，同 PP2×TP4 2P2D 的一对），P₁ 130.9、P₂ 24.230 各一个 TP8；三个 P 共用 D₀（V2）</td>
+      <td>同样 3P1D，D 换成容量翻倍的 PP2×TP4 能挽回多少？TP8 P 向 PP2 D 的异构交接是否可靠？</td><td>1.79M + 2 × 0.87M / 2.17M</td></tr>
+    <tr><td>TP8 4P4D（64 卡）</td><td>组 X 八台各一个 TP8 实例：P₀–P₃ 27.241 / 27.103 / 130.9 / 24.230，D₀–D₃ 26.15 / 25.88 / 128.37 / 131.87（V1）</td>
+      <td>TP8 2P2D 按实例对放大一倍，吞吐是否线性？</td><td>4 × 0.87M / 4 × 1.03M</td></tr>
+    <tr><td>TP8 5P3D（64 卡）</td><td>组 X：P₀–P₄ 为前五台，D₀–D₂ 为后三台（V1）</td>
+      <td>64 卡下 P : D 偏向 P（5 : 3）是否更好？</td><td>5 × 0.87M / 3 × 1.03M</td></tr>
+    <tr><td>PP2×TP4 4P4D V2（64 卡）</td><td>组 Y 四对主机（25.24 + 130.4、24.218 + 131.19、24.101 + 128.59、129.184 + 24.252），每对放一个 P（GPU 0–3）和一个 D（GPU 4–7），同 PP2×TP4 2P2D 的一对（V2）</td>
+      <td>PP2×TP4 2P2D V2 放大一倍，与 TP8 4P4D 谁好？</td><td>4 × 1.81M / 4 × 2.20M</td></tr>
+    <tr><td>混合 5P3D V2（64 卡）</td><td>组 Y 前三对主机各一个 PP2×TP4 的 P 与 D（同上），129.184、24.252 各一个 TP8 P；五个 P 共用三个 D（V2，store 按布局分命名空间）</td>
+      <td>混合 3P1D 的 64 卡版本：D 用 PP2×TP4 时少配一个 D 的代价多大？</td><td>3 × 1.81M + 2 × 0.87M / 3 × 2.20M</td></tr>
+  </table>
+  <h3>原理一：D 先预留、P 再推送的交接</h3>
+  <p>代理把同一请求同时发给 P 和 D：D 在接纳时就为整段 prompt 预留 KV 块，然后向 P 的 bootstrap 登记“写到这些块”；P 算完 prefill 后通过 RDMA 直接写入，D 收到完成通知后开始解码。
+    D 的准入因此在 P 计算之前就生效——D 显存不足的请求停在 D 门外（capacity），P 算完的 KV 在 D 接纳并发出拉取前一直留在 P 上（租约 <code>VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT</code>，本轮 10,800 s）。
+    在 cc1d020 里这由 <code>MooncakeConnector</code> 实现：D 的 stage k 只向 P 的同号 stage 拉取，多机 TP/PP 时所有 rank 向 stage 0 主机（<code>master_addr</code>）上的 bootstrap 注册。</p>
+  <h3>原理二：KV 写满时的抢占与恢复路径</h3>
+  <p>连续批处理在无块可追加时抢占请求、释放其 KV，之后从头恢复。恢复有三条路：本地重算整段（最贵）、命中本地前缀缓存、从外部 KV 存储重新加载（便宜）。
+    本轮 D 挂了 <code>MooncakeStoreConnector</code>（kv_consumer）：被抢占的请求重新调度时，MooncakeConnector 已不再匹配（每请求只交接一次），MultiConnector 改由 store 加载其 prompt KV。
+    但本轮 D 的 store 连接器配为只读（kv_consumer），不写回 decode KV，被抢占请求生成过的 token 只能在 D 上重算，重新加载的也只有 prompt 部分。</p>
+  <h3>原理三：延迟释放与“零进展”抢占雪崩</h3>
+  <p>当 GPU 上还有一个在途 step 可能写某些块、而外部连接器的加载又不与该写入排序时，被释放的块必须延迟到在途 step 完成后才回池，否则会被新请求复用后遭到覆盖。
+    vLLM 在“KV consumer + 多个在途 batch（异步调度或 PP）”时开启 <code>defer_block_free</code>。调度运行队列时若分配失败就抢占末尾请求并立即重试——
+    但刚抢占的块还没回池，重试仍失败，于是一路抢占到只剩队首，一步清空整个 batch。上游 #49675（2026-09-11）在抢占前检查受害者的块能否立即释放，不能就本步放弃。</p>
+  <h3>原理四：异步外部加载 + 队首阻塞</h3>
+  <p>对命中外部前缀的请求，调度器在搬运开始前就为整段前缀分配显存，请求进入“等外部 KV”状态；搬完后回到等待队列，下次被调度时再为尾部申请显存。
+    加载完成、尚未运行的请求握着大量显存，却不在运行队列里，抢占碰不到它们。调度器按先来先服务扫等待队列，<b>只要当前这个分配失败就结束本轮</b>：
+    队首申请不到尾部 → 显存被后面加载完的请求握着 → 它们要等调度循环走到自己 → 循环被队首挡住，形成循环等待。修复：队首若已持有已加载前缀，就把它挪到一边继续往后看；
+    外加兜底——连续 10 s 无运行、无调度且有加载完成的请求时，释放持有最多的一个（<code>VLLM_SCHED_STALL_EVICT_S</code>）。
+    兜底不是多余的：接纳默认要求整段剩余 prompt 都放得下（<code>scheduler_reserve_full_isl=True</code>），长 prompt 下可能每个已加载的请求都放不下尾部，跳过之后仍无人可跑，只能释放其中一个的前缀。</p>
+  <h3>原理五：并行方式决定 KV 容量、单步时延与交接字节</h3>
+  <p>MLA 的 latent KV 在张量并行的各 rank 上复制，每 token KV 字节不随 TP 变化；流水并行让每个 rank 只存自己那一段层。同样 8 卡，PP2×TP4 每卡存一半层，
+    KV token 容量约为 TP8 的 2 倍（实测 2.06 倍：P 1.79M vs 0.87M，D 2.11M vs 1.03M），代价是每个解码步串行经过两段。
+    同一原因让交接字节减半：TP8 的每次交接由 8 个 rank 各写一份完整 latent，PP2×TP4 由 4 个 rank 各写一份、每份只有一半层。</p>
+  <h3>原理六：流水线并行下的采样 token 回传与空泡</h3>
+  <p>自回归解码在流水线并行下有一条从末段回到首段的依赖：只有末段采样，而首段要把每个请求上一步采出的 token 变成下一步的输入。流水线的吞吐来自不同微批在不同段上同时计算；
+    任何让首段第 k+1 步必须等末段第 k 步的同步点，都会让两段交替执行、各空一半。这种空泡有两个来源：一是回传作为同步集合通信放在计算流上，而调度又每步都排同一批请求，第 k+1 步确实要等；
+    二是只有“整步都是 prefill 中间块”时才跳过回传，没考虑“这个请求采完就结束”。P/D 分离的 P 每个请求只采 1 个 token 就交接，这个 token 永远不会被首段用到，回传在 P 上完全是浪费。</p>
+  <p>cc1d020 的 Model Runner V1 两点都有：末段在 <code>_pp_broadcast_prev_sampled_token_ids</code> 里同步 <code>torch.distributed.broadcast</code>，首段每步末尾接收，跳过条件只有 <code>_is_all_reqs_chunked_prefill()</code>。
+    V2（<code>vllm/v1/worker/gpu/pp_utils.py</code> 的 <code>PPHandler</code>）把回传放到旁路流、第 T 步接收的 token 留到第 T+pp_size 步用，调度器保证同一请求隔 pp_size 步才再解码，并跳过不再需要回传的请求。
+    受影响最大的是 P：prefill 计算密集，消除空泡后两段可以重叠，同一实例微基准里 prefill 吞吐正好翻倍；D 的小 batch 解码受权重读取带宽限制，半 batch 的单段耗时仍有整 batch 的约八成，只快约两成。
+    详细分析与微基准见 <code>pd_dsv4_run/ANALYSIS_unified_kv_v2_pp_bubble.html</code>。</p>
+  <h3>原理七：异构交接能按层对齐，外部 KV 存储却不能跨流水线切分共享</h3>
+  <p>P 与 D 的并行方式不同时，点对点交接仍然可行：双方在线握手，D 把自己每一层的名字、显存地址和每块字节数发给 P，P 按层名配对后逐层 RDMA 写入——PP 怎么切、TP 怎么分都能重新映射。
+    要补的只有两点：P 有而 D 这一段没有的层要跳过；P 要等 D 的每一个流水线段都拉完才能释放块。外部 KV 存储则是离线的：写入方和读取方不见面，对象的 key 必须单独决定 value 的字节布局。
+    为了一次 put / get 只是一段连续拷贝，store 把“一个物理 KV 块”整块存成一个对象，字节排布就是写入方显存里那一块的原样；当多种 KV（不同页大小的注意力层、滑窗、indexer）共用一块打包显存时，
+    一个块里各层切片的位置取决于这个 worker 上每种 KV 各有几层。流水并行段数不同，块的字节排布就不同，只有布局相同的读取方能原样读回。</p>
+  <p>在 cc1d020 里：<code>MooncakeConnector</code> 的 <code>_align_transfer_regions</code> 按 <code>(layer_name, 出现次数)</code> 对齐，但只支持“P 的 PP 段数 ≥ D”：TP8 的 P（61 层）对齐 PP2 的 D 某一段（约半数层）时直接报错；
+    <code>resolve_need_send</code> 也只按 D 的 TP rank 数计数，D 第二段来拉时 P 已释放块、只能等租约超时。第六处修正即上游 #56033 的连接器部分：D 在 <code>MooncakeXferMetadata</code> 里带上 <code>remote_pp_size</code>，
+    P 在 PP 段数不同时允许部分层对齐、把 <code>need_send</code> 乘以 D 的段数。TP 方向（TP8 → TP4）原本就支持：D rank j 向 P rank 2j、2j+1 拉取，MLA 副本只由偶数 rank 发送，每个请求恰好 8 次传输。
+    store 一侧，DSv4 在 main 上用打包布局（<code>_get_kv_cache_config_packed</code>），<code>MooncakeStoreConnector</code> 只注册一个 segment（日志 <code>num_groups=5, num_segments=1</code>），
+    一个 key 的值是整个物理块；key 里 MLA 的 TP rank 折叠为 0，但 <code>pp_rank</code> 保留——TP8 写的 <code>pp_rank:0</code>（全部层）与 PP2×TP4 写的 <code>pp_rank:0</code>（前半层）同名不同内容，混用会读错甚至写坏显存。
+    上游最新版同样不支持跨 PP 共享（文档：共享端点须 PP size 相同，命名空间含 PP size）。混合 3P1D 因此给两种布局各设 <code>cache_prefix</code>（<code>tp8pp1</code> / <code>tp4pp2</code>）：
+    D 只能从 store 重载 PP2×TP4 P 处理过的请求，TP8 P 处理过的请求在 D 上被抢占后只能靠 D 的本地前缀缓存或本地重算。</p>
+  </section>
+
+  <section class="sec">
+  <h2 id="env">环境与配置</h2>
+  <table class="txt">
+    <tr><th>项</th><th>值</th></tr>
+    <tr><td>硬件</td><td>4 台 8 × H20-3e（141 GB），驱动 535.247.01，8 个 RoCE bond，2.2 TB 内存：28.12.25.175（另一太极任务的 launcher，头节点）、
+      26.15 / 25.88 / 128.37（太极任务 <code>task_jiazhimi_20261102232353_2dc81a43</code> 重启后的三个容器）。
+      混合 3P1D 在组 N：太极任务 <code>task_jiazhimi_20261105191932_57073acd</code> 的 launcher 28.12.27.241（头节点）+ 27.103 / 130.9 / 24.230，同型号硬件与驱动；
+      权重、venv、代码树、JIT 缓存从组 M 分发，<code>verify_main.sh</code> 校验四台与组 M 逐字节一致。
+      64 卡两组同型号硬件与驱动：组 X（模式 A）= 太极任务 1–3 的 8 台（组 N 四台、组 M 的三台 worker、131.87），头节点 27.241；
+      组 Y（模式 B）= 任务 <code>task_jiazhimi_20261106035319_20de3481</code> 的 launcher 25.24 + 7 台 worker，头节点 25.24；软件同样由 <code>verify_main.sh</code> 校验与 26.15 逐字节一致</td></tr>
+    <tr><td>模型 / 代码</td><td>DeepSeek-V4-Pro b5968e91；vLLM 上游 <code>cc1d020</code> 的编译产物 + <code>git archive main</code>，部署为 <code>/dockerdata/vllm_main</code>（经 <code>PYTHONPATH</code> 导入，cu129 venv <code>/dockerdata/.vllm_main</code>）</td></tr>
+    <tr><td>修正</td><td>① DSv4 的 <code>fp8_ds_mla</code> KV 分配形状；② MultiConnector 对无 Prometheus 指标的子连接器跳过（两处原有）；
+      ③ 上游 #49675 雪崩修复（手工移植）；④ 队首阻塞修复 + 停摆释放（移植自 headrb1 <code>ba12e7a79b</code>，从未运行过的被释放请求按新请求放回）。图中各档均等价于 ①–④：
+      PP2×TP4 两档与 TP8 p256 用同一份 <code>scheduler.py</code>（md5 <code>36687a77…</code>，四台一致）；TP8 p128 跑在 ①–③ 的树上，未触发 ④。
+      ⑤ V2 的 <code>fp8_ds_mla</code> KV 形状（与 ① 相同的条件，加在 <code>vllm/v1/worker/gpu/attn_utils.py</code> 两处），只影响 V2 组；
+      ⑥ 上游 #56033「Fix heterogeneous PP transfer completion」的连接器部分（原样打上，<code>main_baseline_fix6_pr56033.patch</code>；Mooncake 连接器单测修正前 26 过 1 败、修正后 27 过），
+      只部署在 V2 的树上，对 P、D 的 PP 段数相同的交接行为不变；TP8 3P1D 不含 ⑥</td></tr>
+    <tr><td>Model Runner</td><td>TP8 2P2D、PP2×TP4 2P2D、TP8 3P1D：V1（<code>gpu_model_runner.py</code>），树 <code>/dockerdata/vllm_main</code>。混合 3P1D：同 V2 组的树（另含 ⑥）+ V2。
+      PP2×TP4 V2 组：<code>/dockerdata/vllm_main_ab</code>（①–⑤；另含一个默认关闭的 V1 回传跳过开关，本组不生效）+ <code>VLLM_USE_V2_MODEL_RUNNER=1</code>；V2 的 P、D 同样开异步调度，PP 下在途批数为 pp_size + 1 = 3（V1 为 2）</td></tr>
+    <tr><td>P</td><td>eager、prefix caching、<code>max-num-seqs 128</code>、显存 0.90、<code>MultiConnector[MooncakeStoreConnector kv_both, MooncakeConnector kv_producer]</code></td></tr>
+    <tr><td>D</td><td><code>FLASHMLA_SPARSE_DSV4</code>、Marlin MoE、<code>FULL_DECODE_ONLY</code> cudagraph（capture 到 256）、<code>max-num-seqs 256</code>、显存 0.93、prefix caching、
+      <code>MultiConnector[MooncakeConnector kv_consumer, MooncakeStoreConnector kv_consumer]</code></td></tr>
+    <tr><td>共同</td><td>EP 开（TP8 为 EP8，PP2×TP4 为 EP4）、KV <code>fp8_ds_mla</code>、chunked prefill 8192、<code>max-model-len 262144</code>、<code>PYTHONHASHSEED=0</code>、
+      稠密 FP8 线性层走 DeepGEMM（<code>VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER=0</code>）、交接走 8 个 bond 的 RDMA</td></tr>
+    <tr><td>PP2×TP4 额外</td><td><code>--pipeline-parallel-size 2 --device-ids 0-3 / 4-7 --nnodes 2 --node-rank k --master-addr &lt;段 0 主机&gt;</code>，非 0 段 <code>--headless</code>；
+      <code>GLOO_SOCKET_IFNAME=bond1 NCCL_IB_HCA=mlx5_bond NCCL_CUMEM_ENABLE=0</code>；不固定 <code>VLLM_PORT</code>（多机 worker 用随机端口开消息队列）</td></tr>
+    <tr><td>store</td><td>头节点一个 Mooncake master + 700 GB 独立 pool owner（RDMA <code>mlx5_bond_1</code>；64 卡为 1,400 GB），每档重启清空；key 带 tp / pp rank 命名空间。
+      混合 3P1D 另按布局加 <code>cache_prefix</code>：TP8 的 P 为 <code>tp8pp1</code>，PP2×TP4 的 P、D 为 <code>tp4pp2</code>（<code>MAIN_STORE_NS_BY_LAYOUT=1</code>，原理七）</td></tr>
+    <tr><td>代理</td><td><code>mc_proxy.py</code>（参考代理 + 固定路由与日志）：P 按 <code>X-Correlation-ID</code> 会话粘性，D 按在途请求字节最少；逐请求记录 P 返回与 D 首块时刻</td></tr>
+    <tr><td>负载</td><td>AIPerf <code>inferencex-agentx-mvp</code>（cc-traces-weka-062126-256k），并发 128 / 256，串行 warmup（131 / 247 条），发送窗口 1800 s + grace 600 s，请求超时 10,800 s</td></tr>
+    <tr><td>采样</td><td>每实例 <code>/metrics</code> + 32 张 GPU，1 Hz；引擎日志 10 s 统计行与 <code>KV Transfer metrics</code>（交接与 store 操作计数）</td></tr>
+  </table>
+  <p class="small">执行记录：<code>pd_dsv4_run/PLAN_agentx_12node_main_baseline.md</code> §6.6–6.11。12 节点任务于 11-03 21:46 结束后改用这 4 台；三处 / 四处修正的补丁在
+    <code>agentx_12node_20261103/main_baseline_fix*.patch</code>，均附单测（修正前失败、修正后通过，相关测试套件无新增失败）。</p>
+  </section>
+
+  <section class="sec">
+  <h2 id="smoke">冒烟与单请求基线 <small>每种布局一次启动：正确性 / store 命中 / P₀ 串行 prefill / 16 并发 AgentX 180 s</small></h2>
+  <div class="scroll"><table>
+    <tr><th>布局</th><th>三项检查</th><th>store reset 后命中 token</th><th>每卡权重 GiB</th><th>每卡 KV GiB（P / D）</th><th>实例 KV token（P / D）</th>
+      <th>P₀ 冷 prefill 16K / 64K / 128K s</th><th>热前缀 64K+6K s</th><th>16 并发 tok/s</th><th>TTFT s</th><th>ITL ms</th><th>P→D 请求 / GB / 失败</th></tr>
+    {{smoke_rows}}
+  </table></div>
+  <p class="small">PP2×TP4 的 P 对长 prompt 更快（128K：31.8 s vs 44.2 s，相邻 chunk 在两段间流水），短 prompt 与热前缀稍慢；低并发 ITL 高约 3 ms（每步多一跳）。
+    两种布局的短问答、9K 两轮（第二次本地命中 8,960 token）、store reset 后命中 21,760 / 21,821 全部通过——后者说明 PP2 的 P 按 stage 写入、按 stage 读回的 store key 一致。
+    TP8 的首次冒烟 AIPerf 因离线 tokenizer 快照不完整而启动失败（与服务无关），补拷后只重跑 AgentX 阶段。
+    混合 3P1D 的冒烟对三台 P 各跑一遍三项检查（表中为 P₀，P₁、P₂ 同样全部通过）：P₁、P₂ 经 TP8 → PP2×TP4 的异构交接后，9K 回忆题与 20K store 命中题都答对，说明逐层映射正确；
+    P₁ 第一次做 9K 题时 store 外部命中为 0（P₀ 写的是 <code>tp4pp2</code> 命名空间，隔离生效），P₂ 第一次就外部命中 8,960 token（P₁ 刚写入 <code>tp8pp1</code>，同布局共享生效）。
+    TP8 3P1D 与 TP8 2P2D 的实例完全相同，未单独冒烟。
+    64 卡两组各冒烟一次（组 X 起 TP8 4P4D，组 Y 起混合 5P3D，其实例覆盖 PP2×TP4 4P4D 的 PP2×TP4 实例），每个 P 经一个 D 各跑一遍三项检查，全部通过；两组各八个实例的 KV 与 32 卡同类实例一致；
+    这一轮没有跑单请求 prefill 微基准（表中为 —）。</p>
+  </section>
+
+  <h2 id="trend">趋势图 <small>x 轴为并发档位；灰色系为参考报告（bbc4ddeca）的同档数值 · 点击图例显示 / 隐藏曲线，双击只看这一项（再双击恢复），纵轴按剩下的曲线重新缩放；
+    本页曲线图的纵轴都按数据范围缩放、不一定从 0 开始（数据接近 0 时仍从 0 起，柱状图从 0 起）；
+    下面这行页首图例与按钮同时作用于本页所有按配置区分的图（趋势图、窗口合计与分解、瓶颈分析的三张配置对比图）；
+    「… MTP burst」四个系列（11-08）只有 p256 / p384 两档，统计第 15–45 分钟，负载点重于 spread 档</small></h2>
+  <div class="legend" id="legend-line"></div>
+  <div class="grid" id="line-charts"></div>
+
+  <h2 id="decomp">窗口合计与分解</h2>
+  <div class="grid" id="bar-charts"></div>
+
+  <section id="bn">
+  <h2>瓶颈分析 <small>谁在限流：时间线与热图（覆盖 30 分钟发送窗口，1 s 采样聚合为 10 s；32 卡五组配置共 8 档、64 卡四组共 8 档；
+    「PP2×TP4 5P3D MTP 1h burst（后 30 min）」的 0–30 分钟是它自己的第 30–60 分钟；
+    11-08 burst 轮的四组「… MTP burst」× p256 / p384 共 8 档，0–30 分钟是各自的第 15–45 分钟，负载点与 spread 档不同、不直接比较）</small></h2>
+  <div class="bn-note">
+    <b>怎么读。</b>时间线面板共享时间轴（可滚轮缩放 / 拖拽平移 / 双击复位，悬停显示读数）；顶部色带是每 10 秒取主导项的瓶颈判定，规则沿用参考报告，只看“谁被挡住”：
+    「P 已完成 prefill、在等 D」的下界 ≥ 1，或格内过半时间有 P 因 D 反压停摆，或 D 发生抢占 → <b class="tag" style="background:#1f77b4">D</b>；
+    任一 P 排队 ≥ 1 且该 P 的 GPU ≥ 85% 的秒数过半 → <b class="tag" style="background:#d62728">P</b>；两者同时 → <b class="tag" style="background:#9467bd">P、D 同受限</b>；否则
+    <b class="tag" style="background:#8c8c8c">负载节奏限制</b>。P / D 的运行与排队为各实例之和，GPU 与 KV 为平均，D KV 最大为最满的 D。
+    D 侧的两个等待队列（取自 D 引擎的 <code>vllm:num_requests_waiting_by_reason</code> 指标，按 <code>reason</code> 拆分）：<b style="color:#d62728">capacity</b> = 已到达 D、但 D 还没为它预留整段 prompt KV 块的请求（D 门外）。
+    代理在请求到达时就把同一请求同时发给 P 和 D，所以<b>无论这个请求此刻还在 P 排队、正在 P 上 prefill、还是 P 已经算完，只要 D 没接纳，它都计在 capacity 里</b>——它只按 D 自己的接纳队列计数，
+    与请求在 P 侧进行到哪一步无关（其中 P 已算完的部分同时计入下面「P 已完成 prefill、在等 D」的下界）。<b style="color:#ff7f0e">deferred</b> = 已被 D 接纳的请求：整段 prompt 的块已预留，正在等 KV 到位（P 推送，或被抢占后从 store 重载）。
+    × 为 D 抢占计数器增长的时刻。默认打开 TP8 2P2D p128。每个子图的指标名已按各自曲线的颜色标注。
+  </div>
+  <div class="bn-controls">
+    <label>配置 <select id="bn-cfg"></select></label>
+    <label>档位 <select id="bn-lvl"></select></label>
+    <button id="bn-prev">◀ 上一档</button>
+    <button id="bn-next">下一档 ▶</button>
+    <span id="bn-stats" class="bn-stats"></span>
+  </div>
+  <div class="bn-wrap">
+    <div class="bn-legend" id="bn-legend"></div>
+    <div id="bn-svg"></div>
+    <div class="bn-tip" id="bn-tip"></div>
+    <p class="bn-hint">滚轮：缩放 x 轴 · 拖拽：平移 · 双击：复位 0–30 分钟 · 点击图例：显示/隐藏曲线 · 色带与曲线悬停均有读数 ·
+      每个面板的纵轴按当前可见时段、未隐藏曲线的数据范围缩放（不一定从 0 开始）</p>
+  </div>
+
+  <div class="card" id="bn-cmp-tl" style="margin-top:18px">
+    <h3>时间线对比 <small>勾选多个「配置 × 档位」：每个指标单独一个小图，图内一条曲线 = 一个所选档位（同色 = 同配置，同一配置勾多档时第二档起为虚线）；每个小图的 y 轴按所选各档的数据范围统一缩放（不一定从 0 开始）；顶部色带为各自档位的瓶颈判定（× = 该档 D 抢占时刻）</small></h3>
+    <div id="bn-cmp-tl-list" class="cmp-tl-list"></div>
+    <div class="bn-wrap">
+      <div id="bn-cmp-tl-svg"></div>
+      <div class="bn-tip" id="bn-cmp-tl-tip"></div>
+      <p class="bn-hint">悬停显示同一时刻各档的读数与瓶颈判定；小图与上方单档时间线的面板一一对应（色带 / P 运行排队 / GPU / D 三队列 / KV / 等 D 下界 / 空转 / D 生成 / 交接量），小图标题的颜色 = 该指标在单档时间线里的曲线颜色。</p>
+    </div>
+  </div>
+
+  <div class="card" id="bn-wait-card" style="margin-top:18px">
+    <h3>参考报告的核心指标：P 已完成 prefill、在等 D 的请求数（下界）</h3>
+    <div class="unit">各 P 首 token 计数之和 − 各 D 首 token 计数之和 − D 的 deferred。本设计中 D 先预留块再等 P 推送，deferred 里还有被抢占后从 store 重载的请求，
+      这个下界在 p128 三档和 PP2×TP4（V1）p256 都接近 0（窗口均值 0.0–2.0）；TP8 p256（均值 14.8、峰值 53）与 PP2×TP4 V2 p256（均值 6.4、峰值 55）明显为正，都是 D 显存打满后 P 算完的请求要等 D 接纳。
+      交接等待以代理逐请求日志为准：健康档位 D 首 token 距 P 返回 1.5–4.1 s，V2 p256 为 8.2 s（中位 2.9 s），TP8 p256 为 23.2 s（中位 8.4 s，D 容量受限、capacity 队列平均 107 条）。实线 = 窗口均值，虚线 = 窗口峰值。</div>
+    <div id="bn-wait-svg"></div>
+  </div>
+
+  <div class="grid" style="margin-top:18px">
+    <div class="card">
+      <h3>D 反压：P 因 D 反压停摆的时间占比</h3>
+      <div class="unit">某台 P 有排队、没有在运行或在从 store 加载的请求、却还占着 KV 的秒数，占窗口内 P-秒（2P2D 每个配置 2 台 P，3P1D 3 台，4P4D 4 台，5P3D 5 台）。</div>
+      <div id="bn-stall-svg"></div>
+    </div>
+    <div class="card">
+      <h3>P 等 store 加载：P 空转的时间占比</h3>
+      <div class="unit">某台 P 没有在运行的请求、正在从 MooncakeStore 读前缀（deferred 队列非空）的秒数，占窗口内 P-秒。TP8 p256 的 P 约 9.4% 的时间处在这种状态，
+        其中包括 13 次停摆兜底（第四处修正）触发前各 10 s 的空转；修复前的 TP8 p256 后半段几乎一直如此（73%）——正是第二个死锁在 P 上的样子（见「两个调度死锁」）。</div>
+      <div id="bn-store-svg"></div>
+    </div>
+  </div>
+
+  <h2>瓶颈占比汇总与热图 <small>点击行 / 行首选择同一档位的时间线；热图每格 2 分钟</small></h2>
+  <div class="grid">
+    <div class="card" id="bn-sum-card"><h3>瓶颈占比（10 秒一格取主导项，D 优先；与时间线判读带一致）</h3><div id="bn-sum"></div></div>
+    <div class="card" id="bn-heat-card"><h3>瓶颈热图（所有配置 × 2 分钟格）</h3><div id="bn-heat"></div>
+      <div class="legend" id="bn-heat-legend"></div></div>
+  </div>
+  <div id="bn-valid"></div>
+  <p class="small">注意：P、D 算力都已饱和时（如 PP2×TP4 p128 的 D GPU 99–100%），按“谁被挡住”的规则 D 不算瓶颈；PP 下 D 的 GPU 利用率偏高，部分来自一段等另一段时 NCCL 接收内核的自旋。
+    TP8 p256 66% 的格子为“P、D 同受限”：P 有排队且算满，同时 D 在抢占——D 的 KV 均值 98%。
+    PP2×TP4 V2：p128 的 P 主导从 V1 的 85% 降到 56%，其余 44% 为负载节奏限制（P 已不再积压）；p256 为 P 47% / 同受限 52%，P 算满（GPU 97%）的同时 D 显存打满（95%）。
+    3P1D 两组（每组 3 台 P，P / D 运行与排队为各实例之和）：TP8 3P1D 为 D 70% / 同受限 27% / P 3%，D 窗口内抢占 96 次、capacity 队列平均 56 条，5 分钟窗 444 → 429 → 447 → 423 → 466 → 447 平稳；
+    混合 3P1D 为 D 46% / 同受限 20% / P 13% / 负载节奏 22%，D 在跑 75 条、KV 93%，5 分钟窗 558 → 641 → 421 → 458 → 554 → 591。两组 P 的窗口平均 GPU 只有 34–52%，“P”与“同受限”格来自个别 P 在少数时段算满并排队（会话粘性下长会话集中到某一台 P），不代表 P 的总算力不够。
+    64 卡：p128 四档都没有 D 格，“负载节奏限制”占 28%（TP8 4P4D）到 70%（PP2×TP4 4P4D V2），其余为 P 格——并发不足，D 的 KV 只用 22–62%。
+    p256 只有 TP8 两组出现 D 格：TP8 4P4D 为 P 44% / D 4% / 同受限 51%，TP8 5P3D 为 P 7% / D 20% / 同受限 72%（三台 D 的 KV 97%）；PP2×TP4 4P4D V2 与混合 5P3D V2 为 P 85% / 79%，其余为负载节奏，D 0 抢占。</p>
+
+  <div class="card" id="bn-cmp" style="margin-top:18px">
+    <h3>配置对比 <small>任选两档（配置 × 档位）逐项对比；「B vs A」按指标方向着色：绿 = B 更好，红 = B 更差（瓶颈占比只给差值，不分好坏）</small></h3>
+    <div class="bn-controls">
+      <label>A <select id="cmp-a-cfg"></select> <select id="cmp-a-lvl"></select></label>
+      <button id="cmp-swap" title="交换 A 与 B">⇄ 交换</button>
+      <label>B <select id="cmp-b-cfg"></select> <select id="cmp-b-lvl"></select></label>
+      <span class="bn-stats" id="cmp-note"></span>
+    </div>
+    <div class="scroll"><table id="cmp-table"></table></div>
+    <p class="bn-hint">「窗口输出 tok/s」为发送窗口估计、与上文各表同口径；「AIPerf 输出 tok/s」为客户端全程口径（含 grace）。时延分解只统计窗口内完成的请求；
+      参考报告的配置（灰色系）只有窗口吞吐、TTFT、ITL 等少数指标，其余为「—」。瓶颈占比与「瓶颈占比汇总」同源（10 s 一格取主导项）。
+      同一配置在不同档位间的对比可直接把 A、B 选成同配置不同档（如 E8 p256 vs E8m p384）。</p>
+  </div>
+  </section>
+
+  <section class="sec">
+  <h2 id="mech">两个调度死锁 <small>原始 cc1d020 TP8 2P2D p128 · D₀ 25.88 引擎日志与 1 Hz 计数器（<code>runs12n/main_formal/tp8_stall_M/</code>）</small></h2>
+  <div class="box red">
+  <div class="mono">02:09:36  Running 37  Waiting  3  Deferred  2  KV 99.1%  gen 455 tok/s   store lookup 129 次 / 10 s
+02:10:16  Running 34  Waiting 18                KV 99.7%  gen 366 tok/s
+02:10:26  Running  1  Waiting 52  Deferred 31  KV 90.4%  gen 278 tok/s   ← 10 s 内抢占 13 → 46（+33）
+                                                                         store load_get 149 + 99 = 248 = 8 rank × 31
+02:10:36  Running  1  Waiting 52  Deferred 31  KV 90.4%  gen  66 tok/s
+02:13:06  Running  1  Waiting 52  Deferred 31  KV 90.6%  gen  68 tok/s   （此后 store lookup / load / 抢占 / P→D 交接全部为 0）
+02:20:46  Running  0  Waiting 56  Deferred 31  KV 88.7%  gen   0 tok/s   （窗口 01:53:38–02:23:38，此时为第 27 分钟）</div>
+  <p><b>第一步：雪崩。</b>D₀ 在 KV 99.7% 时为一个运行中的请求追加块失败，调度器抢占末尾请求后立即重试；异步调度下被抢占请求的块要等在途 step 完成才回池，重试仍失败，
+    1 s 内抢掉 33 / 34 条。D₁ 更早：从窗口第 11 分钟（02:04:50）起已有 8 次 11–28 条的成批抢占，02:12:00 最后一次 46 条后只剩 1 条在跑、块回池后 KV 6.3%。
+    参考实验各档发生抢占的 10 s 格只有 0–12 个，从未出现这种成批抢占——它的上游代码已含 #49675。</p>
+  <p><b>第二步：死锁。</b>被抢占的请求立刻以 store 命中重新接纳为异步加载，预留整段 prompt 的块（KV 回到 85–90%）。加载全部完成且 0 失败——<code>load_get</code> 次数恰为
+    8 rank × deferred 数（D₀ 31、D₁ 43）。此后 D 再也不前进：store lookup 计数归零，说明调度器从未走到 capacity 队列（每看一次新请求都会发一次 lookup）；
+    只可能是 <code>skipped_waiting</code> 队首某个已加载完、被提升的请求分配失败后 <code>break</code>，后面加载完的请求占着块、既不被放行也不可抢占。
+    P 所有响应都是 200；P 的 KV（02:30 时 48% / 76%，P 运行与排队均为 0）是做完 prefill 但 D 再也没去接纳的请求——P 在等 D 只是结果，不是 P↔D 交接的双向等待。</p>
+  <p><b>修复与验证。</b>移植 #49675 后（TP8 2P2D，第三处修正）p128 不再雪崩：D 抢占 88 + 88 次、每秒至多 2–4 次，5 分钟窗 760 → 991 → 1023 → 738 → 886 → 922，全程稳定。
+    但 p256 在 KV 更紧时仍落入第二步：P 也开始从 store 异步加载，P 运行掉到 0.3–0.6、排队 77 + 78、KV 75–80%，D 运行 7–9、deferred 25–31，窗口后半段归零。
+    加上队首阻塞修复后（第四处修正），PP2×TP4 p256 的 D 同样有 208 次抢占、deferred 33–36，但被持续消化，窗口吞吐稳定在约 800 tok/s；停摆兜底在 PP2×TP4 两档中都没有触发。</p>
+  <p><b>TP8 p256（第四处修正，<code>runs12n/main_formal/tp8_fix4_M/</code>）。</b>与修复前那一档同一份配置、只换 <code>scheduler.py</code>：5 分钟窗 566 → 785 → 801 → 810 → 837 → 758，窗口 759.4 tok/s，1,565 条完成、3 条取消，D 抢占 83 + 128 次（每秒至多 3 次）。
+    与 PP2×TP4 不同，这次 P 上的停摆兜底真的触发了：P₀ 7 次、P₁ 6 次（22:20–22:42，D 上 0 次），每次释放一个已加载 30K–246K token 的请求（当时有 2–13 个这样的候选）。
+    以前两次为例，P 在“运行 0、排队 22–33、KV 76–80%”停了 10 s，释放后随即恢复 prefill。13 次只涉及 8 个不同的请求：有 4 个被释放后从 store 重新加载、又再次被释放（最多 3 次），这是兜底的代价，但没有形成活锁。
+    原因在于 TP8 的 P 只有 0.87M token，长前缀加载完后握着大量显存，而接纳要求整段剩余 prompt 放得下，跳过队首后仍没有一个能跑——修复前的 p256 就死锁在这里。</p>
+  </div>
+  </section>
+
+  <section class="sec">
+  <h2 id="answers">问题的回答</h2>
+  <div class="box blue">
+  <h3>一 · 同一套交接与 store 口径下，2P2D 是否不低于 1P1D？——是，p128 约为参考 1P1D 的 2 倍；前提是修掉两个调度缺陷</h3>
+  <p>p128：TP8 2P2D 886.7、PP2×TP4 2P2D 760.8（V2 882.2）tok/s，参考 1P1D 452、1P2D 585（窗口估计）；TTFT 29.9 / 27.6（V2 12.3）s vs 参考 145 / 148 s。
+    p256：PP2×TP4 801.0（V2 1,014.2）、TP8 759.4 vs 参考 1P1D 450、1P2D 552。
+    上一轮（Unified KV 分支 + NIXL）与本轮第一跑（原始 cc1d020）的“2P2D 不如 1P1D”都来自 D 侧在 KV 写满后的塌陷，而不是 2P2D 本身。
+    但两边代码相差 3,463 个上游提交（参考还用 Model Runner V2），绝对值差距不能全归因于布局。</p>
+  <h3>二 · TP8 与 PP2×TP4 在同样 32 卡下怎么选？——用 V2 时选 PP2×TP4：p128 吞吐持平、TTFT 低一半以上，p256 高 34%；只能用 V1 时 p128 选 TP8</h3>
+  <p><b>Model Runner V2：</b>PP2×TP4 p128 882.2 vs TP8 886.7 tok/s（持平），TTFT 12.3 vs 29.9 s，D KV 49% vs 93%、0 vs 176 次抢占；p256 1,014.2 vs 759.4 tok/s（+34%），TTFT 35.9 vs 145.0 s。
+    V1 下 PP2×TP4 落后，主要是采样 token 回传的空泡占掉了 P 的大量算力（微基准里正好一半，原理六），不是布局本身的代价；TP8 没有这个问题，V1 / V2 对它无差别（微基准对照）。
+    PP2×TP4 剩下的固有代价是 ITL：每个解码步经过两段，同并发下单请求 ITL 高于 TP8。以下为 V1 下的比较：</p>
+  <p>p128：TP8 吞吐高 17%（886.7 vs 760.8）、ITL 低 20%（61.7 vs 77.3 ms），代价是 D 的 KV 已经用到 93%、抢占 176 次——离再次进入危险区只差一档；
+    PP2×TP4 的 D 只用到一半 KV、0 抢占，余量大得多。p256（两者都带两项修复）：PP2×TP4 801.0 vs TP8 759.4 tok/s（高 5%），TTFT 101.7 vs 145.0 s，完成 1,740 vs 1,565 条；TP8 的 ITL 仍低（75.0 vs 100.5 ms）。
+    TP8 在 p256 已被 D 容量卡住：D KV 均值 98%、capacity 队列平均 107 条（PP2×TP4 为 24），吞吐比自己的 p128 还低 14%；它的 P 也更紧，靠 13 次停摆兜底维持推进。
+    两种布局在 p128 都已经是 P 主导（P GPU 87–95%，P 排队 17–20 s），PP2×TP4 从 p128 到 p256 吞吐只涨 5%，说明再往上要加 P 而不是 D。
+    换 V2 后 PP2×TP4 的 P 拿回被空泡占掉的算力，p128 → p256 吞吐涨 15%；p256 时 P 再次算满（GPU 97%）、D 显存打满（95%），两边同时受限。</p>
+  <h3>三 · 交接与 store 会不会成为瓶颈？——不会</h3>
+  <p>八档 P→D 交接 0 失败、0 过期；健康档位 D 首 token 距 P 返回 1.5–4.1 s，主要是 D 接纳排队（V2 p256 为 8.2 s、TP8 p256 为 23.2 s，同样是 D 接纳排队，而非搬运；
+    3P1D 两组为 115.9 s（TP8）/ 23.3 s（混合），全是唯一的 D 门外排队）。store 峰值 2P2D 225–380 GB、3P1D 178–195 GB / 700 GB，各档 store 读写 0 失败；
+    P 的前缀复用 2P2D 90–92%（新计算 6.6k–9.7k tok/s）、3P1D 85–86%（5.8k / 6.8k tok/s）。PP2×TP4 每次交接字节约为 TP8 的一半。</p>
+  <h3>四 · 固定 32 卡改成 3P1D 会更好吗？——不会，p128 吞吐降到 2P2D 的 50–61%；3P1D 里 D 用 PP2×TP4 比 TP8 好</h3>
+  <p>此前 2P2D 在 p128 都是 P 主导，自然的想法是加 P。实测相反：TP8 3P1D 442.6 vs TP8 2P2D 886.7 tok/s（−50%），混合 3P1D 537.1 vs PP2×TP4 2P2D V2 882.2（−39%）。
+    原因是 P 主导只说明 P 先排队，并不说明 D 有余量：2P2D 的两台 D 已经各自算到 GPU 91–99%、合计生成约 900 tok/s；去掉一台 D 后，唯一的 D 生成 469（TP8）/ 543（混合）tok/s，
+    窗口吞吐几乎与 D 的生成速率一一对应，而三台 P 的 GPU 只有 34–52%。D 先预留、P 再推送的交接让 D 的接纳上限直接决定系统里在途的请求：TP8 3P1D 的 D 门外平均排着 56 条，TTFT 122.9 s 中约 114 s 是在 D 排队。</p>
+  <p>同为 3P1D，混合布局把 D 换成 PP2×TP4：KV 2.17M vs 1.03M token，D 同时跑 75 vs 36 条、生成快 16%，吞吐高 21%、TTFT 30.1 vs 122.9 s；单请求 ITL 133.6 vs 76.6 ms（两段串行，batch 翻倍）。
+    注意两组的 runner 不同（混合为 V2），但 3P1D 下 P 并不紧，V2 主要改善的是 P 的 prefill，所以这里的差距主要来自 D 的容量。异构交接（TP8 P → PP2×TP4 D）在窗口内 1,055 个请求、8,444 次传输中 0 失败；
+    TP8 的 P 交给 PP2×TP4 D 的字节约为交给 TP8 D 的一半（每请求 4 份完整 latent），窗口内 1,756 GiB vs TP8 3P1D 的 2,697 GiB。</p>
+  <h3>五 · 扩到 64 卡后以上结论还成立吗？——成立，且同等每卡负载下吞吐近乎线性</h3>
+  <p>64 卡 p256 与 32 卡 p128 每卡都是 4 并发：TP8 4P4D ×1.90、PP2×TP4 4P4D V2 ×2.06，TTFT、ITL 与 32 卡对应档位几乎相同，八档 0 错误、交接 0 失败、停摆兜底 0 触发。
+    “用 V2 时选 PP2×TP4”在 p256 仍成立（1,813.2 vs 1,682.7 tok/s，TTFT 12.1 vs 28.8 s）；每卡只有 2 并发的 p128 下 D 远未用满，单步更短的 TP8 高 17%。
+    “不要用少一个 D 换 P”也成立，但 5P3D 的代价比 32 卡的 3P1D 小得多：TP8 5P3D p256 −21%（D 容量打满），混合 5P3D −8%（PP2×TP4 的 D 有余量，TTFT 反而最低）。</p>
+  </div>
+  </section>
+
+  <section class="sec">
+  <h2 id="advice">建议</h2>
+  <ul>
+    <li><b>基于 cc1d020 做任何高并发 P/D 实验都要带上第三、四处修正</b>（或改用更新的上游）。两个死锁都是 vLLM 原生调度器的行为，与连接器无关；第四处修正值得向上游提交（附单测）。
+      TP8 p256 说明兜底部分不可省（P 上触发 13 次）；它每次先空转 10 s、被释放的请求还可能被重新加载后再释放，可考虑在“本步所有已加载请求都放不下”时立即释放、或按剩余尾部而非已加载量选受害者。</li>
+    <li><b>流水线并行的部署用 Model Runner V2</b>（或在 V1 上补上采样 token 回传的修复）。V1 在 PP + 异步调度下会把 P 的 prefill 能力砍掉一半；V2 在本轮代码上能直接跑 DSv4 Pro 的 PP2×TP4 P/D（只需第五处修正），p128 / p256 端到端 +16% / +27%。
+      Unified KV 目前在 V1 上，迁移或吸收这两项机制的工作量见 <code>pd_dsv4_run/ANALYSIS_unified_kv_v2_pp_bubble.html</code>。</li>
+    <li><b>不要用“少一个 D”换 P</b>：3P1D 两组 p128 吞吐只有 2P2D 的 50–61%，P 闲置、D 打满。2P2D 里 P 先排队，但 D 同样接近算满，这个负载下 P 与 D 的配比 1:1 附近是合适的；
+      要提高总吞吐应整体加卡（保持 P、D 都有余量），而不是在固定 32 卡内改配比。若必须少配 D，D 应选容量大的 PP2×TP4（混合 3P1D 比 TP8 3P1D 高 21%、TTFT 低四分之三）。</li>
+    <li><b>按 P/D 实例对横向扩展</b>：32 → 64 卡在同等每卡负载下吞吐 ×1.9–2.1，代理、单个 store pool owner 与交接都没有成为限制，可以继续按实例对加卡。
+      64 卡、每卡 4 并发时首选 PP2×TP4 4P4D V2（p256 1,813.2 tok/s、TTFT 12.1 s、D KV 48%、0 抢占）；每卡并发低、更看重 ITL 时 TP8 4P4D 更好（p128 ITL 36.0 ms）。
+      TP8 4P4D 在 p256 时 D 的 KV 已到 93%、抢占 356 次，再加并发会像 TP8 5P3D 一样被 D 容量卡住。</li>
+    <li><b>混合并行的 P/D 部署要带上 #56033，并按布局隔离 store</b>：cc1d020 的 MooncakeConnector 不支持“P 的 PP 段数 &lt; D”的交接，MooncakeStore 不支持跨 PP 段数共享（上游最新版也不支持）。
+      本轮隔离后 D 的抢占都由 store 或本地前缀缓存接回，没有付出重算代价；更高并发、D 抢占更多时，TP8 P 处理过的请求可能要在 D 上重算，届时需要一种与 PP 切分无关的 store 对象格式（按层存或按固定参考切分存）。</li>
+    <li><b>D 写回 decode KV</b>：本轮 D 的 store 只读，被抢占请求生成过的 token 只能在 D 上重算；参考实验除 PP2 外 D 都写回 decode KV，评估在 cc1d020 上打开这一路径能否让抢占恢复更便宜。</li>
+    <li><b>交接租约</b>：<code>VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=10800</code> 远大于上游默认 480 s；D 卡死时 P 上做完 prefill 的块会被占三小时（原始 cc1d020 那档 P 的 KV 停在 48% / 76%）。
+      正式部署应缩短租约，让 D 侧故障尽快在 P 上回收显存。</li>
+  </ul>
+  </section>
+
+  <section class="sec">
+  <h2 id="detail">逐实例明细 <small>发送窗口内；排队 / prefill / decode 为请求直方图增量均值；新计算 / 生成 tok/s 取自引擎日志；外部 KV token 取自 <code>prompt_tokens_by_source</code></small></h2>
+  <div class="scroll">{{inst_tables}}</div>
+  </section>
+
+  <h2 id="summary">汇总表</h2>
+  <div id="tables" class="sec"></div>
+
+  <section class="sec">
+  <h2 id="caveat">口径与偏差</h2>
+  <ul>
+    <li><b>代码版本</b>：参考实验 vLLM <code>bbc4ddeca</code>（Model Runner V2、除 PP2 外 D 写回 decode KV），本轮 <code>cc1d020</code> + 修正（Model Runner V1、D 的 store 只读）；
+      25.181 的树在参考实验结束后（10-27）才切到 cc1d020，本计划原先“main 即参考代码”的前提不成立。</li>
+    <li><b>代码一致</b>：两个配置的全部档位都等价于带第四处修正的代码；TP8 p128 跑在只有前三处修正的树上（其余三档同一份 <code>scheduler.py</code>），该档没有死锁、停摆兜底 0 触发，第四处修正针对的情形未出现。
+      修复前的两档（原始 cc1d020 p128、只带 #49675 的 TP8 p256）已从报告移除，数据仍在 <code>data/main_formal/</code> 与头节点 <code>runs12n/main_formal/{tp8_stall_M, tp8_fix3_M}/</code>。</li>
+    <li><b>V2 组的口径</b>：与 PP2×TP4（V1）组相比只换了 runner（加第五处修正），但 V2 与 V1 的差异不止 PP 回传：D 每实例 KV 为 2.17M token（V1 2.11M，多 3%），PP 下在途批数 3（V1 2）。
+      p256 下 D 在跑的请求多了 61%，远大于 3% 的容量差；微基准里同样的 V1→V2 切换在 TP8 上无差别、只在 PP 上有差别，可以把主要收益归到 PP 回传。V2 的 warmup：p128 2,865 s、p256 5,395 s（V1 2,900 / 5,363 s）。</li>
+    <li><b>3P1D 的口径</b>：只跑 p128。TP8 3P1D 与 TP8 2P2D 同组机器、同一份代码（V1，①–④；P₁ 上停摆兜底触发 6 次，只涉及 2 个请求）；混合 3P1D 在组 N（同型号硬件、软件逐字节一致，但不是同一批机器），
+      用 V2 + ⑥，store 按布局分命名空间——它与 TP8 3P1D 之差包含 runner 与机器的差异，与 PP2×TP4 2P2D V2 只差布局与 ⑥（⑥ 对 PP 段数相同的交接不起作用）。
+      混合 3P1D 的“TP8 P 处理过的请求在 D 上被抢占后无法从 store 重载”是这种布局在 vLLM 上的固有限制，本轮 D 本地重算为 0（D 日志 prompt throughput 全程 0），未影响结果。
+      warmup：TP8 3P1D 3,153 s、混合 3P1D 3,114 s（131 条）。</li>
+    <li><b>64 卡的口径</b>：模式 A（组 X）与模式 B（组 Y）在两批不同的 8 台机器上同时跑，各自串行四档（p128 两布局 → p256 两布局），每档全栈重启、store 清空；
+      与 32 卡相比只把 store 池从 700 GB 放大到 1,400 GB（各档峰值 267–481 GB，从未接近上限）。模式 A 与模式 B 之差同时包含布局、runner（V1 / V2）与机器批次；与 32 卡对应配置之间只差实例数与 store 大小。
+      八档客户端错误 0、取消 0–6 条；warmup p128 2,474–2,988 s、p256 4,486–5,449 s。</li>
+    <li><b>MTP + Humming 轮（11-07）的口径</b>：代码为 <code>vllm_main_ab</code>（cc1d020 + ①–⑪，全部 V2），模式 B 另加 ⑫（<code>vllm_main_ab12</code>：V2 流水线并行下的草稿 token 广播、
+      草稿模型并行配置 PP=1、DSv4 MTP 在 PP 下自加载 embedding；原树上 PP2×TP4 + MTP 启动即失败）。组 U = 上一轮组 X 的 8 台；组 V = 25.175、25.81 + 太极任务 1 的 6 台（不是上一轮组 Y），
+      所以模式 B 与上一轮的对比同时跨了机器批次。同时改了 MTP、Humming、D chunk（8192 → 2048）、runner / retention 四项，归因见对照表（只开 Humming 的两档：E8h 在组 V，A8h 在组 V 的机器上跑，
+      A8m 在组 U）。p384 两档在组 U、store 1.8 TB。B8m p128 首跑被 AIPerf 偶发问题中止（<code>Dataset configuration not received after 300.0s</code>）后重跑；
+      P 的 prompt 来源取 <code>prompt_tokens_by_source</code>（每请求首次 prefill 计一次），<code>prefix_cache_queries − 命中</code> 在 P 排队时会重复计数、不能当新计算。
+      专项一（干净阶梯）与专项二（P 前缀命中微测）的方法与数据见 <code>pd_dsv4_run/agentx_64card_mtp_20261107/RESULTS.md</code>。</li>
+    <li><b>p384 稳态复查的口径</b>：平台期两行用 <code>analyze_12n.py / extract_bn_12n.py --skip-seconds 900</code>（<code>data/main_formal/skip900/</code>），默认 0 时两个脚本的输出与原来逐位一致。
+      1 小时档（<code>runs12n/main_formal/mtp_p384_1h_r3_U/</code>，标签 <code>H8m_5p3d_1h</code>）与 p384 两档同组、同代码、同参数，只多了 <code>AGX_BURST_PHASE_STARTS=1</code>
+      与 3600 s 窗口，用 <code>WINDOW_SKIP=1800 setup/collect_main.sh</code> 汇总；本页所有表格、趋势图、瓶颈时间线与逐实例明细里，这一档都只含第 30–60 分钟。
+      它的“完成”为该段内发出并完成的请求（5,365 条），取消 3 条，该段 0 错误（全程唯一的客户端错误在第 26 分钟：AIPerf 到代理的连接在请求开始时被重置，代理无报错）；
+      “AIPerf 输出 tok/s（含 grace）”仍为全程口径。2 分钟时间线由 <code>scripts12n/steady_12n.py</code> 生成（<code>data/main_formal/steady_*.json</code>）。
+      中止的两次在 <code>runs12n/main_formal/mtp_p384_1h_U/H8m_5p3d_1h_fdlimit_failed/</code> 与 <code>mtp_p384_1h_r2_U/H8m_5p3d_1h_keepalive_failed/</code>。</li>
+    <li><b>burst 轮（11-08）的口径</b>：组 Q = 27.241、27.103、130.9、24.230（太极任务 ..57073acd）+ 26.210、131.123、27.202、26.17（任务 ..d9724144，11-08 新起，环境从前四台分发），
+      树 <code>vllm_main_ab</code>；组 R = 128.59（头）、129.54、129.189、24.137、25.24、129.138、128.93、130.4（任务 ..20de3481），树 <code>vllm_main_ab12</code>。
+      两组并行、各串行四档（p256 两布局 → p384 两布局），每档全栈重启、store 清空、池 1.8 TB；除 <code>AGX_BURST_PHASE_STARTS=1</code>、2700 s 窗口与 <code>STORE_DROP_CACHES=1</code> 外，
+      参数同 MTP + Humming 轮。用 <code>WINDOW_SKIP=900 setup/collect_main.sh main_formal burst45_r2_R burst45_Q</code> 汇总（<code>data/main_formal/*_b_p{256,384}*</code>）；
+      PP2×TP4 4P4D p256 全程 1 个客户端错误（AIPerf 到代理的 <code>ServerDisconnectedError</code>，代理与引擎无报错）落在统计段之外。
+      组 R 首次运行的两档作废，保留在 <code>runs12n/main_formal/burst45_R/{E8m_4p4d_b_p256_pinmem_failed, H8m_5p3d_b_p256_oom_stopped_failed}/</code>。
+      这八档在本页所有图表里都以「… MTP burst」四个系列出现（趋势图、窗口合计与分解、瓶颈分析与时间线对比、配置对比、MTP 单轮耗时、逐实例明细、汇总表），
+      其中所有窗口指标、5 分钟分时段与时间线（0–30 分钟）都只含各自的第 15–45 分钟；它们与 spread 档负载点不同，同一张图里并列时不直接比较绝对值。</li>
+    <li>TP8 p256 与 PP2×TP4 V2 p256 各有 1 个客户端错误（22:29:10、14:48:24），都是代理向 D 发起流式请求时 <code>httpx.ReadError</code>（连接层读失败，响应头之前），D 引擎同一时刻无任何报错，不计为交接失败。</li>
+    <li>“窗口内输出吞吐”按每条请求的首 token 到结束均摊其输出 token，截取发送窗口；“含 grace”为 AIPerf 自报（分母含 grace）。参考值为其报告中的同名估计值，算法相近但不保证逐位一致。</li>
+    <li>时延分解只统计窗口内完成的请求。前缀复用估计 = 1 − P 新计算 token / 窗口内拿到首 token 的请求的输入 token 之和。</li>
+    <li>D 抢占次数为窗口内计数器增量。参考报告只给出发生抢占的 10 s 格数，与本轮次数不同口径。</li>
+    <li>warmup 串行：p128 / p256 分别 131 / 247 条，TP8 p128 约 60 min、TP8 p256 约 112 min、PP2×TP4 p256 约 89 min；各档单独全栈重启，store 清空。</li>
+    <li>头节点 25.175 首次加载权重较慢（页缓存冷，约 4 分钟），不影响窗口内数据；PP2×TP4 冒烟首次启动因固定 <code>VLLM_PORT</code> 端口冲突失败，已改为多机实例不固定端口后重跑。</li>
+    <li>数据：<code>agentx_12node_20261103/data/main_formal/</code>（<code>summary_*.json</code> 由 <code>analyze_12n.py</code>、<code>bn_*.json</code> 由 <code>extract_bn_12n.py</code> 生成）、
+      <code>data/main4_smoke/</code>；原始数据在头节点 <code>/dockerdata/ukv3m/agentx_repro/runs12n/main_formal/{tp8_stall_M, tp8_fix3_M, r1_M, tp8_fix4_M, pp2tp4_v2_M, tp8_3p1d_M}/</code>
+      （组 M，25.175）与 <code>runs12n/main_formal/hyb_3p1d_N/</code>、<code>runs12n/main4_smoke/hyb_N/</code>（组 N，27.241）；
+      64 卡在 <code>runs12n/main_formal/x8_modeA_X/</code>、<code>runs12n/main8_smoke/a8_X/</code>（组 X，27.241）与 <code>runs12n/main_formal/y8_modeB_Y/</code>、<code>runs12n/main8_smoke/h8_Y/</code>（组 Y，25.24），
+      本机 <code>data/main8_smoke/</code>；V1 / V2 微基准在 <code>data/pp_ab/</code>；
+      MTP + Humming 轮在 <code>runs12n/main_formal/{mtp_modeA_U, mtp_modeA_r2_U, mtp_p384_U, mtp_p384_1h_r3_U}/</code>（组 U，27.241）与 <code>runs12n/main_formal/{mtp_modeB_V, hum_ctrl_V}/</code>（组 V，25.175），
+      冒烟与闸门在 <code>runs12n/mtp64_smoke/</code>，本机 <code>data/mtp64_smoke/</code>；
+      本页由 <code>build_main_detail.py</code> 生成，图表组件沿用 <code>report_agentx_pd_store_pro_layouts_xnode.html</code>。</li>
+  </ul>
+  </section>
+
+  <footer>DeepSeek V4 Pro · 4 节点 32 卡 / 8 节点 64 卡 · 原生 vLLM main（cc1d020 + 修正）P/D 布局实验报告 · 生成时间 2026-11-08</footer>
+</main>

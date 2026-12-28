@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Unified KV × PP 流水线空泡：迁移到 Model Runner V2，还是把 V2 的机制吸收进 V1</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif; margin: 0; color: #1f2933; background: #f6f8fb; line-height: 1.65; }
+  header { background: #1f3b5c; color: #fff; padding: 26px 40px 20px; }
+  header h1 { margin: 0 0 8px; font-size: 22px; }
+  header .sub { font-size: 13px; color: #c9d6e6; }
+  main { max-width: 1180px; margin: 0 auto; padding: 18px 40px 60px; }
+  h2 { margin-top: 38px; padding-bottom: 6px; border-bottom: 2px solid #d5dde8; font-size: 19px; color: #1f3b5c; }
+  h3 { margin-top: 24px; font-size: 16px; color: #24476e; }
+  p, li { font-size: 14.5px; }
+  code { background: #eef2f7; padding: 1px 5px; border-radius: 3px; font-size: 12.5px; font-family: "SFMono-Regular", Menlo, Consolas, monospace; }
+  pre { background: #1e2733; color: #e3e9f1; padding: 12px 16px; border-radius: 6px; overflow-x: auto; font-size: 12.5px; line-height: 1.5; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0 6px; font-size: 13.5px; background: #fff; }
+  th, td { border: 1px solid #d9e0ea; padding: 7px 9px; vertical-align: top; text-align: left; }
+  th { background: #e9eff7; font-weight: 600; }
+  td.num, th.num { text-align: right; white-space: nowrap; }
+  .box { background: #fff; border: 1px solid #d9e0ea; border-left: 5px solid #2f6db5; border-radius: 6px; padding: 14px 18px; margin: 16px 0; }
+  .box.green { border-left-color: #2e8b57; }
+  .box.amber { border-left-color: #d08b16; }
+  .box.red { border-left-color: #c0392b; }
+  .small { font-size: 12.5px; color: #5b6472; }
+  .tag { display: inline-block; padding: 0 7px; border-radius: 10px; font-size: 12px; color: #fff; margin-right: 4px; }
+  .t-low { background: #2e8b57; } .t-mid { background: #d08b16; } .t-high { background: #c0392b; }
+  nav.toc { background: #fff; border: 1px solid #d9e0ea; border-radius: 6px; padding: 10px 16px; font-size: 13.5px; margin-top: 16px; }
+  nav.toc a { margin-right: 14px; color: #2f6db5; text-decoration: none; white-space: nowrap; }
+  .best { font-weight: 700; color: #1d6b3f; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Unified KV × 流水线并行的空泡：迁移到 Model Runner V2，还是把 V2 的机制吸收进 V1？</h1>
+  <div class="sub">工作量与可行性分析 · 分支 <code>unified_kv_deepseekV4_flash</code>（HEAD <code>c4b4216bd0</code>，上游内容约等于 <code>cc1d020</code>）· 参照上游 <code>cc1d020</code>（2026-07-05）与 <code>bbc4ddeca</code>（2026-09-24）· 实测：4 节点 32 × H20，DeepSeek V4 Pro，PP2×TP4 · 2026-11-05</div>
+</header>
+<main>
+<nav class="toc">目录：
+  <a href="#tldr">结论</a><a href="#principle">原理</a><a href="#measure">实测</a><a href="#state">分支现状</a>
+  <a href="#cherry">能否 cherry-pick</a><a href="#planA">方案 A：吸收进 V1</a><a href="#planB">方案 B：迁移到 V2</a>
+  <a href="#compare">对比与建议</a><a href="#agentx">V2 AgentX 重跑</a><a href="#appendix">附录</a>
+</nav>
+
+<h2 id="tldr">1. 结论</h2>
+<div class="box green">
+<p><b>短期：不必为了消除流水线空泡而整体迁移 runner。</b>空泡来自两处可以单独修掉的设计：一是回传采样 token 时只按“是否 prefill 中间块”决定能否跳过，二是同步回传 + 每步都排同一批请求的调度节奏。前者约 45 行，后者约 300–500 行，都可以在 Unified KV 现有的 V1 runner 上实现，代码结构可以直接参照上游 V2 的 <code>PPHandler</code>。</p>
+<ul>
+  <li><b>A1，P 侧跳过“采完即结束”请求的广播：</b>约 2 人日。同一机制在原生 vLLM 上实测让 PP2×TP4 的 P prefill 吞吐正好翻倍（2,253 → 4,506 tok/s/实例），从 TP8 的 0.75 倍变成 1.49 倍。</li>
+  <li><b>A2，D 侧“隔 PP 步再解码 + 旁路流接收 + 环形缓冲”：</b>约 1.5–2.5 人周（含验证）。等价机制（V2）实测让 PP2×TP4 的 D 解码吞吐提高 21–27%、ITL 降低 18–21%；收益有限是因为小 batch 解码受权重读取带宽限制，不是空泡本身。</li>
+</ul>
+<p><b>端到端验证（原生 vLLM，PP2×TP4 2P2D，AgentX）：</b>只把 runner 换成带 ① + ② 的 V2，p128 窗口吞吐 760.8 → 882.2 tok/s（+16%，与 TP8 的 886.7 持平），p256 801.0 → 1,014.2 tok/s（+27%，比 TP8 高 34%）；TTFT 分别降到原来的 45% 和 35%。详见第 9 节。</p>
+<p><b>中长期：迁移到 V2 不可避免，但应作为独立项目、与下一次上游 rebase 合并进行。</b>上游到 <code>bbc4ddeca</code>（2026-09-24）已把 V2 设为 CUDA 上所有模型的默认 runner。Unified KV 在 V1 runner 里的挂钩约 2,000 行（23 个新方法、12 个改动方法、块表与 worker 改动），V2 的内部结构（GPU 常驻请求状态、Triton 块表、独立的 CUDA graph 管理）与 V1 差异很大，整体移植加全量回归估计 <b>6–11 人周</b>，风险高。</p>
+<p><b>cherry-pick：</b>V2 消除空泡的上游提交（<code>#42187</code> 等）其实<b>已经在本分支里</b>（随 <code>transfer_opt</code> 的上游合并进来，并已加了请求 generation 校验），对 V2 路线不缺这一块；V1 上游<b>没有</b>可摘的等价修复（<code>bbc4ddeca</code> 的 V1 仍是同步语义，<code>#51650</code> 只把等待挪后，对 GPU 串行无效），所以 A1/A2 只能自己实现。另需关注两个上游修复：<code>#54436</code>（投机解码下 V2 掩码的正确性）、<code>#48245</code>（异步调度占位符在抢占后下溢，V1/V2 共用调度器）。</p>
+</div>
+
+<h2 id="principle">2. 原理</h2>
+<h3>2.1 自回归 + 流水线并行的反向依赖</h3>
+<p>流水线并行把模型按层切成若干段，激活从第一段流向最后一段。自回归解码还有一条反向依赖：只有最后一段计算 logits 并采样，第一段负责把输入 token 变成 embedding，而某个请求下一步的输入正是它上一步采出的 token。所以采样结果必须从末段送回首段。</p>
+<p>流水线的吞吐来自<b>不同微批在不同段上同时计算</b>：两段负载均衡时每步耗时从 F₀+F₁ 降到 max(F₀, F₁)。任何让首段第 k+1 步必须等末段第 k 步的同步点，都会把两段变成交替执行：每段 GPU 有一半时间在等对方，这一半就是空泡。</p>
+<h3>2.2 空泡的两个来源</h3>
+<table>
+  <tr><th>来源</th><th>机制</th><th>修法</th><th>适用阶段</th></tr>
+  <tr><td>① 假依赖：同步回传放在计算流上</td><td>回传是计算流上的同步集合通信，首段下一步的 kernel 必须排在它后面。如果调度保证同一请求隔 PP 段数步才再次解码，下一步其实用不到这些 token；依赖只存在于第 k+PP 步，却被做成了第 k+1 步的屏障</td><td>调度节奏改为“同一请求隔 pp_size 步”，回传放到旁路流异步进行，用事件通知真正要用这些 token 的那一步（环形缓冲，第 T 步收、第 T+pp_size 步用）</td><td>D（每步都有请求在采样）</td></tr>
+  <tr><td>② 跳过条件太粗</td><td>只有一步里所有请求都是 prefill 中间块时才跳过回传，没考虑“这个请求采完这个 token 就结束了”</td><td>跳过条件扩展为“每个请求要么是中间块，要么本步采样后就达到 max_tokens”。判据只依赖调度状态，所有段能独立得出一致结论</td><td>P/D 分离的 P：每个请求首 token 后就交接，这个 token 永远不会被首段用到</td></tr>
+</table>
+<h3>2.3 为什么 P 能拿回全部空泡、D 只能拿回一部分</h3>
+<ul>
+  <li><b>prefill 是计算密集的：</b>单段耗时与 token 数成正比，两段重叠后正好约 2 倍。</li>
+  <li><b>小 batch 解码受权重读取带宽限制：</b>单步耗时的大头是读一遍本段权重，几乎不随 batch 变化。把 batch 拆成两个半 batch 交错跑，空泡消除了，但空出来的时间被“为另一半 batch 再读一遍权重”填满。实测半 batch 的单段耗时仍是整 batch 的 0.81–0.82 倍，所以 D 只快了约两成。这是 PP 用于解码的固有代价；PP 对 D 的真正价值在 KV 容量（每卡只存一半层）。</li>
+</ul>
+<h3>2.4 两个正确性约束</h3>
+<ul>
+  <li><b>跳过判据必须在所有段一致。</b>回传是集合通信，两端要么都做、要么都不做，否则死锁。所以判据只能用调度输出推出的量：已计算 token 数、本步调度 token 数、prompt 长度、max_tokens。“因 EOS 结束”首段不知道，不能用。</li>
+  <li><b>投机解码下“即将结束”的预测会失效。</b>每步推进多个 token 时，<code>num_computed_tokens</code> 可能越过 <code>prompt + max_tokens</code> 而调度器仍在运行该请求，若据此跳过回传，各段的 token 状态会永久分叉。上游 <code>#54436</code> 因此删掉了 V2 掩码里的“已知结束”项。由于 V2 的回传在旁路流上，删掉后也不再造成空泡；V1 上若沿用“已知结束”判据，必须限定在不开投机解码时。</li>
+</ul>
+
+<h2 id="measure">3. 实测（原生 vLLM cc1d020，与 Unified KV 无关）</h2>
+<p>四台 8 × H20 组成两种布局，每个变体整栈重启、两个副本同时测，请求直接发给实例（数据：<code>agentx_12node_20261103/data/pp_ab/</code>；补丁：<code>agentx_12node_20261103/pp_broadcast_ab.patch</code>）。P 负载：12 个会话，每个请求为 48K 已缓存前缀 + 8K 新 token、max_tokens = 1，每步都是某请求的末块，对应 AgentX 的 P。D 负载：C 个 2K prompt 的请求同时发出，<code>ignore_eos</code> 生成 3K token，只统计全部处于纯解码的窗口。</p>
+<table>
+  <tr><th>指标（每实例）</th><th class="num">PP2×TP4 V1</th><th class="num">PP2×TP4 V1 + ② 跳过</th><th class="num">PP2×TP4 V2（① + ②）</th><th class="num">TP8 V1（对照）</th><th class="num">TP8 V2（对照）</th></tr>
+  <tr><td>P 新 token 吞吐 tok/s</td><td class="num">2,253（重复：2,253）</td><td class="num best">4,506（2.00×）</td><td class="num best">4,506</td><td class="num">3,021</td><td class="num">3,021</td></tr>
+  <tr><td>P 请求平均延迟</td><td class="num">41.8 s</td><td class="num">22.1 s</td><td class="num">21.9 s</td><td class="num">31.9 s</td><td class="num">31.9 s</td></tr>
+  <tr><td>D 解码，C = 32：tok/s / ITL</td><td class="num">611–644 / 50–52 ms</td><td class="num">638–644 / 50 ms</td><td class="num best">772–777 / 41 ms</td><td class="num">895–922 / 35–36 ms</td><td class="num">913–919 / 35 ms</td></tr>
+  <tr><td>D 解码，C = 64：tok/s / ITL</td><td class="num">888–904 / 71–72 ms</td><td class="num">888 / 72 ms</td><td class="num best">1,087 / 59 ms</td><td class="num">1,189 / 54 ms</td><td class="num">1,224 / 52 ms</td></tr>
+</table>
+<p class="small">C = 64 只保留纯解码窗口 ≥ 60 s 的数据（部分副本的 D 在 C = 64 时 prefill 阶段很慢，窗口太短或不存在）。第一个 V1 case 的 D 用的是旧参数，已用重复 case 代替。</p>
+<ul>
+  <li><b>P：</b>只修 ② 就拿回全部收益，V2 与之完全相同，说明 P 的空泡全部来自回传。</li>
+  <li><b>D：</b>V2 在 PP2×TP4 上 +21–27%，在 TP8 上无差别，收益确实来自 PP 回传路径；但幅度受解码的带宽特性限制，修好后单实例仍只有 TP8 的 0.85–0.90 倍。</li>
+  <li><b>两组对照的差分</b>排除了“V2 其他改动”的影响：同样的 V1→V2 切换，在 TP8 上无变化，只在 PP 上有变化。</li>
+</ul>
+
+<h2 id="state">4. 本分支的现状</h2>
+<h3>4.1 上游基线与已有的 V2 PP 代码</h3>
+<ul>
+  <li><code>unified_kv_deepseekV4_flash</code> = <code>transfer_opt</code>（<code>45aa992b85</code>）+ 6 个本地提交。与 <code>main</code>（<code>cc1d020</code>）的 git 分叉点是 <code>eb474549</code>（2026-04-01），上游内容通过压缩合并（如 <code>e6e421555f</code> “Resolve the main merge baseline”）进入，不是祖先关系；所以 <code>git merge-base --is-ancestor e15f20258b HEAD</code> 为假，但内容已在。</li>
+  <li>V2 的 <code>vllm/v1/worker/gpu/pp_utils.py</code>（<code>PPHandler</code>：旁路流、兄弟通信组、第 T 步收第 T+pp_size 步用）与 <code>#42187</code> 一致，另加了约 15 行本地改动：<b>请求生命周期 generation</b>（<code>request_generation_np</code>，防止被抢占或恢复的同一请求 ID 读到旧 token），来自 <code>e6a2c035be</code>（2026-08-06）。调度器里 <code>next_decode_eligible_step</code> 也在，但只在 <code>use_v2_model_runner</code> 时设置（<code>async_scheduler.py:46</code>）。</li>
+  <li>V2 上的 Unified KV 管道代码约 110 行（<code>e6a2c035be</code>、<code>33b426d61d</code>）：请求 ID / generation / prompt 长度 / 起始位置透传进注意力元数据，<code>set_unified_kv_request_generations</code> 回调。服务于分屏注意力与部分驻留，<b>不包含 DSv4 的打包布局、staging、peer fetch、token buffer、尾部 CUDA graph 等核心路径</b>。</li>
+  <li><b>没有“Unified KV + V2”的拒绝闸：</b><code>vllm/v1/unified_kv/config.py</code> 不检查 runner。设了 <code>VLLM_USE_V2_MODEL_RUNNER=1</code> 不会报错，会在缺挂钩的情况下运行。不论选哪条路线，都应先加一道启动时直接报错的闸。</li>
+  <li>V2 的 <code>attn_utils.py</code> 在本分支直接用 <code>cache_dtype</code> 求 KV 形状，不存在 <code>cc1d020</code> 上要修的 <code>fp8_ds_mla</code> 形状问题。</li>
+</ul>
+<h3>4.2 Unified KV 在 V1 runner 里的挂钩规模</h3>
+<table>
+  <tr><th>位置（HEAD）</th><th>规模</th><th>内容</th></tr>
+  <tr><td><code>gpu_model_runner.py</code> 新方法</td><td class="num">23 个，约 980 行</td><td><code>_register_csa_staging_providers</code>、<code>_precapture_tail_graphs</code>、<code>_get_attention_metadata_static_cache</code>、<code>_configure_incremental_block_table_commit</code>、<code>_drain_unified_kv_admission</code>、<code>_get_unified_kv_token_buffer</code>、<code>_compute_stacked_block_table_families</code>、<code>_snapshot_unified_kv_block_ids</code>、<code>_record_steady_decode_attn_plan</code>、<code>_retire_writebacks_before_commit</code>、图化采样与 logits 等</td></tr>
+  <tr><td><code>gpu_model_runner.py</code> 改动的方法</td><td class="num">12 个</td><td><code>_build_attention_metadata</code>（678 行，49 处引用）、<code>execute_model</code>（520 行，46 处）、<code>_update_states</code>（11 处）、<code>__init__</code>、<code>_dummy_run</code>、<code>sample_tokens</code>、KV 分配与清理、预热与捕获、<code>shutdown</code></td></tr>
+  <tr><td><code>block_table.py</code></td><td class="num">+837 行</td><td>堆叠块表族（<code>_StackedFamily</code>、<code>_StackedBufferView</code>）、增量提交、slot mapping 预热</td></tr>
+  <tr><td><code>gpu_worker.py</code></td><td class="num">+322 行</td><td>RPC：<code>apply_peer_fetch_installs_now</code>、<code>submit_handoff_exports_now</code> 等，调用进 runner</td></tr>
+  <tr><td>调度器 <code>scheduler.py</code></td><td class="num">140 处引用</td><td>与 runner 无关，但有 V1/V2 分支：V2 把恢复请求并入新请求、<code>NewRequestData</code> 带全部 token、<code>prev_step_scheduled_req_ids</code> 仅 V1</td></tr>
+  <tr><td><code>vllm/v1/unified_kv/</code></td><td class="num">约 28,800 行</td><td>大部分与 runner 无关（策略、staging、peer fetch、写回、archive、store），通过上面的挂钩接入</td></tr>
+</table>
+<p class="small">对比：本分支 V1 <code>gpu_model_runner.py</code> 9,326 行；V2 <code>gpu/model_runner.py</code> 1,639 行，另有 <code>block_table.py</code> 301 行、<code>attn_utils.py</code> 576 行、<code>input_batch.py</code> 629 行、<code>cudagraph_utils.py</code> 595 行、<code>pp_utils.py</code> 207 行。</p>
+<h3>4.3 Unified KV 在 PP 下自己的跨段同步</h3>
+<p>Unified KV 的 PP 支持（<code>PLAN_unified_kv_pipeline_parallel.md</code>）主要在控制面：调度器全局层视图、<code>(pp, tp)</code> 复合 rank、warm release quorum = PP × TP、archive/restore 按段分片、store 按组的必需命名空间。这些都在调度器和连接器一侧，<b>与 V1/V2 无关，两条路线都能沿用</b>。runner 里与 PP 相关的只有两处：标准的采样 token 回传（<code>gpu_model_runner.py:6005–6050</code>），以及调试用的故障共识 all-reduce（<code>:5597</code>，PP 下走 world group，已知在 PP 下会死锁，只能关着用）。</p>
+
+<h2 id="cherry">5. 能否直接 cherry-pick</h2>
+<table>
+  <tr><th>上游提交</th><th>日期</th><th>内容</th><th>对本分支</th></tr>
+  <tr><td><code>3e440786af</code> #32618</td><td>2026-01-28</td><td>V1 异步调度 + PP（同步回传，即当前机制）</td><td>已在（是祖先）</td></tr>
+  <tr><td><code>be3af2d29e</code> #34724、<code>a49ea5a58f</code> #34766</td><td>2026-02-17</td><td>V2 PP 简化</td><td>内容已在</td></tr>
+  <tr><td><code>e15f20258b</code> #42187</td><td>2026-06-02</td><td>[MRV2] 避免流水线空泡：<code>PPHandler</code>、旁路流、pp_size 解码间隔</td><td><b>内容已在</b>（非祖先，经压缩合并），并有本地 generation 扩展。V2 路线无需再摘</td></tr>
+  <tr><td><code>3c8676aebb</code> #51650</td><td>2026-08-14</td><td>V1：接收改为 <code>async_op=True</code>，在下一步 <code>_prepare_input_ids</code> 里等待</td><td>11 行，在 HEAD 上 <code>git apply --check</code> 通过；但 V1 的节奏下下一步本来就要读这些 token（D），或者无条件等待（P），<b>GPU 串行依旧</b>，只重叠了 CPU 准备。A2 实现后可不摘</td></tr>
+  <tr><td><code>6bafc049aa</code> #54436</td><td>2026-09-01</td><td>V2：掩码不再排除“已知结束”的请求（投机解码下会分叉）</td><td>V2 路线必须摘（本分支还是旧掩码）。在 HEAD 上三方合并有冲突（依赖的 <code>pcp_manager.py</code>、<code>test_gpu_batch_shard.py</code> 不存在），需手工移植，核心只是简化 <code>compute_need_sampled_mask</code>，约 0.5 人日。V1 的 A1 判据要据此限定为不开投机解码</td></tr>
+  <tr><td><code>a0c092ee72</code> #48245</td><td>2026-07-29</td><td>异步调度 <code>num_output_placeholders</code> 在抢占后下溢</td><td>调度器为 V1/V2 共用，建议摘；在 HEAD 上直接 apply 失败，三方合并无冲突，含测试约 0.5 人日</td></tr>
+  <tr><td><code>d87a440f88</code> #50514、<code>e8064a96d0</code> #55745、<code>157bcb7c48</code> #56956</td><td>2026-09</td><td>V2 PP 下的 eagle3 / 草稿广播 / DSpark</td><td>只在 V2 + 投机解码时需要</td></tr>
+</table>
+<p><b>结论：</b>V2 的空泡消除代码已在分支里，但 Unified KV 没跑在 V2 上，所以用不上；上游从没给 V1 做过等价修复（<code>bbc4ddeca</code> 的 <code>max_concurrent_batches</code> 注释仍是“V1 Model Runner does not fully support async scheduling with PP”），V1 路线只能参照 V2 代码自己实现。</p>
+
+<h2 id="planA">6. 方案 A：把 V2 的机制吸收进 Unified KV 的 V1 runner</h2>
+<h3>A1. P 侧：跳过“采完即结束”请求的回传（修 ②）</h3>
+<ul>
+  <li><b>改动：</b>在计算 <code>discard_request_mask</code> 的位置（HEAD <code>gpu_model_runner.py:2441</code>）同时算出“本步所有请求要么是中间块、要么本步采样后输出数 ≥ max_tokens”的标志；<code>_pp_broadcast_prev_sampled_token_ids</code> 与 <code>_pp_receive_prev_sampled_token_ids_to_input_batch</code> 两端都用它代替 <code>_is_all_reqs_chunked_prefill()</code>。限定 <code>num_spec_tokens == 0</code>（投机解码约束，见 2.4）。不涉及 Unified KV 的任何数据结构。</li>
+  <li><b>现成实现：</b><code>pp_broadcast_ab.patch</code> 的 V1 部分（约 45 行，含开关），已在原生 cc1d020 上跑过 6 组 PP2×TP4 实验，无卡死、无报错。</li>
+  <li><b>测试：</b>CPU 单测（伪造 input batch 的判据表）；GPU：PP2 P/D 冒烟、<code>bench_pp_ab.py prefill</code>、LongBench 前 5 候选总变差对 PP1 基线。</li>
+  <li><b>工作量：</b><span class="tag t-low">低</span> 约 2 人日（0.5 天开发 + 1–1.5 天验证）。</li>
+  <li><b>收益：</b>P 受限的 PP 布局上，P 的 prefill 能力约翻倍。在 AgentX 里真实收益取决于“含末块的步”占比：长冷 prompt 的中间块步本来就不回传，端到端会小于 2 倍。</li>
+</ul>
+<h3>A2. D 侧：pp_size 解码间隔 + 旁路流接收 + 环形缓冲（修 ①）</h3>
+<table>
+  <tr><th>改动点</th><th>位置（HEAD）</th><th>做法（参照 V2 <code>PPHandler</code>）</th><th>估计行数</th></tr>
+  <tr><td>调度节奏</td><td><code>async_scheduler.py:46</code></td><td>V1 + PP + 异步调度时也设置 <code>next_decode_eligible_step = current_step + pp_size</code>；评估 V1 的 <code>max_concurrent_batches</code> 是否改为 <code>pp_size + 1</code>（V2 的取值）</td><td class="num">10–30</td></tr>
+  <tr><td>旁路流回传</td><td><code>_pp_broadcast_prev_sampled_token_ids</code>、<code>_pp_receive_…</code>（<code>:6005–6050</code>）</td><td>在兄弟通信组（<code>make_sibling_device_group</code>，避免与段间激活的 p2p 在链路上串行）上、旁路流里广播；记录事件；张量 <code>record_stream</code></td><td class="num">60–100</td></tr>
+  <tr><td>环形缓冲</td><td>非末段 runner</td><td>每个在途步一项：接收张量、事件、该步 <code>req_id → 行号</code> 快照、请求 generation 快照、需要回传的掩码；第 T 步写入，第 T+pp_size 步取出并在主流上等事件</td><td class="num">80–120</td></tr>
+  <tr><td>输入组装</td><td><code>_prepare_input_ids</code>（<code>:2123</code>）、<code>_compute_prev_positions</code>（<code>:2108</code>）、<code>prev_req_id_to_index</code></td><td>从“上一步”改为“pp_size 步前那一项”；V1 会在步间压缩、重排行号，所以必须按 req_id 映射（现有逻辑已按 req_id）；被释放或 generation 变化的请求要排除</td><td class="num">60–120</td></tr>
+  <tr><td>占位与计数</td><td><code>_pp_receive_…</code> 中的 <code>output_token_ids.append(-1)</code>、<code>num_tokens_no_spec</code></td><td>保持在接收时更新（CPU 侧，与 GPU 等待无关），核对与新节奏一致</td><td class="num">20–40</td></tr>
+  <tr><td>Unified KV 交互</td><td><code>defer_block_free</code> 栅栏、<code>apply_peer_fetch_installs_now</code>、checkpoint tail、<code>_retire_writebacks_before_commit</code>、抢占/恢复</td><td>在途批次从 2 变为 2–3，逐项确认生命周期栅栏仍成立；请求 generation 校验沿用 V2 分支已有的做法</td><td class="num">审计为主</td></tr>
+</table>
+<ul>
+  <li><b>测试：</b>CPU 单测（多步环形映射、行重排、抢占恢复、generation 变化）；GPU：PP2 解码正确性（与 PP1 的前 5 候选总变差）、<code>bench_pp_ab.py decode</code>、Unified KV PP 回归（warm release 收齐 PP × TP、peer fetch 安装、restore、store 命中）、30 分钟压测。</li>
+  <li><b>工作量：</b><span class="tag t-mid">中</span> 开发 4–6 人日 + 验证 3–5 人日，约 1.5–2.5 人周。</li>
+  <li><b>收益：</b>PP 的 D 解码 +20% 左右、ITL −20% 左右（V2 等价机制实测）；PP 用于 D 主要是为了容量，这部分收益锦上添花。</li>
+  <li><b>风险：</b>V1 的异步调度输入路径假设“只回看上一步”，改成多步回看后，预填充与解码混排、抢占恢复、投机解码（MTP）几种情况都要覆盖；建议 A2 首版不支持投机解码，开 MTP 时退回旧行为。</li>
+</ul>
+<h3>A3. 配套</h3>
+<ul>
+  <li>启动闸：<code>UNIFIED_KV=1</code> 且 <code>use_v2_model_runner</code> 时直接报错，直到方案 B 完成（0.5 人日）。</li>
+  <li>摘 <code>#48245</code>（调度器占位符下溢，三方合并无冲突，含测试约 0.5 人日）。</li>
+</ul>
+
+<h2 id="planB">7. 方案 B：把 Unified KV 迁移到 V2 runner</h2>
+<p>V2 的空泡消除已经在分支里，迁移后自动获得 ① + ②；代价是把 Unified KV 的全部 runner 挂钩按 V2 的抽象重写。</p>
+<table>
+  <tr><th>模块</th><th>V1 侧（HEAD）</th><th>V2 对应</th><th>移植要点</th><th>难度</th></tr>
+  <tr><td>KV 分配与打包布局</td><td><code>initialize_kv_cache</code>、<code>_allocate_kv_cache_tensors</code>、清理</td><td><code>attn_utils.py</code> 的分配与 reshape</td><td>一块共享显存、每个物理块装所有层所有组的切片；PP 下按段投影</td><td><span class="tag t-mid">中</span></td></tr>
+  <tr><td>块表</td><td><code>block_table.py</code> +837 行（堆叠族、增量提交、slot mapping 预热）</td><td><code>gpu/block_table.py</code>（301 行，GPU 常驻、Triton）</td><td>V2 块表的数据组织完全不同，堆叠族与增量提交要按 GPU 常驻结构重新设计</td><td><span class="tag t-high">高</span></td></tr>
+  <tr><td>注意力元数据</td><td><code>_build_attention_metadata</code>（678 行，49 处）、静态缓存、稳态解码计划</td><td><code>attn_utils.build_attn_metadata</code>、<code>model_states/default.py</code></td><td>已有 Unified KV 字段透传可复用；DSv4 稀疏 MLA 分屏、C4A、稳态解码重放要重写</td><td><span class="tag t-high">高</span></td></tr>
+  <tr><td>请求生命周期</td><td><code>_update_states</code>、token buffer、worker LRU、准入排空、块 ID 快照、写回退役</td><td><code>states.py</code> 的 <code>RequestStates</code>、增删请求</td><td>V2 把恢复请求当新请求（调度器合并），Unified KV 的抢占/恢复与 restore 流程要适配；generation 机制已有雏形</td><td><span class="tag t-high">高</span></td></tr>
+  <tr><td>执行主流程</td><td><code>execute_model</code>（46 处）、<code>sample_tokens</code></td><td>V2 <code>execute_model</code> / 异步输出 / 后处理</td><td>准入错误、peer fetch 故障排空与共识、staging provider 注册、安装行、写回、logits 尾部填充都要找新挂点</td><td><span class="tag t-high">高</span></td></tr>
+  <tr><td>CUDA graph</td><td>尾部图（<code>_precapture_tail_graphs</code> 等）、图化采样与 logits</td><td><code>cudagraph_utils.py</code> 的统一管理</td><td>要么并入 V2 的捕获管理，要么先放弃（有性能回退风险）</td><td><span class="tag t-mid">中</span></td></tr>
+  <tr><td>worker 与连接器</td><td><code>gpu_worker.py</code> RPC、<code>kv_connector_model_runner_mixin.py</code></td><td>同一 worker、<code>gpu/kv_connector.py</code></td><td>RPC 改调 V2 runner 的等价方法</td><td><span class="tag t-low">低</span></td></tr>
+  <tr><td>调度器</td><td>140 处 Unified KV 引用</td><td>共用</td><td>审计 V1/V2 分支：恢复请求合并、<code>NewRequestData</code> 全 token、仅 V1 的状态</td><td><span class="tag t-mid">中</span></td></tr>
+</table>
+<ul>
+  <li><b>验证范围：</b>相当于把 Unified KV 的整套验证重跑一遍：拷贝模式与 C4A 排列、peer fetch、写回、archive/restore、store、PP 的 M1–M5、长上下文精度（总变差）、R1–R5 压测与 AgentX 性能。</li>
+  <li><b>工作量：</b><span class="tag t-high">高</span> 开发 4–7 人周 + 验证 2–4 人周，约 6–11 人周。</li>
+  <li><b>收益：</b>与上游默认 runner 对齐（<code>bbc4ddeca</code> 起 V2 为默认，上游 <code>cc1d020..bbc4ddeca</code> 间改 V2 目录 232 次、改 V1 runner 82 次），以后 rebase 冲突面小；直接获得 V2 的 PP、投机解码（MTP / DSpark）等新功能；V1 runner 9,300 行的维护负担不再增长。</li>
+</ul>
+
+<h2 id="compare">8. 对比与建议</h2>
+<table>
+  <tr><th></th><th>A1（P 跳过）</th><th>A2（D 节奏 + 旁路流）</th><th>B（迁移 V2）</th></tr>
+  <tr><td>工作量</td><td class="num">约 2 人日</td><td class="num">1.5–2.5 人周</td><td class="num">6–11 人周</td></tr>
+  <tr><td>实测收益（PP2×TP4）</td><td>P prefill 2.0×</td><td>D 解码 +21–27%</td><td>A1 + A2 之和，外加 V2 其他特性</td></tr>
+  <tr><td>风险</td><td><span class="tag t-low">低</span> 判据只依赖调度状态</td><td><span class="tag t-mid">中</span> V1 输入路径多步回看</td><td><span class="tag t-high">高</span> 全部挂钩重写</td></tr>
+  <tr><td>与上游的关系</td><td>本地补丁，迁 V2 后删除</td><td>本地补丁，按 V2 接口写，迁 V2 后删除</td><td>对齐上游默认</td></tr>
+</table>
+<div class="box">
+<p><b>建议路线：</b></p>
+<ol>
+  <li><b>立即：</b>A1 + 启动闸。成本最低、收益最大，直接解决“PP 布局的 P 被回传砍掉一半算力”。</li>
+  <li><b>按需：</b>如果 D 要长期用 PP（为了 KV 容量），做 A2；接口刻意对齐 V2 的 <code>PPHandler</code>（环形缓冲、兄弟通信组、generation 校验），迁移时可以整块删除。</li>
+  <li><b>下一次上游 rebase 时：</b>立项方案 B。上游已默认 V2，届时不做就要长期钉住 <code>VLLM_USE_V2_MODEL_RUNNER=0</code>，并承担越来越多的 V1 冲突。可以先从 runner 无关的部分（调度器的 V1/V2 分支审计、连接器 RPC）开始，再按“KV 分配 → 块表 → 元数据 → 生命周期 → 执行流程 → CUDA graph”的顺序推进，每一步都用 PP1 的 V1 结果做逐字节或总变差对照。</li>
+</ol>
+</div>
+
+<h2 id="agentx">9. V2 下的 AgentX 端到端重跑（原生 vLLM，PP2×TP4）</h2>
+<p>为了把第 3 节的微基准换算到真实负载，用 V2 重跑了原生 vLLM 的 PP2×TP4 2P2D（p128 → p256，代码树与 V1 那轮相同，只多 V2 的 <code>fp8_ds_mla</code> 形状修正和 <code>VLLM_USE_V2_MODEL_RUNNER=1</code>，其余配置不变）。</p>
+<div class="box amber" id="agentx-result">
+<p>2026-11-05 11:30 开始，头节点 <code>runs12n/main_formal/pp2tp4_v2_M/</code>，数据 <code>agentx_12node_20261103/data/main_formal/*_E_pp2tp4_v2_*</code>。V2 的 D 每实例 KV 为 2,200,719 token，比 V1 的 2,134,563 多 3%（P 不变）；p256 下 D 在跑的请求增加了 61%，远超这 3% 的容量差。两档都 0 引擎错误、P→D 交接 0 失败。</p>
+</div>
+<table>
+  <tr><th>p128（窗口 1800 s）</th><th class="num">PP2×TP4 V1</th><th class="num">PP2×TP4 V2</th><th class="num">TP8 V1（+#49675）</th></tr>
+  <tr><td>窗口输出吞吐 tok/s</td><td class="num">760.8</td><td class="num best">882.2（+16%）</td><td class="num">886.7</td></tr>
+  <tr><td>5 分钟窗</td><td class="num">566 → 798 → 850 → 773 → 785 → 793</td><td class="num">692 → 857 → 965 → 936 → 937 → 907</td><td class="num">760 → 991 → 1023 → 738 → 886 → 922</td></tr>
+  <tr><td>完成 / 取消 / 错误</td><td class="num">1,673 / 7 / 0</td><td class="num">1,896 / 6 / 0</td><td class="num">1,806 / 3 / 0</td></tr>
+  <tr><td>TTFT 均值 / P90</td><td class="num">27.6 s / 61.0 s</td><td class="num best">12.3 s / 27.0 s</td><td class="num">29.9 s / 67.1 s</td></tr>
+  <tr><td>ITL 均值</td><td class="num">77.3 ms</td><td class="num">76.8 ms</td><td class="num">61.7 ms</td></tr>
+  <tr><td>P 排队（两 P 之和）/ P GPU</td><td class="num">16.1 / 89%</td><td class="num">5.2 / 78%</td><td class="num">19.3 / 93%</td></tr>
+  <tr><td>P 新计算 tok/s</td><td class="num">6,612</td><td class="num">7,319</td><td class="num">8,077</td></tr>
+  <tr><td>D 在跑（两 D 之和）/ D 生成 tok/s</td><td class="num">62.0 / 800</td><td class="num">70.7 / 912</td><td class="num">54.3 / 889</td></tr>
+  <tr><td>D KV 均值 / 抢占</td><td class="num">52% / 0</td><td class="num">49% / 0</td><td class="num">93% / 176</td></tr>
+  <tr><td>D 首块距 P 返回</td><td class="num">2.8 s</td><td class="num">1.5 s</td><td class="num">4.1 s</td></tr>
+  <tr><td>瓶颈判定（P / D / 同受限 / 节奏）</td><td class="num">85 / 0 / 0 / 15 %</td><td class="num">56 / 0 / 0 / 44 %</td><td class="num">60 / 6 / 34 / 1 %</td></tr>
+</table>
+<ul>
+  <li><b>P 不再积压：</b>P 排队从 16.1 降到 5.2、GPU 从 89% 降到 78%，新计算反而升到 7,319 tok/s。P 有了余量，TTFT 减半以上。</li>
+  <li><b>D 的收益体现为更大的并发而不是更低的 ITL：</b>D 在跑的请求多了 14%，生成快了 14%，每步耗时不变。同样 batch 下 V2 更快，与微基准一致。</li>
+  <li><b>与 TP8 相比：</b>吞吐持平，TTFT 低一半以上，D 的 KV 只用到一半、0 抢占，余量大得多。</li>
+</ul>
+<table>
+  <tr><th>p256（窗口 1800 s）</th><th class="num">PP2×TP4 V1</th><th class="num">PP2×TP4 V2</th><th class="num">TP8 V1（两项调度修复）</th></tr>
+  <tr><td>窗口输出吞吐 tok/s</td><td class="num">801.0</td><td class="num best">1,014.2（+27%）</td><td class="num">759.4</td></tr>
+  <tr><td>含 grace（AIPerf）</td><td class="num">694.8</td><td class="num">853.5</td><td class="num">653.1</td></tr>
+  <tr><td>5 分钟窗</td><td class="num">554 → 801 → 914 → 839 → 906 → 793</td><td class="num">769 → 1046 → 1015 → 1052 → 1046 → 1158</td><td class="num">566 → 785 → 801 → 810 → 837 → 758</td></tr>
+  <tr><td>完成 / 取消 / 错误</td><td class="num">1,740 / 5 / 0</td><td class="num">2,349 / 5 / 1 *</td><td class="num">1,565 / 3 / 1 *</td></tr>
+  <tr><td>TTFT 均值 / P90</td><td class="num">101.7 s / 150.6 s</td><td class="num best">35.9 s / 59.0 s</td><td class="num">145.0 s / 196.0 s</td></tr>
+  <tr><td>ITL 均值</td><td class="num">100.5 ms</td><td class="num">131.6 ms</td><td class="num">75.0 ms</td></tr>
+  <tr><td>P 排队 / P GPU / P 新计算 tok/s</td><td class="num">80.9 / 95% / 7,545</td><td class="num">26.3 / 97% / 9,657</td><td class="num">94.2 / 90% / 8,248</td></tr>
+  <tr><td>D 在跑 / D 门外 capacity / D 生成 tok/s</td><td class="num">83.0 / 24.3 / 814</td><td class="num">133.4 / 23.7 / 1,003</td><td class="num">58.1 / 106.6 / 785</td></tr>
+  <tr><td>D KV 均值 / 抢占</td><td class="num">96% / 208</td><td class="num">95% / 259</td><td class="num">98% / 211</td></tr>
+  <tr><td>D 首块距 P 返回</td><td class="num">3.9 s</td><td class="num">8.2 s</td><td class="num">23.2 s</td></tr>
+  <tr><td>瓶颈判定（P / D / 同受限 / 节奏）</td><td class="num">60 / 0 / 39 / 1 %</td><td class="num">47 / 1 / 52 / 0 %</td><td class="num">32 / 2 / 66 / 0 %</td></tr>
+</table>
+<p class="small">* 两次的 1 个错误都是代理向 D 发起流式请求时的连接层读失败（<code>httpx.ReadError</code>，响应头之前），引擎日志无报错。</p>
+<ul>
+  <li><b>P 的算力约提高 28%：</b>新计算从 7,545 升到 9,657 tok/s，排队从 81 降到 26，TTFT 降到约三分之一。p256 下 P 仍然算满（GPU 97%），只是不再被回传砍掉一半。</li>
+  <li><b>D 承接了更多并发：</b>在跑请求从 83 增加到 133（+61%），生成从 814 升到 1,003 tok/s（+23%），代价是单请求 ITL 从 100 ms 升到 132 ms（batch 变大）。D 的 KV 仍在 95% 左右、抢占略多，下一步的约束落在 P 算力与 D 容量上（同受限 52%）。</li>
+  <li><b>与 TP8 相比：</b>吞吐高 34%，TTFT 只有约四分之一；TP8 的 D 被容量卡住（门外排队 107 条），PP2×TP4 的 D 容量是它的两倍。</li>
+  <li><b>端到端收益小于微基准的 2 倍：</b>P 只有部分步含末块（长冷 prompt 的中间块步本来就不回传），而且 P 不再积压后瓶颈部分转到了 D。这与第 1 节的预期一致。</li>
+</ul>
+
+<h2 id="appendix">10. 附录</h2>
+<h3>10.1 本文用到的数据与脚本</h3>
+<ul>
+  <li>微基准：<code>agentx_12node_20261103/data/pp_ab/</code>（6 组 <code>bench_prefill.json</code> / <code>bench_decode.json</code>）、<code>scripts12n/bench_pp_ab.py</code>、<code>setup/launch_pp_ab.sh</code>。</li>
+  <li>补丁：<code>agentx_12node_20261103/pp_broadcast_ab.patch</code>（V1 跳过开关 <code>VLLM_PP_SKIP_FINISHING_BROADCAST</code> + V2 的 <code>fp8_ds_mla</code> 修正，基于 cc1d020 + 修正 ①–④）。启动开关：<code>start_main.sh</code> 的 <code>MAIN_RUNNER_V2</code>、<code>MAIN_PP_SKIP_FINISHING</code>。</li>
+</ul>
+<h3>10.2 关键代码位置（分支 HEAD）</h3>
+<pre>V1 回传          vllm/v1/worker/gpu_model_runner.py:6005  _pp_broadcast_prev_sampled_token_ids
+                 vllm/v1/worker/gpu_model_runner.py:6022  _pp_receive_prev_sampled_token_ids_to_input_batch
+V1 跳过判据      vllm/v1/worker/gpu_model_runner.py:5181  _is_all_reqs_chunked_prefill
+V1 discard mask  vllm/v1/worker/gpu_model_runner.py:2441
+V1 输入组装      vllm/v1/worker/gpu_model_runner.py:2108  _compute_prev_positions / :2123 _prepare_input_ids
+V2 回传          vllm/v1/worker/gpu/pp_utils.py           PPHandler / compute_need_sampled_mask
+调度节奏         vllm/v1/core/sched/async_scheduler.py:46 next_decode_eligible_step（仅 V2）
+并发批数         vllm/config/vllm.py:504                  max_concurrent_batches（V2: pp+1；V1+PP: pp）
+Unified KV PP    pd_dsv4_run/PLAN_unified_kv_pipeline_parallel.md</pre>
+<h3>10.3 估算口径</h3>
+<p class="small">人日、人周按一名熟悉本分支的工程师计；验证在 4 × 8 H20 集群上进行，包括 PP2 的正确性对照与压测。方案 B 的上限包含 CUDA graph 路径的性能回补；如果 Unified KV 的功能面在此之前继续扩大，B 的成本会相应增加。</p>
+</main>
+</body>
+</html>

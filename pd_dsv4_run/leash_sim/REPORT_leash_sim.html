@@ -1,0 +1,293 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>LEASH 模拟评估</title><style>body{font:14.5px/1.7 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1120px;margin:28px auto;padding:0 22px;color:#1f2328}
+h1{font-size:23px} h2{font-size:18.5px;border-bottom:1px solid #d0d7de;padding-bottom:5px;margin-top:40px} h3{font-size:15.5px;margin-top:24px}
+.tldr{background:#f0f7ff;border-left:4px solid #0969da;padding:10px 16px;margin:16px 0}
+.warn{background:#fff8e6;border-left:4px solid #d4a72c;padding:10px 16px;margin:16px 0}
+table{border-collapse:collapse;margin:10px 0;font-size:13px} th,td{border:1px solid #d0d7de;padding:4px 8px;text-align:right;vertical-align:top}
+th{background:#f6f8fa} td.l,th.l{text-align:left} td.sig{background:#effaf1} small{color:#57606a}
+pre{background:#f6f8fa;padding:10px 14px;border-radius:6px;font-size:12px;overflow-x:auto} code{background:#f6f8fa;padding:1px 4px;border-radius:3px;font-size:12.5px}
+.fig{border:1px solid #eaeef2;border-radius:6px;padding:12px;margin:14px 0}</style></head><body>
+<h1>LEASH 模拟评估：在保证借出的前提下，按显存强度分流能多接住多少流量</h1>
+<p><small>代码与数据：<code>pd_dsv4_run/leash_sim/</code>。负载为 AgentX（cc-traces-weka-062126-256k，393 条轨迹），模型参数按 M3（DeepSeek V4 Pro，PP2×TP4 unified KV）实测校准。所有数字均来自模拟，不是真机实测。</small></p>
+
+<div class="tldr"><b>结论</b><ol>
+<li><b>保证由准入守卫给出，所有策略都兑现了。</b>每个借出方维护一份账本：本地预留（请求从准入到源块可复用为止的整段长程块）、固定的工作区切片、已承诺的借出页，三者之和不超过池子减去余量。全部 81,328 次运行里，物理越界、账本越界、预留未覆盖物理占用的次数都是 0。</li>
+<li><b>借出比例不高时，路由策略几乎无关紧要。</b>借出 ≤ 60% 时，D 的并发被借出预算卡住，LEASH 与按排队时间路由的差别在 ±1–2% 内。</li>
+<li><b>借出比例高时，LEASH 让同样严格的约束付出更小的代价。</b>5P3D、借出 75–85%：比最强的负载基线（按排队时间路由，路由时就检查账本余量）高 8.6–11.0%，95% 区间均不含 0。在"最好的负载基线峰值吞吐的 95%"这一持续吞吐下，能长期保证的借出比例从 72.2% 提到 76.8%。</li>
+<li><b>机制与假设一致。</b>借出方本地预算很紧时，LEASH 只把"计算重、上下文轻"的请求交给它，借出方忙碌率和计算份额都更高（借出 75%：0.87 / 67% vs 0.73 / 45%），守卫几乎不触发，D 实际用上的借出页也更多。</li>
+<li><b>简单阈值就够。</b>全局只用一个固定阈值，效果接近每档单独调优。按预计排队时间差在线调整阈值的控制器（η ∈ {0.0005, 0.002, 0.01}，加或不加路由时查账）在借出 65–85% 段都比固定阈值低 2–8%，表现接近负载基线；原因是阈值在上下界之间来回饱和，而且"两边排队相等"并不是这里该追的目标。更稳的控制器（慢时间尺度、以借出方账本利用率或忙碌率为设定点）留作后续工作。</li>
+<li><b>边界条件。</b>独立 P 若按原生速度运行（快 47%），优势消失：独立 P 能吸收所有溢出，按负载路由已足够。SLO 收紧到 60 s 时需要重新调阈值，借出 70–75% 段 LEASH 略差、80–85% 段明显更好。</li>
+</ol></div>
+
+<h2>1. 评估问题与口径</h2>
+<p><b>原理。</b>D 借用的页约持有 83 秒，而 P 的需求能在几步内上涨；两者时间尺度不匹配时，要么撤回借出（代价高），要么为 P 留足余量。LEASH 的主张是：保证由准入守卫给出，路由只决定兑现保证的代价。因此主实验固定"同一份账本、同一借出比例"，只比较"下一个请求去哪个 P"。</p>
+<p><b>主图口径。</b>横轴是保证借给 D 的比例 x（借出方池子的百分比，借出预算 = x·C，本地预算 = C − x·C − 2% 余量）；纵轴是同时满足 TTFT p90 ≤ 100 s、ITL p90 ≤ 80 ms 的最大持续吞吐（闭环通道数逐档加压，取满足 SLO 的最大负载点，并在 TTFT 越过阈值处线性插值）。每个点 16 个随机种子，种子决定每条通道的轨迹序列，因此不同策略在同一组种子上做配对比较，区间用 300 次配对自助法给出。</p>
+<p><b>对照组。</b></p>
+<ul>
+<li><b>按排队时间路由 + 守卫（路由时查账）</b>：最强基线。在所有 P 中选预计排队时间最短的；借出方只有在当前账本装得下这个请求时才参与比较。</li>
+<li><b>按排队时间路由 + 守卫</b>：同上，但不在路由时查账，请求在借出方准入失败时才改投。</li>
+<li><b>轮询 + 守卫</b>：参照。</li>
+<li><b>LEASH</b>：前缀 ÷ 尾部 > θ 的请求去独立 P；否则去借出方（路由时查账，装不下则去独立 P）。θ 取全局一个值（5P3D θ = 10，2P1D θ = 2），在 θ ∈ {1, 2, 5, 10, 20} 中按所有借出比例的平均表现选出。</li>
+</ul>
+
+<h2>2. 主结果</h2>
+<div class="fig"><svg viewBox="0 0 760 320" width="100%" role="img" aria-label="5P3D（3 个 unified 节点 + 2 个独立 P）">
+<text x="64" y="18" font-size="13" font-weight="600">5P3D（3 个 unified 节点 + 2 个独立 P）</text>
+<line x1="64" x2="744" y1="274.0" y2="274.0" stroke="#eaeef2"/><text x="58" y="278.0" font-size="11" text-anchor="end" fill="#57606a">0.40</text>
+<line x1="64" x2="744" y1="225.2" y2="225.2" stroke="#eaeef2"/><text x="58" y="229.2" font-size="11" text-anchor="end" fill="#57606a">0.51</text>
+<line x1="64" x2="744" y1="176.4" y2="176.4" stroke="#eaeef2"/><text x="58" y="180.4" font-size="11" text-anchor="end" fill="#57606a">0.61</text>
+<line x1="64" x2="744" y1="127.6" y2="127.6" stroke="#eaeef2"/><text x="58" y="131.6" font-size="11" text-anchor="end" fill="#57606a">0.72</text>
+<line x1="64" x2="744" y1="78.8" y2="78.8" stroke="#eaeef2"/><text x="58" y="82.8" font-size="11" text-anchor="end" fill="#57606a">0.82</text>
+<line x1="64" x2="744" y1="30.0" y2="30.0" stroke="#eaeef2"/><text x="58" y="34.0" font-size="11" text-anchor="end" fill="#57606a">0.93</text>
+<text x="64.0" y="290" font-size="11" text-anchor="middle" fill="#57606a">30%</text>
+<text x="177.3" y="290" font-size="11" text-anchor="middle" fill="#57606a">40%</text>
+<text x="290.7" y="290" font-size="11" text-anchor="middle" fill="#57606a">50%</text>
+<text x="347.3" y="290" font-size="11" text-anchor="middle" fill="#57606a">55%</text>
+<text x="404.0" y="290" font-size="11" text-anchor="middle" fill="#57606a">60%</text>
+<text x="460.7" y="290" font-size="11" text-anchor="middle" fill="#57606a">65%</text>
+<text x="517.3" y="290" font-size="11" text-anchor="middle" fill="#57606a">70%</text>
+<text x="574.0" y="290" font-size="11" text-anchor="middle" fill="#57606a">75%</text>
+<text x="630.7" y="290" font-size="11" text-anchor="middle" fill="#57606a">80%</text>
+<text x="687.3" y="290" font-size="11" text-anchor="middle" fill="#57606a">85%</text>
+<text x="744.0" y="290" font-size="11" text-anchor="middle" fill="#57606a">90%</text>
+<text x="404.0" y="312" font-size="11.5" text-anchor="middle" fill="#57606a">保证借给 D 的比例（借出方池子）</text>
+<text x="14" y="152.0" font-size="11.5" fill="#57606a" transform="rotate(-90 14 152.0)" text-anchor="middle">最大持续吞吐（请求/秒）</text>
+<polygon points="64.0,229.8 177.3,161.2 290.7,103.3 347.3,73.6 404.0,51.2 460.7,42.6 517.3,43.5 574.0,55.4 630.7,88.9 687.3,138.3 744.0,193.8 744.0,215.8 687.3,158.4 630.7,115.9 574.0,75.3 517.3,65.2 460.7,63.1 404.0,78.7 347.3,102.2 290.7,129.5 177.3,189.4 64.0,253.3" fill="#e8710a" opacity="0.15"/>
+<polyline points="64.0,241.4 177.3,177.6 290.7,118.9 347.3,90.8 404.0,66.3 460.7,50.6 517.3,53.8 574.0,66.2 630.7,107.9 687.3,150.0 744.0,205.3" fill="none" stroke="#e8710a" stroke-width="2.2"/>
+<circle cx="64.0" cy="241.4" r="3" fill="#e8710a"/>
+<circle cx="177.3" cy="177.6" r="3" fill="#e8710a"/>
+<circle cx="290.7" cy="118.9" r="3" fill="#e8710a"/>
+<circle cx="347.3" cy="90.8" r="3" fill="#e8710a"/>
+<circle cx="404.0" cy="66.3" r="3" fill="#e8710a"/>
+<circle cx="460.7" cy="50.6" r="3" fill="#e8710a"/>
+<circle cx="517.3" cy="53.8" r="3" fill="#e8710a"/>
+<circle cx="574.0" cy="66.2" r="3" fill="#e8710a"/>
+<circle cx="630.7" cy="107.9" r="3" fill="#e8710a"/>
+<circle cx="687.3" cy="150.0" r="3" fill="#e8710a"/>
+<circle cx="744.0" cy="205.3" r="3" fill="#e8710a"/>
+<polygon points="64.0,231.3 177.3,163.5 290.7,105.1 347.3,75.7 404.0,53.6 460.7,47.2 517.3,53.2 574.0,80.1 630.7,121.8 687.3,157.5 744.0,206.1 744.0,229.4 687.3,196.1 630.7,148.4 574.0,114.6 517.3,79.0 460.7,72.2 404.0,82.6 347.3,104.6 290.7,132.0 177.3,191.1 64.0,256.0" fill="#1a73e8" opacity="0.15"/>
+<polyline points="64.0,243.9 177.3,179.9 290.7,121.8 347.3,92.4 404.0,70.3 460.7,60.7 517.3,66.1 574.0,99.3 630.7,136.1 687.3,181.1 744.0,216.7" fill="none" stroke="#1a73e8" stroke-width="2.2"/>
+<circle cx="64.0" cy="243.9" r="3" fill="#1a73e8"/>
+<circle cx="177.3" cy="179.9" r="3" fill="#1a73e8"/>
+<circle cx="290.7" cy="121.8" r="3" fill="#1a73e8"/>
+<circle cx="347.3" cy="92.4" r="3" fill="#1a73e8"/>
+<circle cx="404.0" cy="70.3" r="3" fill="#1a73e8"/>
+<circle cx="460.7" cy="60.7" r="3" fill="#1a73e8"/>
+<circle cx="517.3" cy="66.1" r="3" fill="#1a73e8"/>
+<circle cx="574.0" cy="99.3" r="3" fill="#1a73e8"/>
+<circle cx="630.7" cy="136.1" r="3" fill="#1a73e8"/>
+<circle cx="687.3" cy="181.1" r="3" fill="#1a73e8"/>
+<circle cx="744.0" cy="216.7" r="3" fill="#1a73e8"/>
+<polyline points="64.0,244.2 177.3,179.4 290.7,121.9 347.3,92.6 404.0,72.4 460.7,65.6 517.3,78.5 574.0,116.3 630.7,147.6 687.3,190.6 744.0,221.3" fill="none" stroke="#8ab4f8" stroke-width="2.2"/>
+<circle cx="64.0" cy="244.2" r="3" fill="#8ab4f8"/>
+<circle cx="177.3" cy="179.4" r="3" fill="#8ab4f8"/>
+<circle cx="290.7" cy="121.9" r="3" fill="#8ab4f8"/>
+<circle cx="347.3" cy="92.6" r="3" fill="#8ab4f8"/>
+<circle cx="404.0" cy="72.4" r="3" fill="#8ab4f8"/>
+<circle cx="460.7" cy="65.6" r="3" fill="#8ab4f8"/>
+<circle cx="517.3" cy="78.5" r="3" fill="#8ab4f8"/>
+<circle cx="574.0" cy="116.3" r="3" fill="#8ab4f8"/>
+<circle cx="630.7" cy="147.6" r="3" fill="#8ab4f8"/>
+<circle cx="687.3" cy="190.6" r="3" fill="#8ab4f8"/>
+<circle cx="744.0" cy="221.3" r="3" fill="#8ab4f8"/>
+<polyline points="64.0,251.0 177.3,181.8 290.7,128.1 347.3,106.9 404.0,90.4 460.7,104.2 517.3,122.4 574.0,148.1 630.7,180.6 687.3,211.9 744.0,264.0" fill="none" stroke="#9334e6" stroke-width="2.2"/>
+<circle cx="64.0" cy="251.0" r="3" fill="#9334e6"/>
+<circle cx="177.3" cy="181.8" r="3" fill="#9334e6"/>
+<circle cx="290.7" cy="128.1" r="3" fill="#9334e6"/>
+<circle cx="347.3" cy="106.9" r="3" fill="#9334e6"/>
+<circle cx="404.0" cy="90.4" r="3" fill="#9334e6"/>
+<circle cx="460.7" cy="104.2" r="3" fill="#9334e6"/>
+<circle cx="517.3" cy="122.4" r="3" fill="#9334e6"/>
+<circle cx="574.0" cy="148.1" r="3" fill="#9334e6"/>
+<circle cx="630.7" cy="180.6" r="3" fill="#9334e6"/>
+<circle cx="687.3" cy="211.9" r="3" fill="#9334e6"/>
+<circle cx="744.0" cy="264.0" r="3" fill="#9334e6"/>
+<rect x="72" y="32" width="10" height="10" fill="#e8710a"/><text x="86" y="41" font-size="11.5">LEASH</text>
+<rect x="169" y="32" width="10" height="10" fill="#1a73e8"/><text x="183" y="41" font-size="11.5">按排队时间路由 + 守卫（路由时查账）</text>
+<rect x="448" y="32" width="10" height="10" fill="#8ab4f8"/><text x="462" y="41" font-size="11.5">按排队时间路由 + 守卫</text>
+<rect x="636" y="32" width="10" height="10" fill="#9334e6"/><text x="650" y="41" font-size="11.5">轮询 + 守卫</text>
+</svg></div>
+<div class="fig"><svg viewBox="0 0 760 320" width="100%" role="img" aria-label="2P1D（1 个 unified 节点 + 1 个独立 P）">
+<text x="64" y="18" font-size="13" font-weight="600">2P1D（1 个 unified 节点 + 1 个独立 P）</text>
+<line x1="64" x2="744" y1="274.0" y2="274.0" stroke="#eaeef2"/><text x="58" y="278.0" font-size="11" text-anchor="end" fill="#57606a">0.14</text>
+<line x1="64" x2="744" y1="225.2" y2="225.2" stroke="#eaeef2"/><text x="58" y="229.2" font-size="11" text-anchor="end" fill="#57606a">0.17</text>
+<line x1="64" x2="744" y1="176.4" y2="176.4" stroke="#eaeef2"/><text x="58" y="180.4" font-size="11" text-anchor="end" fill="#57606a">0.21</text>
+<line x1="64" x2="744" y1="127.6" y2="127.6" stroke="#eaeef2"/><text x="58" y="131.6" font-size="11" text-anchor="end" fill="#57606a">0.25</text>
+<line x1="64" x2="744" y1="78.8" y2="78.8" stroke="#eaeef2"/><text x="58" y="82.8" font-size="11" text-anchor="end" fill="#57606a">0.29</text>
+<line x1="64" x2="744" y1="30.0" y2="30.0" stroke="#eaeef2"/><text x="58" y="34.0" font-size="11" text-anchor="end" fill="#57606a">0.32</text>
+<text x="64.0" y="290" font-size="11" text-anchor="middle" fill="#57606a">30%</text>
+<text x="177.3" y="290" font-size="11" text-anchor="middle" fill="#57606a">40%</text>
+<text x="290.7" y="290" font-size="11" text-anchor="middle" fill="#57606a">50%</text>
+<text x="347.3" y="290" font-size="11" text-anchor="middle" fill="#57606a">55%</text>
+<text x="404.0" y="290" font-size="11" text-anchor="middle" fill="#57606a">60%</text>
+<text x="460.7" y="290" font-size="11" text-anchor="middle" fill="#57606a">65%</text>
+<text x="517.3" y="290" font-size="11" text-anchor="middle" fill="#57606a">70%</text>
+<text x="574.0" y="290" font-size="11" text-anchor="middle" fill="#57606a">75%</text>
+<text x="630.7" y="290" font-size="11" text-anchor="middle" fill="#57606a">80%</text>
+<text x="687.3" y="290" font-size="11" text-anchor="middle" fill="#57606a">85%</text>
+<text x="744.0" y="290" font-size="11" text-anchor="middle" fill="#57606a">90%</text>
+<text x="404.0" y="312" font-size="11.5" text-anchor="middle" fill="#57606a">保证借给 D 的比例（借出方池子）</text>
+<text x="14" y="152.0" font-size="11.5" fill="#57606a" transform="rotate(-90 14 152.0)" text-anchor="middle">最大持续吞吐（请求/秒）</text>
+<polygon points="64.0,234.0 177.3,163.5 290.7,120.7 347.3,85.8 404.0,64.0 460.7,50.2 517.3,43.5 574.0,42.4 630.7,68.8 687.3,100.7 744.0,160.5 744.0,215.4 687.3,152.5 630.7,110.3 574.0,99.8 517.3,96.1 460.7,98.8 404.0,102.7 347.3,124.5 290.7,153.2 177.3,211.9 64.0,263.5" fill="#e8710a" opacity="0.15"/>
+<polyline points="64.0,250.4 177.3,193.9 290.7,138.5 347.3,107.8 404.0,86.7 460.7,69.2 517.3,73.2 574.0,80.7 630.7,94.3 687.3,118.0 744.0,191.1" fill="none" stroke="#e8710a" stroke-width="2.2"/>
+<circle cx="64.0" cy="250.4" r="3" fill="#e8710a"/>
+<circle cx="177.3" cy="193.9" r="3" fill="#e8710a"/>
+<circle cx="290.7" cy="138.5" r="3" fill="#e8710a"/>
+<circle cx="347.3" cy="107.8" r="3" fill="#e8710a"/>
+<circle cx="404.0" cy="86.7" r="3" fill="#e8710a"/>
+<circle cx="460.7" cy="69.2" r="3" fill="#e8710a"/>
+<circle cx="517.3" cy="73.2" r="3" fill="#e8710a"/>
+<circle cx="574.0" cy="80.7" r="3" fill="#e8710a"/>
+<circle cx="630.7" cy="94.3" r="3" fill="#e8710a"/>
+<circle cx="687.3" cy="118.0" r="3" fill="#e8710a"/>
+<circle cx="744.0" cy="191.1" r="3" fill="#e8710a"/>
+<polygon points="64.0,227.3 177.3,156.5 290.7,118.7 347.3,89.8 404.0,65.6 460.7,57.6 517.3,55.1 574.0,73.5 630.7,92.1 687.3,125.4 744.0,167.2 744.0,211.5 687.3,165.5 630.7,135.1 574.0,121.7 517.3,114.6 460.7,104.0 404.0,104.1 347.3,128.2 290.7,154.9 177.3,212.2 64.0,264.5" fill="#1a73e8" opacity="0.15"/>
+<polyline points="64.0,249.0 177.3,192.0 290.7,138.5 347.3,111.5 404.0,87.6 460.7,77.3 517.3,76.0 574.0,106.0 630.7,118.5 687.3,147.0 744.0,185.0" fill="none" stroke="#1a73e8" stroke-width="2.2"/>
+<circle cx="64.0" cy="249.0" r="3" fill="#1a73e8"/>
+<circle cx="177.3" cy="192.0" r="3" fill="#1a73e8"/>
+<circle cx="290.7" cy="138.5" r="3" fill="#1a73e8"/>
+<circle cx="347.3" cy="111.5" r="3" fill="#1a73e8"/>
+<circle cx="404.0" cy="87.6" r="3" fill="#1a73e8"/>
+<circle cx="460.7" cy="77.3" r="3" fill="#1a73e8"/>
+<circle cx="517.3" cy="76.0" r="3" fill="#1a73e8"/>
+<circle cx="574.0" cy="106.0" r="3" fill="#1a73e8"/>
+<circle cx="630.7" cy="118.5" r="3" fill="#1a73e8"/>
+<circle cx="687.3" cy="147.0" r="3" fill="#1a73e8"/>
+<circle cx="744.0" cy="185.0" r="3" fill="#1a73e8"/>
+<polyline points="64.0,249.0 177.3,192.0 290.7,138.1 347.3,110.4 404.0,92.6 460.7,76.0 517.3,78.5 574.0,96.0 630.7,124.1 687.3,150.2 744.0,183.6" fill="none" stroke="#8ab4f8" stroke-width="2.2"/>
+<circle cx="64.0" cy="249.0" r="3" fill="#8ab4f8"/>
+<circle cx="177.3" cy="192.0" r="3" fill="#8ab4f8"/>
+<circle cx="290.7" cy="138.1" r="3" fill="#8ab4f8"/>
+<circle cx="347.3" cy="110.4" r="3" fill="#8ab4f8"/>
+<circle cx="404.0" cy="92.6" r="3" fill="#8ab4f8"/>
+<circle cx="460.7" cy="76.0" r="3" fill="#8ab4f8"/>
+<circle cx="517.3" cy="78.5" r="3" fill="#8ab4f8"/>
+<circle cx="574.0" cy="96.0" r="3" fill="#8ab4f8"/>
+<circle cx="630.7" cy="124.1" r="3" fill="#8ab4f8"/>
+<circle cx="687.3" cy="150.2" r="3" fill="#8ab4f8"/>
+<circle cx="744.0" cy="183.6" r="3" fill="#8ab4f8"/>
+<polyline points="64.0,250.9 177.3,195.9 290.7,147.7 347.3,124.8 404.0,106.8 460.7,103.7 517.3,109.9 574.0,129.0 630.7,149.1 687.3,188.0 744.0,224.7" fill="none" stroke="#9334e6" stroke-width="2.2"/>
+<circle cx="64.0" cy="250.9" r="3" fill="#9334e6"/>
+<circle cx="177.3" cy="195.9" r="3" fill="#9334e6"/>
+<circle cx="290.7" cy="147.7" r="3" fill="#9334e6"/>
+<circle cx="347.3" cy="124.8" r="3" fill="#9334e6"/>
+<circle cx="404.0" cy="106.8" r="3" fill="#9334e6"/>
+<circle cx="460.7" cy="103.7" r="3" fill="#9334e6"/>
+<circle cx="517.3" cy="109.9" r="3" fill="#9334e6"/>
+<circle cx="574.0" cy="129.0" r="3" fill="#9334e6"/>
+<circle cx="630.7" cy="149.1" r="3" fill="#9334e6"/>
+<circle cx="687.3" cy="188.0" r="3" fill="#9334e6"/>
+<circle cx="744.0" cy="224.7" r="3" fill="#9334e6"/>
+<rect x="72" y="32" width="10" height="10" fill="#e8710a"/><text x="86" y="41" font-size="11.5">LEASH</text>
+<rect x="169" y="32" width="10" height="10" fill="#1a73e8"/><text x="183" y="41" font-size="11.5">按排队时间路由 + 守卫（路由时查账）</text>
+<rect x="448" y="32" width="10" height="10" fill="#8ab4f8"/><text x="462" y="41" font-size="11.5">按排队时间路由 + 守卫</text>
+<rect x="636" y="32" width="10" height="10" fill="#9334e6"/><text x="650" y="41" font-size="11.5">轮询 + 守卫</text>
+</svg></div>
+<h3>2.1 LEASH 相对最强基线的配对差（5P3D）</h3>
+<p>单元格为相对差，下方为请求/秒差值的 95% 区间；绿色表示区间不含 0。</p>
+<table><tr><th class=l>拓扑</th><th>30%</th><th>40%</th><th>50%</th><th>55%</th><th>60%</th><th>65%</th><th>70%</th><th>75%</th><th>80%</th><th>85%</th><th>90%</th></tr>
+<tr><td class=l>5P3D：LEASH vs 按排队时间路由（路由时查账）</td><td class=sig>+1.1%<br><small>[+0.001, +0.008]</small></td><td class=sig>+0.8%<br><small>[+0.002, +0.008]</small></td><td class=sig>+0.8%<br><small>[+0.002, +0.011]</small></td><td>+0.4%<br><small>[-0.000, +0.010]</small></td><td>+1.0%<br><small>[-0.003, +0.017]</small></td><td class=sig>+2.5%<br><small>[+0.003, +0.029]</small></td><td>+3.1%<br><small>[-0.010, +0.052]</small></td><td class=sig>+9.1%<br><small>[+0.044, +0.094]</small></td><td class=sig>+8.6%<br><small>[+0.031, +0.101]</small></td><td class=sig>+11.0%<br><small>[+0.027, +0.107]</small></td><td class=sig>+4.6%<br><small>[+0.009, +0.045]</small></td></tr>
+<tr><td class=l>5P3D：LEASH vs 按排队时间路由</td><td class=sig>+1.3%<br><small>[+0.002, +0.009]</small></td><td class=sig>+0.6%<br><small>[+0.000, +0.007]</small></td><td class=sig>+0.9%<br><small>[+0.001, +0.013]</small></td><td class=sig>+0.5%<br><small>[+0.001, +0.014]</small></td><td class=sig>+1.6%<br><small>[+0.002, +0.024]</small></td><td class=sig>+3.8%<br><small>[+0.012, +0.042]</small></td><td class=sig>+6.4%<br><small>[+0.011, +0.080]</small></td><td class=sig>+14.4%<br><small>[+0.087, +0.131]</small></td><td class=sig>+12.6%<br><small>[+0.053, +0.123]</small></td><td class=sig>+14.9%<br><small>[+0.053, +0.124]</small></td><td class=sig>+6.6%<br><small>[+0.015, +0.057]</small></td></tr>
+<tr><td class=l>2P1D：LEASH vs 按排队时间路由（路由时查账）</td><td>-0.7%<br><small>[-0.005, +0.001]</small></td><td>-0.7%<br><small>[-0.006, +0.002]</small></td><td>+0.0%<br><small>[-0.004, +0.003]</small></td><td>+1.1%<br><small>[-0.004, +0.009]</small></td><td>+0.3%<br><small>[-0.005, +0.008]</small></td><td>+2.1%<br><small>[-0.004, +0.027]</small></td><td>+0.7%<br><small>[-0.003, +0.039]</small></td><td class=sig>+7.3%<br><small>[+0.002, +0.042]</small></td><td class=sig>+7.2%<br><small>[+0.008, +0.027]</small></td><td class=sig>+9.4%<br><small>[+0.002, +0.032]</small></td><td>-2.3%<br><small>[-0.012, +0.016]</small></td></tr>
+</table>
+<h3>2.2 同等持续吞吐下能长期保证的借出比例</h3>
+<p>目标吞吐取两种负载基线中较高峰值的 90% 或 95%；表中为仍能达到该吞吐的最大借出比例（在借出比例网格上插值）及区间。</p>
+<table><tr><th class=l>拓扑与目标</th><th>按排队时间路由</th><th>按排队时间路由（路由时查账）</th><th>LEASH</th></tr>
+<tr><td class=l>5P3D，≥ 95% 峰值</td><td>70.3%<br><small>[66.7%, 72.5%]</small></td><td>72.2%<br><small>[70.4%, 75.1%]</small></td><td>76.8%<br><small>[75.8%, 78.5%]</small></td></tr>
+<tr><td class=l>5P3D，≥ 90% 峰值</td><td>73.0%<br><small>[71.1%, 75.3%]</small></td><td>75.2%<br><small>[73.2%, 77.3%]</small></td><td>79.2%<br><small>[78.3%, 81.1%]</small></td></tr>
+<tr><td class=l>2P1D，≥ 95% 峰值</td><td>74.7%<br><small>[61.4%, 79.3%]</small></td><td>73.1%<br><small>[62.2%, 80.3%]</small></td><td>80.1%<br><small>[72.0%, 83.8%]</small></td></tr>
+<tr><td class=l>2P1D，≥ 90% 峰值</td><td>78.2%<br><small>[70.6%, 82.7%]</small></td><td>78.1%<br><small>[69.7%, 83.1%]</small></td><td>84.1%<br><small>[80.5%, 85.9%]</small></td></tr>
+</table>
+<p>2P1D 只有一个独立 P，溢出无处分摊：不在路由时查账的纯阈值策略在借出 70–80% 段反而更好（把请求留在借出方排队，比堆到唯一的独立 P 上划算），但在借出 90% 时明显更差。报告以路由时查账的版本作为 LEASH，因为它在全区间都不比基线差。</p>
+
+<h2>3. 机制：同样的预算，谁在干活</h2>
+<p><b>原理。</b>本地预算很紧时，借出方只装得下上下文小的请求。按负载路由送来的请求上下文大小不一，大上下文请求很快占满预留，借出方随即空等，溢出全部压到独立 P；按强度路由只把冷启动、尾部长、前缀短的请求交给借出方，同一份预算能持续支撑计算。</p>
+<pre>lw     lend 60% lanes 128: req/s 0.805 TTFT p90    65s ITL p90 76.6 | guard redirects/h    799 | lender busy 0.74 work share 0.56 own p99 36.0 (max 37.6) | free busy 0.85 | D decoding 17.6 lent used 49.9% (budget 60%) | queue wait   7.5s
+lwg     lend 60% lanes 128: req/s 0.809 TTFT p90    63s ITL p90 76.8 | guard redirects/h     24 | lender busy 0.75 work share 0.57 own p99 36.3 (max 37.5) | free busy 0.84 | D decoding 17.7 lent used 50.1% (budget 60%) | queue wait   6.6s
+ftg10.0 lend 60% lanes 128: req/s 0.816 TTFT p90    58s ITL p90 76.6 | guard redirects/h     18 | lender busy 0.72 work share 0.69 own p99 25.8 (max 27.6) | free busy 0.83 | D decoding 17.9 lent used 53.2% (budget 60%) | queue wait   7.9s
+lw     lend 60% lanes 160: req/s 0.848 TTFT p90   126s ITL p90 78.2 | guard redirects/h   1859 | lender busy 0.76 work share 0.55 own p99 37.2 (max 37.8) | free busy 0.88 | D decoding 19.0 lent used 52.8% (budget 60%) | queue wait  25.5s
+lwg     lend 60% lanes 160: req/s 0.853 TTFT p90   115s ITL p90 78.6 | guard redirects/h    104 | lender busy 0.78 work share 0.57 own p99 37.5 (max 37.9) | free busy 0.86 | D decoding 19.2 lent used 53.1% (budget 60%) | queue wait  21.4s
+ftg10.0 lend 60% lanes 160: req/s 0.849 TTFT p90   102s ITL p90 78.4 | guard redirects/h     38 | lender busy 0.77 work share 0.69 own p99 26.7 (max 28.4) | free busy 0.82 | D decoding 19.2 lent used 55.8% (budget 60%) | queue wait  30.9s
+
+lw     lend 75% lanes 128: req/s 0.750 TTFT p90   103s ITL p90 75.7 | guard redirects/h   1673 | lender busy 0.70 work share 0.43 own p99 22.2 (max 22.8) | free busy 0.91 | D decoding 16.0 lent used 45.9% (budget 75%) | queue wait  20.1s
+lwg     lend 75% lanes 128: req/s 0.764 TTFT p90    96s ITL p90 76.0 | guard redirects/h      0 | lender busy 0.73 work share 0.45 own p99 22.5 (max 22.9) | free busy 0.91 | D decoding 16.4 lent used 46.7% (budget 75%) | queue wait  17.3s
+ftg10.0 lend 75% lanes 128: req/s 0.794 TTFT p90    79s ITL p90 76.2 | guard redirects/h      5 | lender busy 0.87 work share 0.67 own p99 19.5 (max 21.2) | free busy 0.84 | D decoding 17.2 lent used 52.0% (budget 75%) | queue wait  13.1s
+lw     lend 75% lanes 160: req/s 0.791 TTFT p90   178s ITL p90 77.4 | guard redirects/h   2290 | lender busy 0.78 work share 0.48 own p99 22.5 (max 22.9) | free busy 0.91 | D decoding 17.1 lent used 48.0% (budget 75%) | queue wait  50.2s
+lwg     lend 75% lanes 160: req/s 0.815 TTFT p90   162s ITL p90 78.4 | guard redirects/h      3 | lender busy 0.82 work share 0.50 own p99 22.6 (max 22.9) | free busy 0.91 | D decoding 17.8 lent used 49.5% (budget 75%) | queue wait  43.4s
+ftg10.0 lend 75% lanes 160: req/s 0.859 TTFT p90   119s ITL p90 79.5 | guard redirects/h     19 | lender busy 0.94 work share 0.65 own p99 19.4 (max 21.1) | free busy 0.84 | D decoding 19.1 lent used 56.7% (budget 75%) | queue wait  35.0s
+
+lw     lend 85% lanes 128: req/s 0.649 TTFT p90   158s ITL p90 72.6 | guard redirects/h   2096 | lender busy 0.67 work share 0.34 own p99 12.7 (max 12.9) | free busy 0.92 | D decoding 13.3 lent used 39.1% (budget 85%) | queue wait  45.1s
+lwg     lend 85% lanes 128: req/s 0.659 TTFT p90   154s ITL p90 72.8 | guard redirects/h      0 | lender busy 0.70 work share 0.36 own p99 12.7 (max 12.9) | free busy 0.91 | D decoding 13.6 lent used 39.6% (budget 85%) | queue wait  41.1s
+ftg10.0 lend 85% lanes 128: req/s 0.701 TTFT p90   124s ITL p90 74.0 | guard redirects/h      0 | lender busy 0.94 work share 0.54 own p99 11.9 (max 12.4) | free busy 0.86 | D decoding 14.7 lent used 45.0% (budget 85%) | queue wait  31.5s
+lw     lend 85% lanes 160: req/s 0.650 TTFT p90   250s ITL p90 72.6 | guard redirects/h   2341 | lender busy 0.74 work share 0.38 own p99 12.7 (max 12.9) | free busy 0.91 | D decoding 13.2 lent used 38.1% (budget 85%) | queue wait  92.4s
+lwg     lend 85% lanes 160: req/s 0.668 TTFT p90   241s ITL p90 73.1 | guard redirects/h      0 | lender busy 0.79 work share 0.40 own p99 12.8 (max 12.9) | free busy 0.91 | D decoding 13.6 lent used 38.8% (budget 85%) | queue wait  86.0s
+ftg10.0 lend 85% lanes 160: req/s 0.702 TTFT p90   189s ITL p90 75.2 | guard redirects/h      0 | lender busy 0.95 work share 0.52 own p99 11.8 (max 12.4) | free busy 0.87 | D decoding 14.7 lent used 44.3% (budget 85%) | queue wait  74.9s
+
+</pre>
+<p>读法：借出 75%、128 条通道时，LEASH 的借出方忙碌率 0.87、承担 67% 的 prefill 计算，最强基线分别是 0.73 和 45%；独立 P 忙碌率从 0.91 降到 0.84；D 同时解码从 16.4 增到 17.2 个，实际用上的借出页从 46.7% 增到 52.0%。不在路由时查账的基线每小时触发 1,600–2,300 次守卫改投。</p>
+
+<h2>4. 敏感性（5P3D，LEASH vs 按排队时间路由（路由时查账））</h2>
+<table><tr><th class=l>设定</th><th>30%</th><th>40%</th><th>50%</th><th>55%</th><th>60%</th><th>65%</th><th>70%</th><th>75%</th><th>80%</th><th>85%</th><th>90%</th><th>≥95% 峰值时的最大借出</th></tr><tr><td class=l>基准（与主表相同）（θ=10）</td><td class=sig>+1.1%</td><td class=sig>+0.8%</td><td class=sig>+0.8%</td><td>+0.4%</td><td>+1.0%</td><td class=sig>+2.5%</td><td>+3.1%</td><td class=sig>+9.1%</td><td class=sig>+8.6%</td><td class=sig>+11.0%</td><td class=sig>+4.6%</td><td>72.2% → 76.8%</td></tr><tr><td class=l>路由时尾部估计有误差（对数正态 σ=0.5）（θ=10）</td><td>—</td><td>—</td><td class=sig>+1.0%</td><td>—</td><td>+1.4%</td><td class=sig>+3.0%</td><td>+2.8%</td><td class=sig>+9.4%</td><td class=sig>+10.4%</td><td class=sig>+11.1%</td><td>+3.3%</td><td>72.4% → 77.2%</td></tr><tr><td class=l>修好 bundle 浪费（每 10 万 token 借出 1.17%）（θ=10）</td><td>—</td><td>—</td><td>-0.7%</td><td>—</td><td>+0.2%</td><td>+0.8%</td><td>+2.9%</td><td class=sig>+8.7%</td><td class=sig>+8.7%</td><td class=sig>+11.2%</td><td class=sig>+4.2%</td><td>71.1% → 75.6%</td></tr><tr><td class=l>独立 P 按原生速度（快 47%）（θ=10）</td><td>—</td><td>—</td><td>+0.3%</td><td>—</td><td>+0.9%</td><td>+0.7%</td><td>+1.3%</td><td>+0.5%</td><td>+0.4%</td><td>+1.2%</td><td>+1.5%</td><td>81.7% → 82.1%</td></tr><tr><td class=l>SLO：TTFT p90 ≤ 60 s（θ=5）</td><td class=sig>+3.3%</td><td class=sig>+1.5%</td><td>+0.3%</td><td class=sig>-1.4%</td><td class=sig>-4.7%</td><td>-2.2%</td><td class=sig>+5.6%</td><td class=sig>+15.9%</td><td class=sig>+17.8%</td><td class=sig>+12.0%</td><td>-7.9%</td><td>66.7% → 68.1%</td></tr><tr><td class=l>SLO：TTFT p90 ≤ 150 s（θ=10）</td><td class=sig>+0.5%</td><td class=sig>+0.8%</td><td class=sig>+0.5%</td><td>-0.3%</td><td>-0.4%</td><td>+0.5%</td><td>+1.1%</td><td class=sig>+5.7%</td><td class=sig>+7.1%</td><td class=sig>+10.4%</td><td class=sig>+6.2%</td><td>73.0% → 77.3%</td></tr></table>
+<p>绿色单元格表示配对差的 95% 区间不含 0；“—”表示该设定没有扫这一档借出比例。每一行的 θ 都是在该设定下按全部借出比例的平均表现重新选出的全局值。</p>
+
+<h2>5. 模拟器与校准</h2>
+<p><b>原理。</b>离散事件模拟。负载按 AIPerf 的 agentic replay 规则从轨迹生成；P 按"每步 token 预算、FCFS、异步加载先握整段前缀、在途 prefill 预留"模拟 vLLM 调度；显存以每个节点自己池子的块为单位记账；D 按驻留显存与借出预算准入，ITL 随解码批大小线性增长。</p>
+<p><b>映射到实测与代码的关键参数</b>（<code>sim.py</code> 的 <code>Config</code>）：</p>
+<ul>
+<li>P 每步耗时 = 3.1 s + 0.25 ms × 本步 token + 1.1e-9 s × Σ(token × 上下文)；从逐步记录与第 1 级 worker 执行记录拟合，第 1 级约 73% 时间忙，P 实际一次只推进一步。</li>
+<li>长程 KV 每 token 5/256 块（独立 P 因每卡存全部 61 层取 2 倍）；分块工作区每在途 token 1.82 块；准入额度每 token 8,800/8,192 块（来自启动日志的容量计算）；新的异步加载要先扣除所有在途 prefill 的剩余需求（<code>_inflight_prefill_reserved_blocks</code>）。</li>
+<li>加载控制路径 8.4 s + 每 10 万 token 0.32 s；交接 15 s；restore 25 s；借出页每 10 万 token 1.8%（当前 bundle 浪费）；D 驻留每 10 万 token 3.0%；ITL = 51.4 + 1.1 × 批大小 ms（M3 p64 / p128 两点）。</li>
+<li>负载：每个请求的可复用前缀 = 与同一轨迹此前所有请求的块哈希最长公共前缀；subagent 链首请求按 AIPerf 的缓存打散不复用；思考时间按轨迹记录原样回放。</li>
+</ul>
+<p><b>校准</b>：1P1D、不启用账本、惰性回收，按 AIPerf 协议（不预热、测 1,800 s、收尾 600 s），16 个种子，对比修复泄漏后的 M3 p64 实测：</p>
+<pre>metric               measured   sim mean    sim min    sim max
+req_s                    0.18      0.196      0.169      0.236
+out_tok_s               207.7    195.147    158.643    240.214
+ttft_mean               161.4    119.925     67.430    214.588
+ttft_p90                270.4    216.464    125.283    422.370
+itl_mean                 63.0     66.147     63.398     69.126
+prompt_mean             99937 106352.265  97076.669 126924.873
+out_mean                 1154   1001.163    752.929   1238.928
+computed_share          0.077      0.061      0.043      0.085
+seg_queue               120.0     77.259     29.551    170.406
+seg_load_wait            31.5     20.619     16.184     25.441
+L0.n_run                  1.5      1.656      1.453      1.860
+L0.n_wait                17.4     16.917      9.534     31.240
+L0.own_mean              48.7     34.794     32.378     38.034
+L0.own_p90               69.5     51.088     46.314     58.654
+L0.lent                  30.5     34.065     26.646     43.977
+L0.staged                14.9      9.130      7.485     11.324
+L0.handoff                7.7      7.223      5.308      9.381
+D0.active                11.2     11.281      8.432     14.377
+seg_compute                        9.229      7.666     10.827
+seg_d_wait                         0.247      0.000      1.886
+seg_handoff                       15.066     15.063     15.069
+L0.busy                            0.919      0.860      0.957
+L0.work_tok_s                   1152.608    951.441   1296.074
+L0.ws                             14.682     12.277     16.525
+L0.run_lr                          3.759      3.308      4.278
+L0.own_max                        69.734     61.772     82.558
+L0.n_load                          1.423      1.139      1.827
+local_hit_share                    0.000      0.000      0.000
+</pre>
+<div class="warn"><b>校准偏差。</b>吞吐、ITL、P 运行数与排队长度、借出与交接占用、D 并发基本吻合；TTFT 偏低约 25%（均值 120 vs 161 s），握块但不运行偏低（9 vs 15%），自身需求均值偏低（35 vs 49%）。主要原因是模拟中每个请求需要计算的 token 少约 20%（6.1% vs 7.7%），以及工作区的惰性回收只近似实现。结论依赖的是策略之间的相对差异，绝对数值不应直接引用。</div>
+
+<h2>6. 局限与下一步</h2>
+<ul>
+<li><b>所有结论来自模拟。</b>独立 P（TP8）的步长、跨节点寄存的完成延迟、P2→P1 冷页寄存都是假设；"独立 P 按原生速度"一项已显示结论对这一假设敏感，真机上需先测 TP8 独立 P 的步长。</li>
+<li><b>账本假设分块算完即回收已实现。</b>在惰性回收下工作区随运行请求数变化，包络无法写成确定上界。</li>
+<li><b>负载只覆盖 AgentX。</b>普通对话或跨会话共享短前缀的负载中，显存强度分布更平，预期收益更小。</li>
+<li><b>下一步。</b>①在 5P3D 真机上实现"路由时查账 + 全局阈值"（代理侧改动 + 借出方准入检查），取借出 70% 与 80% 两点，对照最强负载基线；②测独立 P 步长与寄存延迟，回填模拟器后复核边界条件。</li>
+</ul>
+
+<h2>7. 复现</h2>
+<pre>cd pd_dsv4_run/leash_sim
+python workload.py                      # 解析轨迹 → workload_cache.json.gz
+python validate.py --seeds 16 --set warmup_s=0 measure_s=1800 grace_s=600
+python sweep.py --topology 5p3d --tag _fine --seeds 16 --policies lw rr at ft:2 ft:5 ft:10 \
+    --lends 0.3 0.4 0.5 0.55 0.6 0.65 0.7 0.75 0.8 --lanes 48 64 80 96 104 112 120 128 136 144 152 160 176 192
+#  同样的命令再跑 --tag _fine_ext（--lends 0.85 0.9）、_fine_lwg（--policies lwg）、_fine_ftg（--policies ftg:2 ftg:5 ftg:10 ftg:20）；
+#  2P1D 用 --lanes 16 20 24 28 32 36 40 44 48 56 64 72 80；敏感性用 --tag _sens_noise --set tail_noise=0.5 等
+gzip results/sweep_*.jsonl
+python bootstrap.py results/sweep_5p3d_fine*.jsonl.gz --boot 300 --json results/boot_5p3d.json
+python render_report.py</pre>
+</body></html>

@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>一个 store 命中请求在 P 上的 31 秒：从被接纳到开始计算</title>
+<style>
+body{font:14.5px/1.7 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1100px;margin:28px auto;padding:0 22px;color:#1f2328}
+h1{font-size:23px;margin-bottom:4px} h2{font-size:18.5px;border-bottom:1px solid #d0d7de;padding-bottom:5px;margin-top:42px}
+h3{font-size:15.5px;margin-top:24px}
+.sub{color:#57606a;font-size:13px}
+.tldr{background:#f0f7ff;border-left:4px solid #0969da;padding:10px 16px;margin:16px 0}
+.warn{background:#fff8e6;border-left:4px solid #d4a72c;padding:10px 16px;margin:16px 0}
+.ok{background:#effaf1;border-left:4px solid #2da44e;padding:10px 16px;margin:16px 0}
+table{border-collapse:collapse;margin:10px 0;font-size:13.5px}
+th,td{border:1px solid #d0d7de;padding:5px 10px;text-align:right;vertical-align:top}
+th{background:#f6f8fa} td.l,th.l{text-align:left}
+code{background:#f6f8fa;padding:1px 5px;border-radius:3px;font-size:12.5px}
+svg text{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+.fig{border:1px solid #eaeef2;border-radius:6px;padding:12px;margin:14px 0;background:#fff}
+.cap{color:#57606a;font-size:12.5px;margin-top:6px}
+.eq{background:#f6f8fa;padding:8px 14px;border-radius:6px;font-family:ui-monospace,Menlo,monospace;font-size:13.5px;margin:8px 0}
+.legend span{display:inline-block;margin-right:14px;font-size:12px} .legend i{display:inline-block;width:11px;height:11px;margin-right:4px;vertical-align:-1px;border-radius:2px}
+</style>
+</head>
+<body>
+
+<h1>一个 store 命中请求在 P 上的 31 秒：从被接纳到开始计算</h1>
+<div class="sub">数据：甲对 2026-10-31 21:41 诊断重跑（修复树 <code>headrb1_fix</code>，M3 unified KV，AgentX p64），30 分钟发送窗口内 277 个 store 命中请求逐个打点；对照：丙对普查运行（同一棵树、同配置）的每秒状态计数</div>
+
+<div class="tldr">
+<b>一句话</b>：一个前缀命中外部缓存（store）的请求，从 P 决定接纳它，到它真正开始计算尾部，平均要 31.5 秒。其中真正从 store 读数据只有 0.34 秒（约 1%）；约 18% 是“等下一个模型步”造成的固定延迟；约 73% 是数据读完以后在 P 的调度器里排队：先等调度循环来认领，再等分到尾部要用的显存块。
+<br><br>
+<b>为什么说“缓冲区需要约 4.8 个请求”</b>：store 命中请求平均每 6.5 秒来一个（0.154 个/秒），每个都要在“已接纳、还不能算”的状态里待 31.5 秒，所以任一时刻平均有 0.154 × 31.5 ≈ 4.8 个请求处在这个状态（Little 定律）。另一次运行的每秒计数实测是 4.6 个。这不是谁设定的参数，而是由“到达速率 × 停留时间”自动决定的；想让这个数变小、少占显存，只能缩短这 31 秒。
+</div>
+
+<!-- ============================================================ -->
+<h2>1. 背景：P 上的请求为什么要“先握块、后计算”</h2>
+<p>prefill 实例收到一个请求后，先查本地 GPU 前缀缓存，再查外部缓存（store）。如果前缀在 store 里，就要把这段 KV 从 store 搬进 GPU 显存，然后只计算前缀之后的“尾部”。为了让搬运和其它请求的计算重叠，调度器在<b>搬运开始前</b>就为整段前缀分配好显存块，请求进入“等外部 KV”状态。这段时间里请求握着整段前缀的块（约 10 万 token，占 P 池约 2.5%），却不参与计算。搬完以后请求回到等待队列，下一次被调度时再为尾部申请块并计算。</p>
+<p>P 的执行是一步一步的：每一步调度一批 token（上限 8192），送进模型前向。在 PP2×TP4 下，P 的两个流水线阶段分在两台机器上，负载下相邻两步大约间隔 1.4–4.8 秒（diag3 稳态平均约 4.8 秒）。很多控制动作只在“某一步的某个时刻”才会发生，这是后面大部分等待的来源。</p>
+
+<!-- ============================================================ -->
+<h2>2. 31 秒拆成 7 段</h2>
+<div class="fig">
+<svg id="gantt" viewBox="0 0 1000 250" width="100%"></svg>
+<div class="legend"><span><i style="background:#f28e2b"></i>等模型步边界</span><span><i style="background:#bab0ac"></i>排队与汇总</span><span><i style="background:#59a14f"></i>真正读数据</span><span><i style="background:#e15759"></i>在调度器里等</span><span><i style="background:#4e79a7"></i>计算尾部</span></div>
+<div class="cap">图 1 · 一个 store 命中请求在 P 上的平均时间线（单位秒，均值）。a–g 加起来 31.5 秒，是“握块但不运行”的时长；h 是计算尾部（平均只需算 5.5K token）。</div>
+</div>
+
+<table>
+<tr><th class="l">段</th><th class="l">发生了什么</th><th>均值 s</th><th>p50</th><th>p90</th><th class="l">为什么这么久</th></tr>
+<tr><td class="l">a 接纳 → 下发</td><td class="l">调度器接纳加载；加载请求随这一步的调度结果发到 worker，worker 在执行这一步时的 <code>get_finished()</code> 里才把它放进接收队列</td><td>2.13</td><td>1.87</td><td>4.14</td><td class="l">要等 worker 开始执行这一步；第二个流水线阶段要等第一个阶段算完才开始</td></tr>
+<tr><td class="l">b 接收线程排队</td><td class="l">每个 worker 只有 1 个接收线程，按顺序处理加载请求</td><td>0.88</td><td>0.65</td><td>2.23</td><td class="l">前面还有别的请求在读；8 个 worker 取最慢的那个</td></tr>
+<tr><td class="l"><b>c 真正读取</b></td><td class="l">按 key 批量从 store 经 RDMA 读进 GPU（每个 worker 约 2.45 万个 key、295 MB）</td><td><b>0.34</b></td><td>0.32</td><td>0.59</td><td class="l">其中 <code>batch_get</code> 0.23 秒；这是唯一“干活”的一段</td></tr>
+<tr><td class="l">d 读完 → worker 回报</td><td class="l">接收线程读完只打一个完成标记；要等这个 worker 下一次调用 <code>get_finished()</code>（下一个模型步）才被收走</td><td>3.60</td><td>3.80</td><td>5.64</td><td class="l">平均要等约大半个步间隔</td></tr>
+<tr><td class="l">e 回报 → 调度器得知</td><td class="l">8 个 worker（两个流水线阶段）各自回报，全部到齐后，调度器在处理这一步的结果时才把请求记为“加载完成”</td><td>1.50</td><td>2.30</td><td>3.67</td><td class="l">跨 worker、跨阶段汇总，同样跟着步走</td></tr>
+<tr><td class="l">f 得知 → 状态提升</td><td class="l">“加载完成”的请求仍在等待队列里，只有调度循环在某一步<b>走到它</b>时才会被提升为可调度</td><td>8.82</td><td>1.35</td><td>29.0</td><td class="l">循环在预算用完或某个请求分配失败时会提前结束，排在后面的请求就要多等几步；长尾很重</td></tr>
+<tr><td class="l">g 提升 → 开始计算</td><td class="l">提升后还要为尾部和本分块的窗口/状态槽申请显存块，并分到这一步的 token 预算</td><td>14.25</td><td>3.30</td><td>53.0</td><td class="l">P 显存紧、预算被别的请求占满时，一等就是好几步</td></tr>
+<tr><td class="l"><b>a–g 合计</b></td><td class="l"><b>握块但不运行</b></td><td><b>31.5</b></td><td></td><td></td><td></td></tr>
+<tr><td class="l">h 计算尾部</td><td class="l">尾部平均 5.5K token，通常一两步算完</td><td>2.79</td><td>0.00</td><td>7.61</td><td></td></tr>
+</table>
+<div class="cap">p50 和 p90 是逐段分别统计的，不能相加；均值可以相加。完整的 a–h 合计：均值 35.6 秒、p50 23.7 秒、p90 87.4 秒。</div>
+
+<div class="fig">
+<svg id="share" viewBox="0 0 1000 120" width="100%"></svg>
+<div class="cap">图 2 · 31.5 秒按原因归类：读数据只占约 1%。</div>
+</div>
+
+<!-- ============================================================ -->
+<h2>3. 为什么“跟着模型步走”会产生这么多等待</h2>
+<p>加载的发起、完成的收集、完成信号的汇总、状态的提升、尾部的准入，都挂在模型步的固定时点上（worker 执行某一步时，或调度器开始、结束某一步时）。即使数据 0.34 秒就读完了，后面的每一跳也都要等到下一个对应的时点才能推进。步间隔越长（P 越忙、上下文越长），这些等待越长。</p>
+<div class="fig">
+<svg id="steps" viewBox="0 0 1000 340" width="100%"></svg>
+<div class="cap">图 3 · 示意：P 的模型步（每步约 4.8 秒）与一个 store 命中请求的各事件。橙色箭头是“等到下一个时点”的跳跃；绿色那一小段是真正的读取。数值取均值，位置为示意。</div>
+</div>
+
+<!-- ============================================================ -->
+<h2>4. “缓冲区约 4.8 个请求”是怎么来的：Little 定律</h2>
+<p>Little 定律是排队论里的一个恒等式：在稳态下，系统里的平均“件数” = 平均到达速率 × 每件的平均停留时间（L = λ × W）。它不依赖任何分布假设，就像“水管里的水量 = 流量 × 水流过管子要的时间”。</p>
+<div class="eq">λ（store 命中请求的到达速率） = 277 个 ÷ 1800 秒 ≈ 0.154 个/秒（平均每 6.5 秒一个）
+<br>W（每个请求“握块但不运行”的时长） = a–g ≈ 31.5 秒
+<br>L（任一时刻处在这个状态的平均请求数） = 0.154 × 31.5 ≈ 4.85 个</div>
+<div class="fig">
+<svg id="little" viewBox="0 0 1000 300" width="100%"></svg>
+<div class="cap">图 4 · 示意：请求每 6.5 秒到一个，每个都要在“已接纳、还不能算”的状态里待 31.5 秒（每条横条一个请求）。竖线随便切在哪个时刻，都会穿过约 4–5 条横条，这就是 L ≈ 4.8。</div>
+</div>
+
+<h3>4.1 和实测对照</h3>
+<p>丙对的普查运行（同一棵树、同一配置）每 5 秒统计一次 P 上各状态的请求数，可以按状态分段核对：</p>
+<div class="fig">
+<svg id="check" viewBox="0 0 1000 220" width="100%"></svg>
+<div class="cap">图 5 · 按 Little 定律预测（λ × 该段时长）与实测平均请求数对比。“加载中”对应 a–e（调度器还不知道加载已完成），“已加载未提升”对应 f，“已加载待调度”对应 g。</div>
+</div>
+<table>
+<tr><th class="l">状态</th><th class="l">对应段</th><th>停留时长 s</th><th>预测请求数 = 0.154 × 时长</th><th>实测平均请求数</th></tr>
+<tr><td class="l">加载中</td><td class="l">a + b + c + d + e</td><td>8.45</td><td>1.30</td><td>1.9</td></tr>
+<tr><td class="l">已加载未提升</td><td class="l">f</td><td>8.82</td><td>1.36</td><td>0.9</td></tr>
+<tr><td class="l">已加载待调度</td><td class="l">g</td><td>14.25</td><td>2.19</td><td>1.8</td></tr>
+<tr><td class="l"><b>合计</b></td><td class="l"><b>a–g</b></td><td><b>31.5</b></td><td><b>4.85</b></td><td><b>4.6</b></td></tr>
+</table>
+<div class="warn">两组数据来自两次不同的运行（甲对的诊断重跑与丙对的普查运行），只是配置相同，所以只能看量级是否吻合：合计 4.85 对 4.6 很接近，分段各有出入（例如普查运行里“加载中”多一些、“已加载未提升”少一些）。另外普查把“已加载未提升”和“已加载待调度”分得很细，而诊断打点的边界是“调度器提升”和“首次分到计算”，两者的切分点不完全一致。</div>
+
+<!-- ============================================================ -->
+<h2>5. 这对“限制握块请求数 n”的方案意味着什么</h2>
+<p>要让 P 一直有活干，必须在任一时刻有足够多的请求“在路上”。和网络里“窗口大小 = 带宽 × 往返时间”是同一个道理：消耗速率乘以准备时延，就是最小的在途数量。现在准备时延是 31.5 秒，所以至少要有约 4.8 个请求同时处在准备状态；如果硬性限到 2 个（大约刚好凑满一步 8192 token），每秒能准备好的请求就只剩约 2 ÷ 31.5 ≈ 0.06 个，不到现在需要的 0.154 个的一半，P 会更多地空转。</p>
+<div class="fig">
+<svg id="whatif" viewBox="0 0 1000 300" width="100%"></svg>
+<div class="cap">图 6 · 在到达速率不变（0.154 个/秒）的前提下，“握块但不运行”的平均请求数与显存占用随准备时延 W 的变化。每个请求按约 2.5% 的 P 池计（普查实测：加载中的请求平均每个约 2.6%）。</div>
+</div>
+<div class="ok"><b>结论</b>：先缩短 W，限制 n 才有意义。W 里只有 0.34 秒是读数据，其余都可以从控制路径上省掉：加载请求一到就下发、读完立即回报（不等下一个模型步）；调度器收到“加载完成”时立刻提升，而不是等循环走到；准入加载时就把尾部要用的块一起预留，提升后不必再排队。如果 W 能压到约 5 秒，需要的在途请求就只剩约 0.8 个，那时按“刚好覆盖下一两步”来限制 n，既不会让 P 空转，又能省下约 10 个百分点的显存。</div>
+
+<h2>6. 口径与来源</h2>
+<ul>
+<li>分段打点：甲对 <code>runs3m/diag2_m3_p64_1031_2141/</code>，诊断 hook <code>diag3m/hooks2/sitecustomize.py</code> 在 P 的调度器与 8 个 worker 的加载线程上逐请求记录时间戳，拆分脚本 <code>diag3m/timeline_diag.py</code>；结果最初记录在 <code>EXPLAIN_store_keys.html</code> §6。</li>
+<li>每秒状态计数：丙对 <code>runs3m/census_m3_p64_1101/diag/census_*.jsonl</code>（普查 hook，修复泄漏之前的那次运行）。</li>
+<li>代码位置：加载在 MooncakeStore worker 的 <code>get_finished()</code> 里才交给接收线程（<code>start_load_kv()</code> 是空操作）；完成标记由接收线程写入，下一次 <code>get_finished()</code> 才被收走；调度器在 <code>_update_from_kv_xfer_finished()</code> 里记下“加载完成”，在 <code>schedule()</code> 的等待队列循环走到请求时才调用 <code>_try_promote_blocked_waiting_request()</code> 提升；之后经 <code>allocate_slots()</code> 申请尾部的块。</li>
+<li>步间隔：diag3 稳态窗口 862 秒共 179 步，平均约 4.8 秒。</li>
+</ul>
+
+<script>
+const NS='http://www.w3.org/2000/svg';
+function el(svg,name,attrs,text){const e=document.createElementNS(NS,name);for(const k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;svg.appendChild(e);return e;}
+function S(id){return document.getElementById(id);}
+function marker(svg,id,color){const d=el(svg,'defs',{});const m=document.createElementNS(NS,'marker');[['id',id],['viewBox','0 0 10 10'],['refX','9'],['refY','5'],['markerWidth','7'],['markerHeight','7'],['orient','auto']].forEach(a=>m.setAttribute(a[0],a[1]));const p=document.createElementNS(NS,'path');p.setAttribute('d','M0,0 L10,5 L0,10 z');p.setAttribute('fill',color);m.appendChild(p);d.appendChild(m);}
+
+const SEG=[['a',2.13,'#f28e2b','下发'],['b',0.88,'#bab0ac','排队'],['c',0.34,'#59a14f','读'],['d',3.60,'#f28e2b','回报'],['e',1.50,'#bab0ac','汇总'],['f',8.82,'#e15759','等调度循环认领'],['g',14.25,'#e15759','等尾部的块和预算'],['h',2.79,'#4e79a7','计算']];
+
+/* Fig 1 gantt */
+(function(){const svg=S('gantt');const x0=40,sc=24;let t=0;
+  el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'一个 store 命中请求的平均时间线（秒）');
+  SEG.forEach(s=>{const x=x0+t*sc,w=s[1]*sc;el(svg,'rect',{x:x,y:60,width:w,height:40,fill:s[2],stroke:'#fff'});
+    el(svg,'text',{x:x+w/2,y:85,'font-size':13,'font-weight':600,'text-anchor':'middle',fill:'#fff'},w>14?s[0]:'');
+    const ly=s[0]=='b'||s[0]=='c'||s[0]=='e'?130:(s[0]=='a'||s[0]=='d'?118:118);
+    t+=s[1];});
+  t=0;const labels=[];SEG.forEach(s=>{labels.push([x0+(t+s[1]/2)*sc,s]);t+=s[1];});
+  labels.forEach((L,i)=>{const s=L[1];const row=(s[0]=='b'||s[0]=='e')?1:(s[0]=='c'?2:0);const y=124+row*18;
+    el(svg,'line',{x1:L[0],x2:L[0],y1:100,y2:y-12,stroke:'#8c959f'});
+    el(svg,'text',{x:L[0],y:y,'font-size':11.5,'text-anchor':'middle'},s[0]+' '+s[3]+' '+s[1]+'s');});
+  const tot=31.52;el(svg,'line',{x1:x0,x2:x0+tot*sc,y1:48,y2:48,stroke:'#cf222e','stroke-width':1.5});
+  el(svg,'line',{x1:x0,x2:x0,y1:42,y2:54,stroke:'#cf222e'});el(svg,'line',{x1:x0+tot*sc,x2:x0+tot*sc,y1:42,y2:54,stroke:'#cf222e'});
+  el(svg,'text',{x:x0+tot*sc/2,y:42,'font-size':12,'text-anchor':'middle',fill:'#cf222e'},'握块但不运行：31.5 秒（a–g）');
+  for(let s=0;s<=35;s+=5){el(svg,'text',{x:x0+s*sc,y:200,'font-size':11,'text-anchor':'middle',fill:'#57606a'},s+' s');el(svg,'line',{x1:x0+s*sc,x2:x0+s*sc,y1:182,y2:188,stroke:'#8c959f'});}
+  el(svg,'line',{x1:x0,x2:x0+35*sc,y1:185,y2:185,stroke:'#8c959f'});
+  el(svg,'text',{x:x0,y:232,'font-size':12,fill:'#57606a'},'真正读数据（c）只有 0.34 秒，在图上几乎看不见；读完之后还有 28 秒才开始计算。');
+})();
+
+/* Fig 2 share */
+(function(){const svg=S('share');const cats=[['等模型步边界（a+d）',5.73,'#f28e2b'],['排队与汇总（b+e）',2.38,'#bab0ac'],['读数据（c）',0.34,'#59a14f'],['在调度器里等（f+g）',23.07,'#e15759']];
+  const x0=20,x1=980,tot=31.52;let x=x0;
+  el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'31.5 秒的构成');
+  cats.forEach((c,i)=>{const w=(x1-x0)*c[1]/tot;el(svg,'rect',{x:x,y:36,width:w,height:34,fill:c[2]});
+    const pct=Math.round(100*c[1]/tot);if(w>60)el(svg,'text',{x:x+w/2,y:58,'font-size':12,'text-anchor':'middle',fill:'#fff'},pct+'%');
+    el(svg,'rect',{x:20+i*240,y:86,width:11,height:11,fill:c[2]});el(svg,'text',{x:36+i*240,y:96,'font-size':11.5},c[0]+' '+c[1].toFixed(2)+' s'+(w<=60?'（'+pct+'%）':''));x+=w;});
+})();
+
+/* Fig 3 steps */
+(function(){const svg=S('steps');marker(svg,'ao','#f28e2b');marker(svg,'ag','#57606a');const x0=60,sc=24,X=t=>x0+t*sc;
+  el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'P 的模型步与一个请求的事件（示意，横轴秒）');
+  for(let k=0;k<8;k++){const t=k*4.8;el(svg,'rect',{x:X(t),y:40,width:4.8*sc-3,height:26,fill:k%2?'#dde8f5':'#c9daf0'});el(svg,'text',{x:X(t)+4.8*sc/2,y:58,'font-size':11.5,'text-anchor':'middle'},'第 '+(k)+' 步');}
+  el(svg,'text',{x:X(12),y:326,'font-size':11,fill:'#57606a'},'上方每格是 P 的一个模型步（约 4.8 秒）；控制动作只在步内固定时点发生');
+  const ev=[[0,'调度器接纳，分配整段前缀的块',110,'#57606a'],[2.13,'a：worker 执行这一步时才下发到接收队列',134,'#f28e2b'],[3.01,'b：轮到这个请求',158,'#bab0ac'],[3.35,'c：读完（0.34 s），只打完成标记',182,'#59a14f'],[6.95,'d：下一步的 get_finished 才收走',206,'#f28e2b'],[8.45,'e：各 rank 汇总，调度器得知',230,'#bab0ac'],[17.27,'f：调度循环终于走到它，提升',254,'#e15759'],[31.52,'g：分到尾部的块和预算，开始计算',278,'#e15759']];
+  ev.forEach(e=>{el(svg,'line',{x1:X(e[0]),x2:X(e[0]),y1:66,y2:e[2]-10,stroke:e[3],'stroke-dasharray':'3,2'});el(svg,'circle',{cx:X(e[0]),cy:e[2]-6,r:4,fill:e[3]});});
+  ev.forEach(e=>{const right=X(e[0])>720,tx=right?X(e[0])-8:X(e[0])+8,wd=e[1].length*11.2;
+    el(svg,'rect',{x:right?tx-wd:tx-2,y:e[2]-15,width:wd+4,height:17,fill:'#fff'});
+    el(svg,'text',{x:tx,y:e[2]-2,'font-size':11.5,'text-anchor':right?'end':'start',fill:e[3]=='#bab0ac'?'#57606a':e[3]},e[1]);});
+  el(svg,'rect',{x:X(3.01),y:300,width:X(3.35)-X(3.01),height:10,fill:'#59a14f'});el(svg,'text',{x:X(3.6),y:310,'font-size':11,fill:'#59a14f'},'← 唯一真正干活的 0.34 秒');
+})();
+
+/* Fig 4 little */
+(function(){const svg=S('little');const x0=40,sc=6,W=31.5,gap=6.5;
+  el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'每 6.5 秒来一个请求，每个停留 31.5 秒 → 任一时刻约 4.8 个重叠');
+  for(let i=0;i<20;i++){const t0=i*gap-25;const xa=x0+Math.max(0,t0)*sc,xb=x0+Math.min(150,t0+W)*sc;if(xb<=x0||xa>=x0+150*sc)continue;
+    el(svg,'rect',{x:xa,y:40+(i%9)*24,width:xb-xa,height:16,fill:'#e15759',opacity:.75,rx:2});}
+  const tc=78;el(svg,'line',{x1:x0+tc*sc,x2:x0+tc*sc,y1:34,y2:262,stroke:'#0969da','stroke-width':2});
+  el(svg,'text',{x:x0+tc*sc+6,y:276,'font-size':12,fill:'#0969da'},'任取一个时刻：穿过 4–5 条横条');
+  for(let s=0;s<=150;s+=30)el(svg,'text',{x:x0+s*sc,y:292,'font-size':11,'text-anchor':'middle',fill:'#57606a'},s+' s');
+})();
+
+/* Fig 5 check */
+(function(){const svg=S('check');const rows=[['加载中（a–e）',1.30,1.9],['已加载未提升（f）',1.36,0.9],['已加载待调度（g）',2.19,1.8],['合计（a–g）',4.85,4.6]];
+  const x0=200,sc=150;el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'平均请求数：Little 定律预测（浅）vs 普查实测（深）');
+  rows.forEach((r,i)=>{const y=40+i*42;el(svg,'text',{x:x0-8,y:y+22,'font-size':12.5,'text-anchor':'end','font-weight':i==3?600:400},r[0]);
+    el(svg,'rect',{x:x0,y:y+4,width:r[1]*sc,height:15,fill:'#f4a6a6'});el(svg,'text',{x:x0+r[1]*sc+6,y:y+16,'font-size':11.5},'预测 '+r[1].toFixed(2));
+    el(svg,'rect',{x:x0,y:y+21,width:r[2]*sc,height:15,fill:'#cf222e'});el(svg,'text',{x:x0+r[2]*sc+6,y:y+33,'font-size':11.5},'实测 '+r[2].toFixed(1));});
+})();
+
+/* Fig 6 whatif */
+(function(){const svg=S('whatif');const x0=80,x1=900,base=250,top=50,lam=0.154,Wmax=35,Lmax=5.5;
+  const X=w=>x0+(x1-x0)*w/Wmax,Y=l=>base-(base-top)*l/Lmax;
+  el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'准备时延 W 与“握块但不运行”的请求数 L = 0.154 × W');
+  for(let l=0;l<=5;l++){el(svg,'line',{x1:x0,x2:x1,y1:Y(l),y2:Y(l),stroke:'#eaeef2'});el(svg,'text',{x:x0-8,y:Y(l)+4,'font-size':11,'text-anchor':'end',fill:'#57606a'},l+' 个');
+    el(svg,'text',{x:x1+8,y:Y(l)+4,'font-size':11,fill:'#57606a'},'≈'+(l*2.5).toFixed(0)+'% 池');}
+  for(let w=0;w<=35;w+=5)el(svg,'text',{x:X(w),y:base+18,'font-size':11,'text-anchor':'middle',fill:'#57606a'},w+' s');
+  el(svg,'line',{x1:X(0),y1:Y(0),x2:X(Wmax),y2:Y(lam*Wmax),stroke:'#e15759','stroke-width':2.5});
+  [[31.5,'现在：31.5 s → 4.85 个（约 12% 池）'],[10,'10 s → 1.5 个'],[5,'5 s → 0.8 个（约 2% 池）']].forEach(p=>{const x=X(p[0]),y=Y(lam*p[0]);el(svg,'circle',{cx:x,cy:y,r:5,fill:'#cf222e'});
+    el(svg,'text',{x:p[0]>20?x-8:x+10,y:p[0]==10?y+18:(p[0]==5?y+22:y-10),'font-size':12,'text-anchor':p[0]>20?'end':'start'},p[1]);});
+  el(svg,'line',{x1:X(0),x2:X(Wmax),y1:Y(2),y2:Y(2),stroke:'#0969da','stroke-dasharray':'5,3'});
+  el(svg,'text',{x:X(1),y:Y(2)-6,'font-size':11.5,fill:'#0969da'},'若硬限 n = 2：W 必须 ≤ 13 秒，否则供不上');
+})();
+</script>
+</body>
+</html>

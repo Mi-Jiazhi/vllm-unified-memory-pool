@@ -1,0 +1,639 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3P2D GLM-5.1 LEASH 第一组真机实验报告（x75_p64_lwg）</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --surface: #f6f8fa;
+    --border: #d0d7de;
+    --border-soft: #eaeef2;
+    --fg: #1f2328;
+    --muted: #57606a;
+    --orange: #e8710a;
+    --blue: #1f77b4;
+    --purple: #8250df;
+    --green: #1a7f37;
+    --red: #cf222e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 14.5px/1.65 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  }
+  .wrap {
+    max-width: 1120px;
+    margin: 28px auto 56px;
+    padding: 0 24px;
+  }
+  h1 { font-size: 23px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+  h2 {
+    font-size: 17px;
+    margin: 34px 0 12px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+  }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px;
+    margin: 16px 0 22px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--border-soft);
+    border-radius: 8px;
+    padding: 12px 15px;
+  }
+  .kpi .lbl { font-size: 12px; color: var(--muted); display: block; }
+  .kpi .val { font-size: 21px; font-weight: 600; margin: 2px 0; display: block; }
+  .kpi .subv { font-size: 12px; color: var(--muted); }
+  .kpi.ok .val { color: var(--green); }
+  .card {
+    border: 1px solid var(--border-soft);
+    border-radius: 8px;
+    padding: 16px 18px 14px;
+    margin: 16px 0;
+    background: #fff;
+  }
+  .card-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    margin-bottom: 8px;
+  }
+  .card-title { font-size: 15px; font-weight: 600; margin: 0; }
+  .card-sub { font-size: 12.5px; color: var(--muted); margin: 2px 0 0; }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .leg-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: #fff;
+    color: var(--fg);
+    cursor: pointer;
+    user-select: none;
+  }
+  .leg-btn[aria-pressed="false"] { opacity: 0.42; }
+  .sw {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+  .chart-box { position: relative; width: 100%; }
+  svg.chart { display: block; width: 100%; height: auto; overflow: visible; }
+  .tip {
+    position: absolute;
+    pointer-events: none;
+    background: rgba(31, 35, 40, 0.94);
+    color: #fff;
+    font-size: 12px;
+    line-height: 1.5;
+    padding: 7px 10px;
+    border-radius: 6px;
+    white-space: nowrap;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.16);
+    z-index: 10;
+  }
+  .tip[hidden] { display: none; }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+    gap: 16px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    margin-top: 8px;
+  }
+  th, td {
+    border: 1px solid var(--border);
+    padding: 6px 10px;
+    text-align: right;
+  }
+  th { background: var(--surface); font-weight: 600; }
+  th.l, td.l { text-align: left; }
+  .callout {
+    background: #f0f7ff;
+    border-left: 4px solid var(--blue);
+    padding: 10px 16px;
+    border-radius: 0 6px 6px 0;
+    margin: 14px 0;
+    font-size: 13.5px;
+  }
+  code {
+    background: var(--surface);
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 12.5px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>3P2D GLM-5.1 LEASH 第一组真机数据可视化（<code>x75_p64_lwg</code>）</h1>
+  <div class="sub">
+    拓扑：40 卡 H20-3e <code>3P2D</code>（2 组 Unified Lender Pair <code>g1/g2</code> + 1 组独立 Free P <code>h1</code>，0-token OOB RDMA 导入）·
+    模型：<code>GLM-5.1-FP8</code>（MTP=1, ISL ~149K, <code>r=0.12</code>）·
+    策略：<code>lwg</code>（借出硬预算 <code>x=75%</code>, 本地预留上限 <code>21.1%</code>, <code>P64</code>）·
+    产物：<code>runs12n/leash_3p2d_v3_20261205/x75_p64_lwg</code>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi">
+      <span class="lbl">稳态生成吞吐 [300, 600) s</span>
+      <span class="val">396.1 tok/s</span>
+      <span class="subv">全窗 364.0 tok/s · 177 请求 · 0 错误</span>
+    </div>
+    <div class="kpi">
+      <span class="lbl">稳态 TTFT p50 / p90</span>
+      <span class="val">7.57 / 73.3 s</span>
+      <span class="subv">全窗 11.28 / 374.18 s</span>
+    </div>
+    <div class="kpi">
+      <span class="lbl">25ms ∧ 15s Goodput（稳态）</span>
+      <span class="val">266.1 tok/s</span>
+      <span class="subv">达标率 81.9% · ITL p50 15.0 ms / p90 17.2 ms</span>
+    </div>
+    <div class="kpi ok">
+      <span class="lbl">LEASH 硬账本不变量</span>
+      <span class="val">0 violations</span>
+      <span class="subv">L_max 72.4% / 75.0% · R_max 21.0% / 21.1% · accept_len 1.86</span>
+    </div>
+  </div>
+
+  <div class="callout">
+    <b>核心结论：</b>在 40 卡 <code>3P2D</code> 真机上，LEASH 原子双池账本与 0-token OOB RDMA 导入已实现 <b>0 错误、0 抢占、0 账本违约</b>（<code>L_max = 72.4% ≤ 75.0%</code>，<code>R_max = 21.0% ≤ 21.1%</code>），且 MTP 接受长度稳定在 <code>1.86</code>。同时，<code>lwg</code> 基线在 <code>x = 75%</code> 下暴露出清晰的本地预算瓶颈：8 个借出 DP 秩的最忙本地预留 <code>R_max</code> 全程紧贴 <code>20.9%–21.0%</code> 天花板，导致 <code>47</code> 条被挤出至独立 P 的 <code>ledger cap spill</code> 请求 TTFT 飙升至 <code>p50 = 309.8 s / p90 = 709.8 s</code>（对比直连借出 P 的 <code>p50 = 8.6 s</code>）。
+  </div>
+
+  <h2>1. 借出方硬账本水位时序（<code>L_committed</code> 与 <code>R_local</code> vs. 硬上限）</h2>
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <p class="card-title">8 个借出 DP 秩（g1/g2）账本占用率 [0, 600] s</p>
+        <p class="card-sub">纵轴为占单秩 KV 总池 <code>C ≈ 53,877</code> 块的百分比；虚线为 <code>75.0%</code> 借出上限与 <code>21.1%</code> 本地预留上限（支持点击图例开关与悬停读数）</p>
+      </div>
+      <div class="legend" id="ledger-legend"></div>
+    </div>
+    <div class="chart-box">
+      <svg id="svg-ledger" class="chart" viewBox="0 0 1040 310"></svg>
+      <div id="tip-ledger" class="tip" hidden></div>
+    </div>
+  </div>
+
+  <h2>2. 解码吞吐与并发时序（[0, 600] s）</h2>
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <p class="card-title">2×TP4 解码聚合生成吞吐（<code>tok/s</code>）与在途解码并发（<code>D_run</code>）</p>
+        <p class="card-sub">实线为聚合输出吞吐（左轴），虚线为实时解码请求数 <code>D_run</code>（右轴）；竖虚线标记 300 s 稳态窗起点</p>
+      </div>
+      <div class="legend">
+        <span class="leg-btn" style="cursor:default"><span class="sw" style="background:var(--orange)"></span>聚合吞吐 (tok/s)</span>
+        <span class="leg-btn" style="cursor:default"><span class="sw" style="background:var(--blue)"></span>解码并发 D_run</span>
+      </div>
+    </div>
+    <div class="chart-box">
+      <svg id="svg-gen" class="chart" viewBox="0 0 1040 270"></svg>
+      <div id="tip-gen" class="tip" hidden></div>
+    </div>
+  </div>
+
+  <h2>3. 路由去向延迟拆解 &amp; Step 0 模拟器 3P2D 参考前沿</h2>
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <p class="card-title">按路由路径拆分的请求数与 TTFT（真机 x75_p64_lwg）</p>
+          <p class="card-sub">Profiling 窗口内 177 条完成请求；条长代表请求数，右侧标注 TTFT p50 / p90</p>
+        </div>
+      </div>
+      <div class="chart-box">
+        <svg id="svg-route" class="chart" viewBox="0 0 500 245"></svg>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <p class="card-title">Step 0 模拟器 3P2D 前沿（16 种子，95% 区间）</p>
+          <p class="card-sub"><code>lwg</code> vs. <code>LEASH (θ=20)</code>；75% 处模拟预期吞吐 +6.0%、80% 处 +9.8%</p>
+        </div>
+      </div>
+      <div class="chart-box">
+        <svg id="svg-sim" class="chart" viewBox="0 0 500 245"></svg>
+        <div id="tip-sim" class="tip" hidden></div>
+      </div>
+    </div>
+  </div>
+
+  <h2>4. 全窗与稳态核心指标明细表</h2>
+  <table>
+    <thead>
+      <tr>
+        <th class="l">窗口口径</th>
+        <th>完成请求 (错)</th>
+        <th>服务端生成 (tok/s)</th>
+        <th>TTFT p50 / p90 / p95 (s)</th>
+        <th>ITL p50 / p90 (ms)</th>
+        <th>20ms∧10s Goodput</th>
+        <th>25ms∧15s Goodput</th>
+        <th>accept_len</th>
+        <th>D_kv 均 / 最忙</th>
+        <th>账本违约</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td class="l"><b>全窗口 [0, 600) s</b></td>
+        <td>177 (0)</td>
+        <td>364.0</td>
+        <td>11.28 / 374.18 / 577.49</td>
+        <td>15.10 / 18.09</td>
+        <td>166.3 tok/s (43.5%)</td>
+        <td>218.8 tok/s (56.5%)</td>
+        <td>1.861</td>
+        <td>13.0% / 39.1%</td>
+        <td><b>0</b></td>
+      </tr>
+      <tr>
+        <td class="l"><b>稳态窗口 [300, 600) s</b></td>
+        <td>72 (0)</td>
+        <td>396.1</td>
+        <td>7.57 / 73.33 / 140.34</td>
+        <td>14.99 / 17.22</td>
+        <td>207.6 tok/s (66.7%)</td>
+        <td>266.1 tok/s (81.9%)</td>
+        <td>1.860</td>
+        <td>14.6% / 39.1%</td>
+        <td><b>0</b></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<script>
+(() => {
+  const NS = "http://www.w3.org/2000/svg";
+  const el = (tag, attrs = {}, parent = null) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+    if (parent) parent.appendChild(n);
+    return n;
+  };
+
+  const PTS = [
+    {t:1.0,gen:0.8,d_run:1,l_mean:5.2,l_max:14.7,r_mean:7.4,r_max:20.9},
+    {t:11.2,gen:18.9,d_run:1,l_mean:12.7,l_max:26.2,r_mean:13.9,r_max:20.9},
+    {t:21.5,gen:129.9,d_run:1,l_mean:11.1,l_max:14.7,r_mean:13.9,r_max:20.9},
+    {t:31.7,gen:37.4,d_run:0,l_mean:11.3,l_max:14.7,r_mean:16.1,r_max:20.9},
+    {t:41.9,gen:35.6,d_run:3,l_mean:14.8,l_max:24.5,r_mean:15.8,r_max:20.9},
+    {t:52.1,gen:334.3,d_run:6,l_mean:14.8,l_max:24.5,r_mean:11.4,r_max:20.9},
+    {t:62.3,gen:320.2,d_run:3,l_mean:13.3,l_max:34.5,r_mean:11.4,r_max:20.9},
+    {t:72.5,gen:203.8,d_run:1,l_mean:14.8,l_max:34.5,r_mean:12.8,r_max:20.9},
+    {t:82.8,gen:84.7,d_run:2,l_mean:12.9,l_max:19.7,r_mean:14.6,r_max:20.9},
+    {t:93.0,gen:116.7,d_run:2,l_mean:14.1,l_max:30.2,r_mean:12.9,r_max:20.9},
+    {t:103.2,gen:47.5,d_run:0,l_mean:14.6,l_max:34.5,r_mean:12.7,r_max:20.9},
+    {t:113.8,gen:245.5,d_run:4,l_mean:13.4,l_max:25.6,r_mean:9.0,r_max:20.9},
+    {t:124.0,gen:304.2,d_run:4,l_mean:15.1,l_max:26.5,r_mean:11.5,r_max:20.9},
+    {t:134.2,gen:209.2,d_run:7,l_mean:21.0,l_max:45.0,r_mean:6.0,r_max:20.9},
+    {t:144.4,gen:575.2,d_run:12,l_mean:25.4,l_max:46.4,r_mean:3.5,r_max:17.1},
+    {t:154.6,gen:684.1,d_run:10,l_mean:20.8,l_max:36.7,r_mean:5.9,r_max:17.1},
+    {t:164.8,gen:626.0,d_run:13,l_mean:24.5,l_max:36.7,r_mean:2.1,r_max:17.1},
+    {t:175.0,gen:702.5,d_run:10,l_mean:18.6,l_max:36.7,r_mean:2.1,r_max:17.1},
+    {t:185.2,gen:536.1,d_run:8,l_mean:15.0,l_max:38.4,r_mean:2.1,r_max:17.1},
+    {t:195.5,gen:488.3,d_run:7,l_mean:20.3,l_max:36.3,r_mean:11.4,r_max:20.7},
+    {t:205.7,gen:560.6,d_run:10,l_mean:20.3,l_max:36.3,r_mean:4.3,r_max:17.5},
+    {t:215.9,gen:594.3,d_run:8,l_mean:18.9,l_max:37.2,r_mean:6.6,r_max:18.0},
+    {t:226.1,gen:478.1,d_run:6,l_mean:17.6,l_max:30.0,r_mean:6.6,r_max:18.3},
+    {t:236.3,gen:353.8,d_run:4,l_mean:17.9,l_max:35.7,r_mean:11.2,r_max:20.9},
+    {t:246.6,gen:285.0,d_run:6,l_mean:15.9,l_max:36.3,r_mean:6.9,r_max:20.9},
+    {t:256.8,gen:363.7,d_run:6,l_mean:21.1,l_max:48.8,r_mean:11.7,r_max:20.9},
+    {t:267.0,gen:394.8,d_run:6,l_mean:17.4,l_max:29.1,r_mean:8.5,r_max:20.9},
+    {t:277.2,gen:350.3,d_run:4,l_mean:16.9,l_max:29.1,r_mean:12.2,r_max:20.9},
+    {t:287.4,gen:323.5,d_run:5,l_mean:18.5,l_max:29.1,r_mean:12.5,r_max:20.9},
+    {t:297.6,gen:344.8,d_run:3,l_mean:17.1,l_max:29.1,r_mean:12.6,r_max:20.9},
+    {t:307.8,gen:276.8,d_run:4,l_mean:17.9,l_max:31.9,r_mean:10.2,r_max:20.9},
+    {t:318.0,gen:413.2,d_run:7,l_mean:17.9,l_max:31.9,r_mean:5.6,r_max:20.9},
+    {t:328.2,gen:409.4,d_run:6,l_mean:21.3,l_max:31.9,r_mean:12.7,r_max:20.9},
+    {t:338.4,gen:423.2,d_run:6,l_mean:17.3,l_max:29.1,r_mean:8.7,r_max:20.9},
+    {t:348.6,gen:432.4,d_run:9,l_mean:23.8,l_max:40.7,r_mean:6.2,r_max:20.9},
+    {t:358.8,gen:572.3,d_run:9,l_mean:26.2,l_max:43.5,r_mean:10.1,r_max:20.9},
+    {t:369.0,gen:589.6,d_run:10,l_mean:21.6,l_max:35.7,r_mean:2.6,r_max:20.9},
+    {t:379.2,gen:510.9,d_run:10,l_mean:25.0,l_max:72.4,r_mean:5.0,r_max:20.7},
+    {t:389.7,gen:632.9,d_run:9,l_mean:24.8,l_max:42.3,r_mean:3.6,r_max:15.8},
+    {t:399.9,gen:425.3,d_run:4,l_mean:21.2,l_max:42.0,r_mean:13.3,r_max:20.2},
+    {t:410.1,gen:387.2,d_run:7,l_mean:16.5,l_max:42.0,r_mean:6.1,r_max:19.3},
+    {t:420.3,gen:439.7,d_run:6,l_mean:19.6,l_max:42.0,r_mean:11.3,r_max:21.0},
+    {t:430.5,gen:443.4,d_run:7,l_mean:21.3,l_max:42.0,r_mean:13.9,r_max:21.0},
+    {t:440.7,gen:384.1,d_run:5,l_mean:20.8,l_max:42.0,r_mean:13.2,r_max:21.0},
+    {t:450.9,gen:369.7,d_run:7,l_mean:21.4,l_max:42.0,r_mean:13.6,r_max:21.0},
+    {t:461.1,gen:419.3,d_run:6,l_mean:21.4,l_max:42.2,r_mean:11.9,r_max:21.0},
+    {t:471.3,gen:333.3,d_run:4,l_mean:20.0,l_max:42.0,r_mean:17.2,r_max:21.0},
+    {t:481.5,gen:346.0,d_run:5,l_mean:18.2,l_max:42.0,r_mean:15.0,r_max:21.0},
+    {t:491.7,gen:352.3,d_run:6,l_mean:18.4,l_max:42.0,r_mean:12.3,r_max:21.0},
+    {t:501.9,gen:277.1,d_run:3,l_mean:18.6,l_max:28.6,r_mean:14.2,r_max:21.0},
+    {t:512.1,gen:368.9,d_run:7,l_mean:19.8,l_max:35.6,r_mean:11.1,r_max:21.0},
+    {t:522.3,gen:320.2,d_run:3,l_mean:18.1,l_max:27.5,r_mean:16.1,r_max:21.0},
+    {t:532.5,gen:191.0,d_run:4,l_mean:19.9,l_max:42.9,r_mean:13.7,r_max:21.0},
+    {t:542.8,gen:206.0,d_run:3,l_mean:14.9,l_max:28.4,r_mean:13.7,r_max:21.0},
+    {t:553.0,gen:221.5,d_run:4,l_mean:16.6,l_max:41.8,r_mean:13.5,r_max:21.0},
+    {t:563.2,gen:262.3,d_run:3,l_mean:17.9,l_max:49.6,r_mean:12.5,r_max:21.0},
+    {t:573.4,gen:361.3,d_run:8,l_mean:22.0,l_max:36.2,r_mean:4.2,r_max:20.6},
+    {t:583.6,gen:511.8,d_run:6,l_mean:19.5,l_max:43.2,r_mean:6.8,r_max:20.8},
+    {t:593.8,gen:482.7,d_run:7,l_mean:16.0,l_max:28.9,r_mean:4.2,r_max:20.6},
+    {t:604.0,gen:517.0,d_run:9,l_mean:17.8,l_max:30.1,r_mean:2.6,r_max:20.6}
+  ];
+
+  function interp(arr, xVal, xKey, yKey) {
+    if (xVal <= arr[0][xKey]) return arr[0][yKey];
+    if (xVal >= arr[arr.length - 1][xKey]) return arr[arr.length - 1][yKey];
+    for (let i = 1; i < arr.length; i++) {
+      if (arr[i][xKey] >= xVal) {
+        const a = arr[i - 1], b = arr[i];
+        const f = (xVal - a[xKey]) / Math.max(1e-6, b[xKey] - a[xKey]);
+        return a[yKey] + f * (b[yKey] - a[yKey]);
+      }
+    }
+    return arr[arr.length - 1][yKey];
+  }
+
+  // 1. Ledger Occupancy Chart
+  const LEDGER_SERIES = [
+    { key: "l_max",  label: "借出最忙秩 L_max", color: "#e8710a", width: 2.2 },
+    { key: "l_mean", label: "借出8秩均值 L_mean", color: "#1f77b4", width: 2.0 },
+    { key: "r_max",  label: "本地预留最忙秩 R_max", color: "#8250df", width: 2.2 },
+    { key: "r_mean", label: "本地预留均值 R_mean", color: "#1a7f37", width: 1.8 }
+  ];
+  const lVis = new Set(LEDGER_SERIES.map(s => s.key));
+  const lLeg = document.getElementById("ledger-legend");
+  LEDGER_SERIES.forEach(s => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "leg-btn";
+    b.setAttribute("aria-pressed", "true");
+    b.innerHTML = `<span class="sw" style="background:${s.color}"></span>${s.label}`;
+    b.onclick = () => {
+      if (lVis.has(s.key) && lVis.size > 1) { lVis.delete(s.key); b.setAttribute("aria-pressed", "false"); }
+      else { lVis.add(s.key); b.setAttribute("aria-pressed", "true"); }
+      drawLedger();
+    };
+    lLeg.appendChild(b);
+  });
+
+  function drawLedger() {
+    const svg = document.getElementById("svg-ledger");
+    const tip = document.getElementById("tip-ledger");
+    svg.innerHTML = "";
+    const W = 1040, H = 310, m = {l: 54, r: 22, t: 18, b: 42};
+    const pw = W - m.l - m.r, ph = H - m.t - m.b;
+    const sx = t => m.l + (Math.min(600, Math.max(0, t)) / 600) * pw;
+    const sy = v => m.t + ph - (v / 85) * ph;
+
+    // Steady shade
+    el("rect", {x: sx(300), y: m.t, width: sx(600) - sx(300), height: ph, fill: "#f6f8fa"}, svg);
+
+    for (let v = 0; v <= 80; v += 20) {
+      const y = sy(v);
+      el("line", {x1: m.l, x2: W - m.r, y1: y, y2: y, stroke: "#eaeef2"}, svg);
+      el("text", {x: m.l - 8, y: y + 4, "text-anchor": "end", "font-size": 11.5, fill: "#57606a"}, svg).textContent = `${v}%`;
+    }
+    for (let t = 0; t <= 600; t += 100) {
+      const x = sx(t);
+      el("line", {x1: x, x2: x, y1: m.t + ph, y2: m.t + ph + 5, stroke: "#8c959f"}, svg);
+      el("text", {x, y: m.t + ph + 20, "text-anchor": "middle", "font-size": 11.5, fill: "#57606a"}, svg).textContent = `${t}s`;
+    }
+    el("line", {x1: m.l, x2: W - m.r, y1: m.t + ph, y2: m.t + ph, stroke: "#8c959f"}, svg);
+    el("text", {x: m.l + pw / 2, y: H - 5, "text-anchor": "middle", "font-size": 12, fill: "#57606a"}, svg).textContent = "Profiling 窗口时间 (s)";
+    el("text", {x: 15, y: m.t + ph / 2, "text-anchor": "middle", "font-size": 12, fill: "#57606a", transform: `rotate(-90 15 ${m.t + ph / 2})`}, svg).textContent = "占单秩 KV 池比例 (% of C)";
+
+    // Cap guides
+    [{v: 75.0, txt: "借出硬上限 x = 75.0%", col: "#e8710a"}, {v: 21.1, txt: "本地预留上限 21.1%", col: "#8250df"}].forEach(c => {
+      const y = sy(c.v);
+      el("line", {x1: m.l, x2: W - m.r, y1: y, y2: y, stroke: c.col, "stroke-dasharray": "6 4", "stroke-width": 1.3, opacity: 0.8}, svg);
+      el("text", {x: W - m.r - 4, y: y - 5, "text-anchor": "end", "font-size": 11.5, "font-weight": 600, fill: c.col}, svg).textContent = c.txt;
+    });
+    el("line", {x1: sx(300), x2: sx(300), y1: m.t, y2: m.t + ph, stroke: "#8c959f", "stroke-dasharray": "3 3"}, svg);
+    el("text", {x: sx(300) + 6, y: m.t + 13, "font-size": 11, fill: "#57606a"}, svg).textContent = "稳态窗 [300, 600) s";
+
+    LEDGER_SERIES.forEach(s => {
+      if (!lVis.has(s.key)) return;
+      const pts = PTS.map(p => `${sx(p.t).toFixed(1)},${sy(p[s.key]).toFixed(1)}`).join(" ");
+      el("polyline", {points: pts, fill: "none", stroke: s.color, "stroke-width": s.width, "stroke-linejoin": "round"}, svg);
+    });
+
+    const guide = el("line", {y1: m.t, y2: m.t + ph, stroke: "#57606a", "stroke-dasharray": "3 3", visibility: "hidden"}, svg);
+    const dots = {};
+    LEDGER_SERIES.forEach(s => {
+      if (lVis.has(s.key)) dots[s.key] = el("circle", {r: 4, fill: s.color, stroke: "#fff", "stroke-width": 1.5, visibility: "hidden"}, svg);
+    });
+    const ov = el("rect", {x: m.l, y: m.t, width: pw, height: ph, fill: "transparent"}, svg);
+    ov.addEventListener("pointermove", ev => {
+      const rect = svg.getBoundingClientRect();
+      const xSvg = ((ev.clientX - rect.left) / rect.width) * W;
+      const cx = Math.max(m.l, Math.min(W - m.r, xSvg));
+      const tv = ((cx - m.l) / pw) * 600;
+      guide.setAttribute("x1", cx); guide.setAttribute("x2", cx); guide.setAttribute("visibility", "visible");
+      let html = `<b>t = ${Math.round(tv)} s</b>`;
+      LEDGER_SERIES.forEach(s => {
+        if (!lVis.has(s.key)) return;
+        const val = interp(PTS, tv, "t", s.key);
+        dots[s.key].setAttribute("cx", cx); dots[s.key].setAttribute("cy", sy(val)); dots[s.key].setAttribute("visibility", "visible");
+        html += `<br><span style="color:${s.color}">■</span> ${s.label}: <b>${val.toFixed(1)}%</b>`;
+      });
+      tip.innerHTML = html;
+      tip.hidden = false;
+      const px = ev.clientX - rect.left;
+      tip.style.left = `${px > rect.width * 0.62 ? px - 210 : px + 14}px`;
+      tip.style.top = `14px`;
+    });
+    ov.addEventListener("pointerleave", () => {
+      guide.setAttribute("visibility", "hidden");
+      Object.values(dots).forEach(d => d.setAttribute("visibility", "hidden"));
+      tip.hidden = true;
+    });
+  }
+  drawLedger();
+
+  // 2. Decode Throughput & D_run Chart
+  (() => {
+    const svg = document.getElementById("svg-gen");
+    const tip = document.getElementById("tip-gen");
+    const W = 1040, H = 270, m = {l: 54, r: 52, t: 16, b: 40};
+    const pw = W - m.l - m.r, ph = H - m.t - m.b;
+    const sx = t => m.l + (Math.min(600, Math.max(0, t)) / 600) * pw;
+    const syG = v => m.t + ph - (v / 760) * ph;
+    const syD = v => m.t + ph - (v / 15) * ph;
+
+    el("rect", {x: sx(300), y: m.t, width: sx(600) - sx(300), height: ph, fill: "#f6f8fa"}, svg);
+    for (let v = 0; v <= 750; v += 150) {
+      const y = syG(v);
+      el("line", {x1: m.l, x2: W - m.r, y1: y, y2: y, stroke: "#eaeef2"}, svg);
+      el("text", {x: m.l - 8, y: y + 4, "text-anchor": "end", "font-size": 11.5, fill: "#57606a"}, svg).textContent = v;
+    }
+    for (let d = 0; d <= 15; d += 5) {
+      const y = syD(d);
+      el("text", {x: W - m.r + 8, y: y + 4, "text-anchor": "start", "font-size": 11.5, fill: "#1f77b4"}, svg).textContent = d;
+    }
+    for (let t = 0; t <= 600; t += 100) {
+      const x = sx(t);
+      el("line", {x1: x, x2: x, y1: m.t + ph, y2: m.t + ph + 5, stroke: "#8c959f"}, svg);
+      el("text", {x, y: m.t + ph + 20, "text-anchor": "middle", "font-size": 11.5, fill: "#57606a"}, svg).textContent = `${t}s`;
+    }
+    el("line", {x1: m.l, x2: W - m.r, y1: m.t + ph, y2: m.t + ph, stroke: "#8c959f"}, svg);
+    el("line", {x1: sx(300), x2: sx(300), y1: m.t, y2: m.t + ph, stroke: "#8c959f", "stroke-dasharray": "3 3"}, svg);
+    el("text", {x: 15, y: m.t + ph / 2, "text-anchor": "middle", "font-size": 12, fill: "#57606a", transform: `rotate(-90 15 ${m.t + ph / 2})`}, svg).textContent = "生成吞吐 (tok/s)";
+    el("text", {x: W - 12, y: m.t + ph / 2, "text-anchor": "middle", "font-size": 12, fill: "#1f77b4", transform: `rotate(90 ${W - 12} ${m.t + ph / 2})`}, svg).textContent = "D_run (条)";
+
+    const areaPts = `${sx(PTS[0].t).toFixed(1)},${syG(0).toFixed(1)} ` +
+      PTS.map(p => `${sx(p.t).toFixed(1)},${syG(p.gen).toFixed(1)}`).join(" ") +
+      ` ${sx(PTS[PTS.length - 1].t).toFixed(1)},${syG(0).toFixed(1)}`;
+    el("polygon", {points: areaPts, fill: "#e8710a", opacity: 0.14}, svg);
+    el("polyline", {points: PTS.map(p => `${sx(p.t).toFixed(1)},${syG(p.gen).toFixed(1)}`).join(" "), fill: "none", stroke: "#e8710a", "stroke-width": 2.2}, svg);
+    el("polyline", {points: PTS.map(p => `${sx(p.t).toFixed(1)},${syD(p.d_run).toFixed(1)}`).join(" "), fill: "none", stroke: "#1f77b4", "stroke-width": 1.6, "stroke-dasharray": "4 3"}, svg);
+
+    const guide = el("line", {y1: m.t, y2: m.t + ph, stroke: "#57606a", "stroke-dasharray": "3 3", visibility: "hidden"}, svg);
+    const dotG = el("circle", {r: 4, fill: "#e8710a", stroke: "#fff", "stroke-width": 1.5, visibility: "hidden"}, svg);
+    const dotD = el("circle", {r: 4, fill: "#1f77b4", stroke: "#fff", "stroke-width": 1.5, visibility: "hidden"}, svg);
+    const ov = el("rect", {x: m.l, y: m.t, width: pw, height: ph, fill: "transparent"}, svg);
+    ov.addEventListener("pointermove", ev => {
+      const rect = svg.getBoundingClientRect();
+      const cx = Math.max(m.l, Math.min(W - m.r, ((ev.clientX - rect.left) / rect.width) * W));
+      const tv = ((cx - m.l) / pw) * 600;
+      const g = interp(PTS, tv, "t", "gen"), d = interp(PTS, tv, "t", "d_run");
+      guide.setAttribute("x1", cx); guide.setAttribute("x2", cx); guide.setAttribute("visibility", "visible");
+      dotG.setAttribute("cx", cx); dotG.setAttribute("cy", syG(g)); dotG.setAttribute("visibility", "visible");
+      dotD.setAttribute("cx", cx); dotD.setAttribute("cy", syD(d)); dotD.setAttribute("visibility", "visible");
+      tip.innerHTML = `<b>t = ${Math.round(tv)} s</b><br><span style="color:#e8710a">■</span> 吞吐: <b>${g.toFixed(1)} tok/s</b><br><span style="color:#58a6ff">■</span> D_run: <b>${d.toFixed(1)}</b>`;
+      tip.hidden = false;
+      const px = ev.clientX - rect.left;
+      tip.style.left = `${px > rect.width * 0.68 ? px - 165 : px + 14}px`;
+      tip.style.top = `14px`;
+    });
+    ov.addEventListener("pointerleave", () => {
+      guide.setAttribute("visibility", "hidden");
+      dotG.setAttribute("visibility", "hidden");
+      dotD.setAttribute("visibility", "hidden");
+      tip.hidden = true;
+    });
+  })();
+
+  // 3. Routing Breakdown Horizontal Bar
+  (() => {
+    const svg = document.getElementById("svg-route");
+    const routes = [
+      { label: "Lender P 直连", n: 126, p50: 8.6, p90: 82.5, col: "#1f77b4" },
+      { label: "Free P 账本溢出", n: 47, p50: 309.8, p90: 709.8, col: "#e8710a" },
+      { label: "Free P 排队较短", n: 4, p50: 104.1, p90: 134.0, col: "#8250df" }
+    ];
+    const W = 500, H = 245, m = {l: 120, r: 22, t: 20, b: 40};
+    const pw = W - m.l - m.r, ph = H - m.t - m.b;
+    const sx = v => m.l + (v / 220) * pw;
+    for (let v = 0; v <= 200; v += 50) {
+      const x = sx(v);
+      el("line", {x1: x, x2: x, y1: m.t, y2: m.t + ph, stroke: "#eaeef2"}, svg);
+      el("text", {x, y: m.t + ph + 18, "text-anchor": "middle", "font-size": 11, fill: "#57606a"}, svg).textContent = v;
+    }
+    el("line", {x1: m.l, x2: m.l, y1: m.t, y2: m.t + ph, stroke: "#8c959f"}, svg);
+    el("text", {x: m.l + pw / 2, y: H - 6, "text-anchor": "middle", "font-size": 11.5, fill: "#57606a"}, svg).textContent = "完成请求数（条）";
+    const rowH = ph / routes.length;
+    routes.forEach((r, i) => {
+      const cy = m.t + i * rowH + rowH / 2;
+      const bh = 28;
+      el("text", {x: m.l - 8, y: cy + 4, "text-anchor": "end", "font-size": 12, fill: "#1f2328"}, svg).textContent = r.label;
+      el("rect", {x: m.l, y: cy - bh / 2, width: Math.max(4, sx(r.n) - m.l), height: bh, rx: 3, fill: r.col, opacity: 0.9}, svg);
+      el("text", {x: sx(r.n) + 7, y: cy + 4, "font-size": 11.5, fill: "#1f2328"}, svg).textContent =
+        `${r.n} 条 (p50 ${r.p50.toFixed(1)}s, p90 ${r.p90.toFixed(1)}s)`;
+    });
+  })();
+
+  // 4. Step 0 3P2D Simulator Frontier
+  (() => {
+    const svg = document.getElementById("svg-sim");
+    const tip = document.getElementById("tip-sim");
+    const lends = [50, 60, 70, 75, 80, 85, 90];
+    const lwg = [0.570, 0.654, 0.685, 0.649, 0.585, 0.509, 0.435];
+    const lwgLo = [0.545, 0.626, 0.655, 0.615, 0.556, 0.477, 0.403];
+    const lwgHi = [0.605, 0.689, 0.723, 0.688, 0.621, 0.544, 0.467];
+    const ftg = [0.573, 0.651, 0.700, 0.688, 0.642, 0.566, 0.469];
+    const ftgLo = [0.548, 0.626, 0.675, 0.663, 0.616, 0.540, 0.441];
+    const ftgHi = [0.610, 0.685, 0.732, 0.724, 0.679, 0.597, 0.499];
+
+    const W = 500, H = 245, m = {l: 50, r: 18, t: 18, b: 40};
+    const pw = W - m.l - m.r, ph = H - m.t - m.b;
+    const sx = x => m.l + ((x - 48) / 44) * pw;
+    const sy = v => m.t + ph - ((v - 0.38) / 0.38) * ph;
+
+    el("rect", {x: sx(70), y: m.t, width: sx(92) - sx(70), height: ph, fill: "#fff8eb"}, svg);
+    el("line", {x1: sx(75), x2: sx(75), y1: m.t, y2: m.t + ph, stroke: "#d4a72c", "stroke-dasharray": "4 3"}, svg);
+    el("text", {x: sx(75) + 4, y: m.t + 12, "font-size": 10.5, fill: "#9a6700"}, svg).textContent = "本组真机点 x=75%";
+
+    for (let v = 0.40; v <= 0.751; v += 0.10) {
+      const y = sy(v);
+      el("line", {x1: m.l, x2: W - m.r, y1: y, y2: y, stroke: "#eaeef2"}, svg);
+      el("text", {x: m.l - 7, y: y + 4, "text-anchor": "end", "font-size": 11, fill: "#57606a"}, svg).textContent = v.toFixed(2);
+    }
+    lends.forEach(x => {
+      el("text", {x: sx(x), y: m.t + ph + 18, "text-anchor": "middle", "font-size": 11, fill: "#57606a"}, svg).textContent = `${x}%`;
+    });
+    el("line", {x1: m.l, x2: W - m.r, y1: m.t + ph, y2: m.t + ph, stroke: "#8c959f"}, svg);
+    el("text", {x: m.l + pw / 2, y: H - 6, "text-anchor": "middle", "font-size": 11.5, fill: "#57606a"}, svg).textContent = "保证借出比例 x";
+    el("text", {x: 13, y: m.t + ph / 2, "text-anchor": "middle", "font-size": 11.5, fill: "#57606a", transform: `rotate(-90 13 ${m.t + ph / 2})`}, svg).textContent = "持续吞吐 (req/s)";
+
+    const band = (lo, hi) =>
+      lends.map((x, i) => `${sx(x).toFixed(1)},${sy(hi[i]).toFixed(1)}`).join(" ") + " " +
+      lends.slice().reverse().map((x, i) => `${sx(x).toFixed(1)},${sy(lo[lo.length - 1 - i]).toFixed(1)}`).join(" ");
+    el("polygon", {points: band(lwgLo, lwgHi), fill: "#1f77b4", opacity: 0.15}, svg);
+    el("polygon", {points: band(ftgLo, ftgHi), fill: "#e8710a", opacity: 0.17}, svg);
+    el("polyline", {points: lends.map((x, i) => `${sx(x).toFixed(1)},${sy(lwg[i]).toFixed(1)}`).join(" "), fill: "none", stroke: "#1f77b4", "stroke-width": 2.0}, svg);
+    el("polyline", {points: lends.map((x, i) => `${sx(x).toFixed(1)},${sy(ftg[i]).toFixed(1)}`).join(" "), fill: "none", stroke: "#e8710a", "stroke-width": 2.2}, svg);
+
+    lends.forEach((x, i) => {
+      el("circle", {cx: sx(x), cy: sy(lwg[i]), r: 3.5, fill: "#1f77b4"}, svg);
+      el("circle", {cx: sx(x), cy: sy(ftg[i]), r: 3.5, fill: "#e8710a"}, svg);
+      if (x === 75 || x === 80 || x === 85) {
+        const rel = ((ftg[i] - lwg[i]) / lwg[i] * 100).toFixed(1);
+        el("text", {x: sx(x), y: sy(ftg[i]) - 8, "text-anchor": "middle", "font-size": 10.5, "font-weight": 600, fill: "#e8710a"}, svg).textContent = `+${rel}%`;
+      }
+      const hit = el("rect", {x: sx(x) - 18, y: m.t, width: 36, height: ph, fill: "transparent"}, svg);
+      hit.addEventListener("pointerenter", ev => {
+        const rel = ((ftg[i] - lwg[i]) / lwg[i] * 100).toFixed(1);
+        tip.innerHTML = `<b>x = ${x}%</b><br><span style="color:#e8710a">■</span> LEASH (θ=20): <b>${ftg[i].toFixed(3)} req/s</b><br><span style="color:#58a6ff">■</span> lwg 基线: <b>${lwg[i].toFixed(3)} req/s</b><br>相对差: <b>${rel >= 0 ? "+" : ""}${rel}%</b>`;
+        tip.hidden = false;
+        const rect = svg.getBoundingClientRect();
+        const px = ev.clientX - rect.left;
+        tip.style.left = `${px > rect.width * 0.55 ? px - 185 : px + 10}px`;
+        tip.style.top = `16px`;
+      });
+      hit.addEventListener("pointerleave", () => { tip.hidden = true; });
+    });
+
+    // Mini legend
+    el("rect", {x: m.l + 8, y: m.t + 6, width: 9, height: 9, fill: "#e8710a"}, svg);
+    el("text", {x: m.l + 21, y: m.t + 14, "font-size": 11, fill: "#1f2328"}, svg).textContent = "LEASH (θ=20)";
+    el("rect", {x: m.l + 8, y: m.t + 22, width: 9, height: 9, fill: "#1f77b4"}, svg);
+    el("text", {x: m.l + 21, y: m.t + 30, "font-size": 11, fill: "#1f2328"}, svg).textContent = "lwg (按排队+查账)";
+  })();
+})();
+</script>
+</body>
+</html>

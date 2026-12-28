@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>P / D 显存组成与 KV 使用：DSv4 Pro · 64 卡 TP8 4P4D burst</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+         background: #f6f7f9; color: #22262e; line-height: 1.6; }
+  header { background: #1f2532; color: #eef1f6; padding: 26px 32px 18px; }
+  header h1 { margin: 0 0 6px; font-size: 20px; font-weight: 650; }
+  header .sub { color: #aab4c5; font-size: 13px; }
+  main { max-width: 1180px; margin: 0 auto; padding: 22px 28px 48px; }
+  h2 { font-size: 17px; margin: 30px 0 8px; border-left: 4px solid #4e79a7; padding-left: 10px; }
+  h3 { font-size: 15px; margin: 20px 0 6px; }
+  p, li { font-size: 13.5px; }
+  nav.toc { background: #fff; border: 1px solid #e4e7ec; border-radius: 10px; padding: 10px 16px; font-size: 13px; }
+  nav.toc a { color: #2b5aa8; text-decoration: none; margin-right: 14px; }
+  .box { background: #fff; border: 1px solid #e4e7ec; border-radius: 10px; padding: 12px 18px; margin: 10px 0; }
+  .box.blue { background: #f3f7ff; border-color: #c9d8f5; }
+  .box.amber { background: #fff8ec; border-color: #f0d9a8; }
+  table { border-collapse: collapse; width: 100%; background: #fff; font-size: 12.8px; margin: 8px 0 4px; }
+  th, td { border: 1px solid #e4e7ec; padding: 5px 9px; text-align: right; white-space: nowrap; }
+  th { background: #f0f2f6; font-weight: 600; }
+  td:first-child, th:first-child { text-align: left; }
+  td.txt, th.txt { text-align: left; white-space: normal; }
+  .scroll { overflow-x: auto; }
+  .small { font-size: 12px; color: #6b7280; }
+  code { background: #eef1f5; padding: 0 4px; border-radius: 4px; font-size: 12.3px; }
+  .bar { display: flex; height: 30px; border-radius: 6px; overflow: hidden; border: 1px solid #d6dae1; margin: 4px 0 2px; }
+  .bar div { display: flex; align-items: center; justify-content: center; color: #fff; font-size: 11.5px; white-space: nowrap; overflow: hidden; }
+  .barrow { display: grid; grid-template-columns: 150px 1fr; gap: 10px; align-items: center; margin: 6px 0; font-size: 13px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; margin: 6px 0; }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .legend i { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+  .c-w { background: #4e79a7; } .c-mtp { background: #76b7b2; } .c-act { background: #f28e2b; }
+  .c-cg { background: #edc948; color: #333 !important; } .c-kv { background: #59a14f; } .c-hr { background: #bab0ac; }
+  .c-run { background: #2f6db5; } .c-def { background: #e15759; } .c-free { background: #d9dde3; color: #555 !important; }
+  .c-lease { background: #b07aa1; } .c-unk { background: #9c755f; } .c-nt { background: #ff9da7; color: #333 !important; }
+  .c-slack { background: #e8e2f0; color: #555 !important; } .c-inv { background: #6b6b6b; }
+  h3.sub { border-left: 3px solid #b8c4d6; padding-left: 8px; }
+  footer { color: #8a919d; font-size: 12px; padding: 18px 0 0; }
+</style></head><body>
+<header>
+  <h1>P / D 节点显存由什么组成：DeepSeek V4 Pro · 64 卡 TP8 4P4D · burst p128–p384</h1>
+  <div class="sub">数据：<code>report_agentx_64card_burst_detail.html</code> 的 TP8 4P4D 五档（<code>data/main_formal/summary_A8m_4p4d_b_p*.json</code>，第 15–45 分钟统计段）、
+    同树对照档 <code>A8_4p4d</code>（Marlin、无 MTP）/ <code>A8h_4p4d</code>（Humming、无 MTP）的启动日志、1P1D 专项 <code>agentx_64card_mtp_20261107/runs/mtp2_hum/</code> 日志；
+    代码：<code>/dockerdata/vllm_main_ab</code>（cc1d020 + ①–⑪）的 <code>gpu_worker.py</code>、<code>kv_cache_utils.py</code>、<code>kv_cache_interface.py</code>、<code>scheduler.py</code>。
+    GPU：H20-3e，<code>nvidia-smi</code> 整卡 143,771 MiB = 140.40 GiB</div>
+</header>
+<main>
+<nav class="toc">目录：<a href="#concl">结论</a><a href="#principle">原理</a><a href="#l1">一级：整卡显存</a><a href="#l2">二级：KV 池的容量口径</a>
+  <a href="#l3p">三级：P 池内部</a><a href="#l3d">三级：D 池内部</a><a href="#nixl">对照：NIXL 的一二三级</a><a href="#kvmean">附：P / D 的 KV 均值</a><a href="#caveat">口径与局限</a></nav>
+
+<h2 id="concl">结论</h2>
+<div class="box blue"><ul>
+  <li><b>两个角色约 74.6% 的显存都是权重</b>（主干 73.0–73.2% + MTP 草稿层 1.4%）。真正给 KV 池的只有 P 11.6%（16.30 GiB）、D 16.8%（23.61 GiB）。</li>
+  <li><b>P 与 D 的差别主要在两处：激活预留与显存比例。</b>P 按 <code>--max-num-batched-tokens 8192</code> 探测激活（含非 torch 占用约 4.67 GiB），D 用 2048 只要约 0.6 GiB，外加约 1.3 GiB CUDA Graph；
+    CUDA 可见 139.73 GiB（<code>nvidia-smi</code> 的 140.40 GiB 里有 0.67 GiB 不可见），P 的 <code>gpu-memory-utilization</code> 0.90 留出 13.97 GiB，D 的 0.93 留出 9.78 GiB。</li>
+  <li><b>日志里 “D 2.51M token / P 0.77M token”（3.26×）不是字节比。</b>两边每块字节相同，D 的 KV 池字节只比 P 多 1.45×；
+    其余的 2.25× 来自日志 token 数的算法（按单请求的准入上限折算），它随 <code>--max-num-batched-tokens</code> 变化，不代表能多存这么多上下文。</li>
+  <li><b>高并发（p192–p384）下，P 池约 20–23% 被 store 预取占着、约 6–7% 被正在 prefill 的请求占着、至多 4–6% 是算完等推送的交接，约 27–28% 未归因（指标里没有对应的请求计数），约 40% 未被引用；
+    D 池 98% 贴满，其中 58–67% 是“已预留、等 P 推送或等 store 重载”的请求，真正在解码的只占 31–40%。</b></li>
+  <li><b>换成 NIXL 拉取只去掉“等 P”的那部分，D 仍可能被正在解码的请求填满。</b>同一 PR 树、P 用 Humming：4P4D p256 的 D KV 只有 34%（P 是瓶颈）；
+    少一台 D 的 5P3D 在 p256 / p320 / p384 的 D KV 均值 96% / 90% / 84%，但每台 D 有 65–99% 的时间处在 ≥97%，准入等待与抢占几乎都发生在这些时段（见<a href="#nixl">对照节</a>）。</li>
+  <li><b>更正上一轮回答的一处说法。</b>上一轮说“MTP 草稿层在打包块里每块多占槽位，吃掉 P 池 11.7%、D 池 7.9% 的块容量”。按启动日志，开 MTP 前后每 GiB 的 token 数不变
+    （P 47,176 → 47,144 token/GiB，D 106,312 → 106,239 token/GiB），KV 池字节同比例下降（P 18.45 → 16.30 GiB、D 25.62 → 23.61 GiB）：
+    这 11.7% / 7.9% 的 KV 容量损失全部来自草稿层的权重（约 2.0 GiB/卡）挤占 KV 预算，而不是每块变宽。同样，上一轮给出的“单请求 4,378 / 1,882 块”不是实测值，本文不再使用，改用实测的每 GiB token 比。</li>
+  <li><b>本版对上一版的两处更正。</b>① 一级拆分改用 CUDA 可见的 139.73 GiB 计算利用率上限（PR 树日志 “Free memory on device (137.78/139.73 GiB)”），P 的激活由 5.27 改为 4.67 GiB、留白由 14.04 / 9.83 改为 13.97 / 9.78 GiB，另列 0.67 GiB 不可见。
+    ② P 池内部原先按 running : deferred 的请求数比例拆分，隐含“只有这两类请求持有 P 的块”；按 D 上实测的每请求占用（约 0.5–0.6 GiB）重算后，这两类只占 27–30%，另有交接持有与约 27% 未归因（原因未确定），store 预取与 prefill 原先分别高估约一倍。</li>
+  <li><b>NIXL（PR 树）的一二三级见<a href="#nixl">对照节</a>。</b>PR 树开了可扩展 KV（VMM），启动时报的 “Available KV cache memory” 16.59 / 23.74 GiB 不是实际分配；预热后实际只分配 15.70 / 20.94 GiB。
+    P 池在 NIXL 下仍约 80%：5P3D 时 D 满，算完 prefill 的请求停在 P 上等 D 接纳，这部分占 P 池 14–38%。</li>
+</ul></div>
+
+<h2 id="principle">原理：两层视图</h2>
+<p><b>第一层：设备级静态切分。</b>推理引擎启动时先加载权重，再以最大调度 token 预算构造一次假前向，测出激活峰值、算子工作区与通信库占用；
+  解码侧若用 CUDA Graph，还要为每个捕获的 batch 尺寸录图并占一块私有显存池。设备显存乘以利用率上限，减去以上各项，剩下的一次性切成等步长的物理块，作为分页 KV 池。
+  利用率上限之外的部分不归引擎管理，留给 RDMA 注册缓冲、驱动与碎片。KV 池在启动时整块分配，不随负载伸缩。</p>
+<p><b>第二层：KV 池内部的动态占用。</b>池内的块要么被请求引用（计入 KV 使用率），要么引用数为 0、留在 LRU 里等待复用或驱逐（不计入使用率）。
+  被引用的块按请求所处阶段分成几类：在等外部数据（从二级存储加载前缀，或在接收端等对端推送），正在计算，或已算完、等交接完成才能释放。
+  在“接收端先预留、发送端后推送”的 P/D 交接协议下，一个请求还在 P 排队时，D 就已经为它的整段 prompt 预留好块。所以 D 的占用由客户端在途上下文决定，而不是由正在解码的请求决定。</p>
+<p><b>池容量的口径。</b>混合注意力模型（压缩全注意力 + 多种滑窗）把各组 KV 打包进同一个物理块。滑窗组在分块 prefill 时要同时保留“窗口 − 1 + 本次调度 token 数”的 KV，
+  所以引擎估算单请求最多需要多少块时，滑窗那部分随调度 token 预算增大。日志打印的 “GPU KV cache size: N tokens” = 块数 ÷ 单请求最大块数 × max_model_len，是“满长请求能并发几条”换算出来的名义值。</p>
+
+<h2 id="l1">一级：单卡 140.40 GiB 的去向（原生树，Mooncake）</h2>
+<p>代码映射：<code>gpu_worker.py</code> 中可用 KV = <code>requested_memory − non_kv_cache_memory − cudagraph_memory_estimate</code>（cc1d020 默认 <code>VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=1</code>，图池预先扣除），
+  其中 <code>requested_memory = CUDA 可见显存 × gpu_memory_utilization</code>，<code>non_kv_cache_memory = 权重 + torch 峰值增量（激活）+ 非 torch 增量（NCCL 等）</code>。
+  CUDA 可见显存取同型号机器上 PR 树日志打印的 139.73 GiB（<code>nvidia-smi</code> 为 143,771 MiB = 140.40 GiB，差 0.67 GiB 不可见）。
+  权重取日志 “Model loading took … GiB”，KV 取 “Available KV cache memory”，图池取 “Graph capturing finished … took … GiB”；激活 + 非 torch 一项为相减所得。
+  MTP 草稿层的权重 = 开 MTP 与不开 MTP 两档权重之差（P：104.79 − 102.78；D：104.46 − 102.44，同为 Humming D）。</p>
+<div class="legend">
+  <span><i class="c-w"></i>主干权重</span><span><i class="c-mtp"></i>MTP 草稿层权重</span><span><i class="c-act"></i>激活 + 算子工作区 + 通信</span>
+  <span><i class="c-cg"></i>CUDA Graph 池</span><span><i class="c-kv"></i>KV 池</span><span><i class="c-hr"></i>利用率上限外的留白</span><span><i class="c-inv"></i>CUDA 不可见</span>
+</div>
+<div class="barrow"><b>P（TP8，0.90）</b><div class="bar">
+  <div class="c-w" style="width:73.2%">主干权重 102.78 GiB · 73.2%</div><div class="c-mtp" style="width:1.4%"></div>
+  <div class="c-act" style="width:3.3%">3.3%</div><div class="c-kv" style="width:11.6%">KV 11.6%</div><div class="c-hr" style="width:10.0%">10.0%</div><div class="c-inv" style="width:0.5%"></div></div></div>
+<div class="barrow"><b>D（TP8，0.93）</b><div class="bar">
+  <div class="c-w" style="width:73.0%">主干权重 102.44 GiB · 73.0%</div><div class="c-mtp" style="width:1.4%"></div>
+  <div class="c-act" style="width:0.4%"></div><div class="c-cg" style="width:0.9%"></div><div class="c-kv" style="width:16.8%">KV 16.8%</div><div class="c-hr" style="width:7.0%">7.0%</div><div class="c-inv" style="width:0.5%"></div></div></div>
+<div class="scroll"><table>
+  <tr><th>类别</th><th>P GiB / 卡</th><th>P 占整卡</th><th>D GiB / 卡</th><th>D 占整卡</th><th class="txt">来源与原因</th></tr>
+  <tr><td>主干权重（61 层）</td><td>102.78</td><td>73.2%</td><td>102.44</td><td>73.0%</td><td class="txt">TP8 + EP8；P 为 Marlin、D 为 Humming W4A8（indexed），D 少 0.34 GiB</td></tr>
+  <tr><td>MTP 草稿层权重</td><td>2.01</td><td>1.4%</td><td>2.02</td><td>1.4%</td><td class="txt">P、D 都开 MTP k=2（P 必须跑同一草稿层才能给 D 交接草稿层 KV）</td></tr>
+  <tr><td>激活 + 算子工作区 + 非 torch</td><td>4.67</td><td>3.3%</td><td>≈0.56</td><td>≈0.4%</td><td class="txt">P 按 8192 token 探测；D 用 2048。D 的 1.88 GiB 非 KV 剩余里含图池（按实测 1.32 GiB 计），二者分界为估计。
+    Humming 若用默认的 grouped GEMM，工作区会让 D 的 KV 少 39%（<code>stair_dspark_humming_20261106</code>）</td></tr>
+  <tr><td>CUDA Graph 池</td><td>0</td><td>0%</td><td>≈1.32</td><td>≈0.9%</td><td class="txt">P <code>--enforce-eager</code>；D <code>FULL_DECODE_ONLY</code>，捕获 batch 1–256 × 3 token（到 768）</td></tr>
+  <tr><td><b>KV 池</b></td><td><b>16.30</b></td><td><b>11.6%</b></td><td><b>23.61</b></td><td><b>16.8%</b></td><td class="txt">启动时整块分配（<code>_get_kv_cache_config_packed</code>）</td></tr>
+  <tr><td>利用率上限外的留白</td><td>13.97</td><td>10.0%</td><td>9.78</td><td>7.0%</td><td class="txt">(1 − <code>gpu_memory_utilization</code>) × 139.73；RDMA 注册缓冲（Mooncake，8 个 bond）、驱动、碎片</td></tr>
+  <tr><td>CUDA 不可见</td><td>0.67</td><td>0.5%</td><td>0.67</td><td>0.5%</td><td class="txt"><code>nvidia-smi</code> 总量与 CUDA 报告总量之差</td></tr>
+  <tr><td>合计</td><td>140.40</td><td>100%</td><td>140.40</td><td>100%</td><td></td></tr>
+</table></div>
+<p class="small">PP2×TP4 的对应值：每卡权重 103.5 GiB，KV 池 P 17.35 / D 24.53 GiB；每卡只存一半层的 KV，所以同样字节下名义 token 数约翻倍（P 1.58M / D 5.06M）。</p>
+
+<h2 id="l2">二级：KV 池的容量口径——字节比 1.45×，日志 token 比 3.26×</h2>
+<p>代码映射：DSv4 走打包布局，每块字节 = 各页大小 × 槽位数之和（<code>_get_kv_cache_config_packed</code>），块数 = KV 字节 ÷ 每块字节；P 和 D 的布局相同，所以每块字节相同。
+  日志 token 数来自 <code>get_kv_cache_capacity</code> = 块数 ÷ 单请求最大块数 × 262,144，而滑窗组的单请求最大块数按
+  <code>cdiv(sliding_window − 1 + max_num_batched_tokens, block_size) + 1</code> 计算（<code>SlidingWindowSpec.max_admission_blocks_per_request</code>），随调度 token 预算增大。
+  实测的“每 GiB 日志 token 数”只由 <code>--max-num-batched-tokens</code> 决定，与角色、MoE 后端、是否开 MTP 都无关：</p>
+<div class="scroll"><table>
+  <tr><th>实例</th><th>max-num-batched-tokens</th><th>KV GiB / 卡</th><th>日志 token</th><th>token / GiB</th></tr>
+  <tr><td>P，无 MTP（A8 / A8h）</td><td>8192</td><td>18.45</td><td>870,403</td><td>47,176</td></tr>
+  <tr><td>P，MTP k=2（本报告）</td><td>8192</td><td>16.30</td><td>768,446</td><td>47,144</td></tr>
+  <tr><td>D，Marlin、无 MTP（A8，上一轮）</td><td>8192</td><td>21.74</td><td>1,025,657</td><td>47,178</td></tr>
+  <tr><td>D，Humming、无 MTP（A8h）</td><td>2048</td><td>25.62</td><td>2,723,700</td><td>106,312</td></tr>
+  <tr><td>D，Humming + MTP k=2（本报告）</td><td>2048</td><td>23.61</td><td>2,508,301</td><td>106,239</td></tr>
+</table></div>
+<ul>
+  <li>D 相对 P 的 3.26× = 字节 1.45×（23.61 ÷ 16.30）× 口径 2.25×（106,239 ÷ 47,144）。真实能存的上下文按字节算，D 只比 P 多 45%。</li>
+  <li>开 MTP 前后 token/GiB 不变，KV 池字节同比例下降：P 的 −11.7%、D 的 −7.9% 都是草稿层权重挤掉的 KV 预算。</li>
+  <li>D 的 <code>--max-num-batched-tokens</code> 从 8192 降到 2048 有两份收益：激活少约 4 GiB（KV 字节变多），以及单请求准入上限变小（日志 token 数与调度器可接纳的长请求数变多）。
+    后者不增加每块能装的 token，<code>REPORT_universal_block_session.md</code> 也提醒过日志 token 数不能当容量用，判据应看 <code>kv_cache_usage_perc</code> 与抢占数。</li>
+</ul>
+
+<h2 id="l3p">三级：P 池内部（每卡 16.30 GiB = 100%）</h2>
+<p>代码映射：P 是 <code>MultiConnector[MooncakeStoreConnector kv_both, MooncakeConnector kv_producer]</code>。
+  调度器为外部命中的前缀调用 <code>allocate_slots(..., delay_cache_blocks=load_kv_async)</code> 先分好块，把请求置为 <code>WAITING_FOR_REMOTE_KVS</code>，
+  它在指标 <code>vllm:num_requests_waiting_by_reason{reason="deferred"}</code> 里计数；加载完成后转为 <code>RUNNING</code> 做 prefill；
+  算完后块要等 <code>finished_sending</code>（推送到 D 完成）才在 <code>_update_from_kv_xfer_finished</code> 里释放。
+  指标里 <code>capacity</code> = <code>len(self.waiting)</code>（还没分配块），<code>deferred</code> = <code>len(self.skipped_waiting)</code>：
+  除了在等 store 加载的请求，前缀已加载完、但申请不到新 token 块的请求（修正 ④ 把它们挪到一边继续往后看）也回到 skipped 队列，计在 deferred 里。</p>
+<p><b>拆分方法。</b>每个请求占多少块取 D 上的实测值：D 的持块请求只有 running 与 deferred 两类，D KV × 23.61 GiB ÷ (running + deferred) = 每请求 0.51–0.59 GiB，折合 P 池的 3.1–3.6%。
+  P 上的 store 预取中 / prefill 中 = 各自请求数 × 这个占比；算完等推送的交接 ≤ 每台 P 完成速率 × “P 完成 → D 首 token”；KV 均值减去这三项为“未归因”。</p>
+<div class="legend"><span><i class="c-def"></i>store 预取中（deferred）</span><span><i class="c-run"></i>prefill 中（running）</span><span><i class="c-lease"></i>算完等推送（上限）</span>
+  <span><i class="c-unk"></i>未归因</span><span><i class="c-free"></i>未被引用（LRU 前缀 + 装箱留白）</span></div>
+<div class="barrow"><b>p128</b><div class="bar"><div class="c-def" style="width:8.8%">8.8%</div><div class="c-run" style="width:6.7%">6.7%</div><div class="c-lease" style="width:2.7%"></div><div class="c-unk" style="width:23.2%">23.2%</div><div class="c-free" style="width:58.6%">58.6%</div></div></div>
+<div class="barrow"><b>p192</b><div class="bar"><div class="c-def" style="width:22.7%">22.7%</div><div class="c-run" style="width:7.1%">7.1%</div><div class="c-lease" style="width:3.7%"></div><div class="c-unk" style="width:27.9%">27.9%</div><div class="c-free" style="width:38.6%">38.6%</div></div></div>
+<div class="barrow"><b>p256</b><div class="bar"><div class="c-def" style="width:22.3%">22.3%</div><div class="c-run" style="width:6.6%">6.6%</div><div class="c-lease" style="width:4.0%"></div><div class="c-unk" style="width:27.5%">27.5%</div><div class="c-free" style="width:39.6%">39.6%</div></div></div>
+<div class="barrow"><b>p320</b><div class="bar"><div class="c-def" style="width:20.4%">20.4%</div><div class="c-run" style="width:6.3%">6.3%</div><div class="c-lease" style="width:4.5%"></div><div class="c-unk" style="width:27.8%">27.8%</div><div class="c-free" style="width:41.0%">41.0%</div></div></div>
+<div class="barrow"><b>p384</b><div class="bar"><div class="c-def" style="width:21.2%">21.2%</div><div class="c-run" style="width:6.3%">6.3%</div><div class="c-lease" style="width:5.8%"></div><div class="c-unk" style="width:27.3%">27.3%</div><div class="c-free" style="width:39.5%">39.5%</div></div></div>
+<div class="scroll"><table>
+  <tr><th>档</th><th>P KV 均值</th><th>每请求占 P 池</th><th>每台 running / deferred</th><th>每台 capacity</th><th>store 预取中 ≈</th><th>prefill 中 ≈</th><th>算完等推送 ≤</th><th>未归因</th><th>未被引用</th><th>GPU 前缀命中</th></tr>
+  <tr><td>p128</td><td>41.4%</td><td>3.63%</td><td>1.85 / 2.43</td><td>3.6</td><td>8.8%</td><td>6.7%</td><td>2.7%</td><td>23.2%</td><td>58.6%</td><td>33%</td></tr>
+  <tr><td>p192</td><td>61.4%</td><td>3.35%</td><td>2.13 / 6.78</td><td>19.6</td><td>22.7%</td><td>7.1%</td><td>3.7%</td><td>27.9%</td><td>38.6%</td><td>0%</td></tr>
+  <tr><td>p256</td><td>60.4%</td><td>3.31%</td><td>2.01 / 6.73</td><td>45.3</td><td>22.3%</td><td>6.6%</td><td>4.0%</td><td>27.5%</td><td>39.6%</td><td>1%</td></tr>
+  <tr><td>p320</td><td>59.0%</td><td>3.10%</td><td>2.04 / 6.58</td><td>81.1</td><td>20.4%</td><td>6.3%</td><td>4.5%</td><td>27.8%</td><td>41.0%</td><td>1%</td></tr>
+  <tr><td>p384</td><td>60.5%</td><td>3.19%</td><td>1.97 / 6.65</td><td>104.5</td><td>21.2%</td><td>6.3%</td><td>5.8%</td><td>27.3%</td><td>39.5%</td><td>0%</td></tr>
+</table></div>
+<p class="small">“≈ / ≤”各列为估算：每请求占用取同档 D 的实测值（D 上的请求还带着几百个输出 token，P 上 running 的请求在分块 prefill 中只分配到当前 chunk，二者都会让估算略偏高）；
+  “算完等推送”用 “P 完成 → D 首 token”（1.1–3.5 s）作上限，推送完成早于 D 首 token。GPU 前缀命中取 <code>prompt_tokens_by_source</code> 的 <code>local_cache_hit</code> 占比。</p>
+<ul>
+  <li><b>store 预取是 P 池里能归因的最大一类。</b>p192 起 GPU 前缀命中归零，92–94% 的 prompt token 从 MooncakeStore 读回；每台 P 同时有约 6.7 条请求握着前缀块在等加载，约占 P 池 20–23%。</li>
+  <li><b>新计算的部分很小。</b>每请求只有 6–8% 的 prompt 需要真正 prefill；running 的约 2 条请求只占 6–7%。</li>
+  <li><b>约 27% 未归因。</b>按每请求实测占用，running、deferred 与交接三类合计只占 P 池 32–33%，P KV 却有约 60%。原因没有确定，候选有三：
+    ① P 上每个请求实际占的块多于 D 上测得的值（P 在分块 prefill 与前缀保留检查点上持有的滑窗 / indexer 状态，D 解码时只留窗口内的部分）；
+    ② 算完的请求在推送之外还要等 store 写入（P 是 <code>kv_both</code>）才释放块；③ 请求数是 1 Hz 采样的瞬时值，短时持块的请求可能漏计。
+    确认需要直接采 P 上各状态请求的持块数。PR 树上的分析（<a href="#nixl-unk">NIXL 节</a>）指向 ①：正在 prefill 的请求临时持有“窗口 + 整个 chunk”的滑窗块；原生树的打包布局同类，但本节的数没有按原生树的块大小重算。</li>
+  <li><b>约 40% 的“空闲”不是余量。</b>这部分块里存着引用数为 0 的旧前缀，但 p192 起会话工作集远超 0.77M token，旧前缀活不到下一轮（命中 0–1%）；
+    同时 AgentX 输入均值 78–87K、p90 约 170–180K、最长 255K token，队首长请求放不下时其后的请求也要等，P 的单实例 KV 峰值四档都到 100%。</li>
+</ul>
+
+<h2 id="l3d">三级：D 池内部（每卡 23.61 GiB = 100%）</h2>
+<p>代码映射：D 是 <code>MultiConnector[MooncakeConnector kv_consumer, MooncakeStoreConnector kv_consumer]</code>。代理把请求同时发给 P 和 D；
+  D 接纳时就为整段 prompt 分配块并置为 <code>WAITING_FOR_REMOTE_KVS</code>（deferred），等 P 通过 RDMA 写入；被抢占的请求重新调度时也走这条路径，由 store 重载 prompt KV。
+  KV 到齐后转为 <code>RUNNING</code> 解码，块里是 prompt 基底加逐步追加的输出 token（每步再留 k=2 个草稿位置）。</p>
+<div class="box amber"><b>交接方式：本报告二十档用的是 MooncakeConnector，不是 NIXL。</b>
+  <code>start_main.sh</code> 的 <code>MAIN_PD_TRANSPORT</code> 默认 <code>mooncake</code>，burst 各批次都没有设置它；<code>summary_A8m_4p4d_b_p*.json</code> 里有 MooncakeConnector 的交接计数、没有 <code>vllm:nixl_*</code> 计数。
+  MooncakeConnector 下，D 的 <code>get_num_new_matched_tokens</code> 对 <code>do_remote_prefill</code> 请求返回 (整段 prompt, 异步)，调度器在请求到达 D 时就分配全部 prompt 块，
+  再把块号登记到 P 的 bootstrap，P 算完后用 <code>batch_transfer_sync_write</code> 写进这些块。由于代理同时向 P、D 发请求，P 排队的时间也算在 D 的预留时间里。
+  NIXL 只用在报告的 HiSparse 对照（PR #53592 树，<code>*_nx_*</code> / <code>*_hs_*</code> 档）：代理先等 P 出首 token，再把 <code>kv_transfer_params</code> 交给 D，D 才分配块并读取，
+  预留只覆盖传输本身。同为 TP8 4P4D p256，NIXL 档的 D KV 为 18%（P Marlin）/ 34%（P Humming），而本报告为 98%。</div>
+<div class="legend"><span><i class="c-def"></i>已预留、等 P 推送或等 store 重载（deferred）</span><span><i class="c-run"></i>解码中（running：prompt 基底 + 输出）</span><span><i class="c-free"></i>未被引用</span></div>
+<div class="barrow"><b>p128</b><div class="bar"><div class="c-def" style="width:25.6%">25.6%</div><div class="c-run" style="width:31.1%">31.1%</div><div class="c-free" style="width:43.3%">43.3%</div></div></div>
+<div class="barrow"><b>p192</b><div class="bar"><div class="c-def" style="width:58.4%">58.4%</div><div class="c-run" style="width:39.9%">39.9%</div><div class="c-free" style="width:1.8%"></div></div></div>
+<div class="barrow"><b>p256</b><div class="bar"><div class="c-def" style="width:61.6%">61.6%</div><div class="c-run" style="width:36.7%">36.7%</div><div class="c-free" style="width:1.7%"></div></div></div>
+<div class="barrow"><b>p320</b><div class="bar"><div class="c-def" style="width:67.0%">67.0%</div><div class="c-run" style="width:31.3%">31.3%</div><div class="c-free" style="width:1.7%"></div></div></div>
+<div class="barrow"><b>p384</b><div class="bar"><div class="c-def" style="width:66.2%">66.2%</div><div class="c-run" style="width:32.0%">32.0%</div><div class="c-free" style="width:1.8%"></div></div></div>
+<div class="scroll"><table>
+  <tr><th>档</th><th>D KV 均值</th><th>每台 running</th><th>每台 deferred</th><th>每台 capacity（不占显存）</th><th>等推送 / 重载 ≈</th><th>解码中 ≈</th><th>未被引用</th><th>D 抢占（4 台）</th></tr>
+  <tr><td>p128</td><td>56.7%</td><td>12.41</td><td>10.21</td><td>0.0</td><td>25.6%</td><td>31.1%</td><td>43.3%</td><td>0</td></tr>
+  <tr><td>p192</td><td>98.2%</td><td>17.25</td><td>25.24</td><td>6.3</td><td>58.4%</td><td>39.9%</td><td>1.8%</td><td>542</td></tr>
+  <tr><td>p256</td><td>98.3%</td><td>16.07</td><td>26.96</td><td>30.1</td><td>61.6%</td><td>36.7%</td><td>1.7%</td><td>609</td></tr>
+  <tr><td>p320</td><td>98.3%</td><td>14.66</td><td>31.34</td><td>61.7</td><td>67.0%</td><td>31.3%</td><td>1.7%</td><td>455</td></tr>
+  <tr><td>p384</td><td>98.2%</td><td>14.51</td><td>30.06</td><td>86.6</td><td>66.2%</td><td>32.0%</td><td>1.8%</td><td>471</td></tr>
+</table></div>
+<p class="small">“≈”两列同样按 running : deferred 的请求数比例拆分 D KV 均值，属于估算；报告里“TP8 4P4D 每台约 27 个请求在等 P 推送，约占一半 KV”是同一结论的另一种说法。
+  解码中这一类里，输出 token 的份额很小：输入均值 78–87K token、输出均值 872–914 token，在途请求平均只生成了一半，输出 KV 约占解码请求 KV 的 0.5%。</p>
+<ul>
+  <li><b>D 池被“等 P”的请求占满。</b>P 排队从 p192 的 44 s 涨到 p384 的 222 s，每台 D 上已预留、在等 KV 的请求从 25 条涨到 30–31 条，解码中的请求从 17.3 条降到 14.5 条，D 的 GPU 利用率从 84% 降到 80%。</li>
+  <li><b>对照：拉取式交接不预留。</b>报告的 HiSparse 章节里，PR 树 + NIXL（D 只在 P 算完后拉取）同为 TP8 4P4D p256 时 D KV 只有 18–34%，D 的 KV 只装正在解码的请求。</li>
+  <li>D 的 store 子连接器是只读的（kv_consumer），不写回 decode KV：被抢占请求的 prompt KV 从 store 重载，D 本地重算为 0；生成过的 token 只能在 D 上重算。</li>
+</ul>
+
+<h2 id="nixl">对照：NIXL 拉取（PR 树，P 用 Humming，HiSparse 关）的一二三级与 D 何时仍会填满</h2>
+<p><b>原理。</b>拉取式交接下 D 只在 P 返回后才分配块，D 的 KV 只装正在解码的请求，按 Little 定律约等于“到达率 × 解码时长 × 每请求占用”。
+  P 出货越快、D 的台数越少，这个工作集就越大；超过 D 的池子后，同样会出现准入等待与抢占。这时已算完 prefill 的请求停在 P 上（P 持有其 KV），等 D 有空位再读取。
+  另外，KV 的时间均值会把“贴满”与“没满”两种时段平均掉：准入要求整段 prompt 一次放得下、队首放不下时后面的请求一起等，运行中的请求每步还要追加块，
+  所以只要某一时刻池子耗尽，就会出现准入等待和抢占，与几分钟前是否还有 20% 空余无关。</p>
+<p><b>代码映射（PR #53592 树，<code>/dockerdata/.vllm_hisparse</code>）。</b>代理 <code>mc_proxy.py --pd-protocol nixl</code> 先等 P 返回 <code>kv_transfer_params</code> 再发 D；
+  D 的准入走 <code>allocate_slots(full_sequence_must_fit=scheduler_reserve_full_isl)</code>（默认 <code>True</code>），异步加载还要再扣
+  <code>_inflight_prefill_reserved_blocks()</code> 与投机步的块，失败即 <code>break</code>（先来先服务，队首阻塞）；运行中的请求分配失败时抢占 <code>self.running[-1]</code>（最近接纳的）。</p>
+
+<h3 class="sub">NIXL · 一级：单卡显存的去向（PR 树，四档相同）</h3>
+<p>PR 树的启动日志直接打印了拆分：“Free memory on device (137.78/139.73 GiB)… Actual usage is X GiB for consumed memory (weights + non-torch), Y GiB for peak activation, and Z GiB for CUDAGraph memory”，
+  以及可扩展 KV（VMM）预热后实际分配的块数 “Extended KV cache to N blocks (G GiB)”。四个 NIXL 档的 P、D 启动值完全相同（P：<code>--enforce-eager</code>、0.90、chunk 8192、MoE 为该树默认的 Humming；
+  D：0.93、chunk 2048、Humming W4A8、<code>FULL_DECODE_ONLY</code>）。</p>
+<div class="legend">
+  <span><i class="c-w"></i>权重（含 MTP 草稿层）</span><span><i class="c-nt"></i>非 torch（NCCL、NIXL / UCX 等）</span><span><i class="c-act"></i>激活峰值</span><span><i class="c-cg"></i>CUDA Graph 池</span>
+  <span><i class="c-kv"></i>KV 池（实际分配）</span><span><i class="c-slack"></i>上限内未分配</span><span><i class="c-hr"></i>利用率上限外的留白</span><span><i class="c-inv"></i>CUDA 不可见</span>
+</div>
+<div class="barrow"><b>P（TP8，0.90）</b><div class="bar">
+  <div class="c-w" style="width:74.6%">权重 104.80 GiB · 74.6%</div><div class="c-nt" style="width:1.3%"></div><div class="c-act" style="width:1.8%"></div>
+  <div class="c-kv" style="width:11.2%">KV 11.2%</div><div class="c-slack" style="width:0.6%"></div><div class="c-hr" style="width:10.0%">10.0%</div><div class="c-inv" style="width:0.5%"></div></div></div>
+<div class="barrow"><b>D（TP8，0.93）</b><div class="bar">
+  <div class="c-w" style="width:74.4%">权重 104.52 GiB · 74.4%</div><div class="c-nt" style="width:0.5%"></div><div class="c-act" style="width:0.7%"></div><div class="c-cg" style="width:1.2%"></div>
+  <div class="c-kv" style="width:14.9%">KV 14.9%</div><div class="c-slack" style="width:0.8%"></div><div class="c-hr" style="width:7.0%">7.0%</div><div class="c-inv" style="width:0.5%"></div></div></div>
+<div class="scroll"><table>
+  <tr><th>类别</th><th>P GiB / 卡</th><th>P 占整卡</th><th>D GiB / 卡</th><th>D 占整卡</th><th class="txt">来源与说明</th></tr>
+  <tr><td>权重（含 MTP 草稿层）</td><td>104.80</td><td>74.6%</td><td>104.52</td><td>74.4%</td><td class="txt">“Model loading took”；本树没有不开 MTP 的档，草稿层按原生树的差值约 2.0 GiB</td></tr>
+  <tr><td>非 torch 增量</td><td>1.87</td><td>1.3%</td><td>0.71</td><td>0.5%</td><td class="txt">“consumed memory” 减权重（P 106.67 − 104.80，D 105.23 − 104.52）</td></tr>
+  <tr><td>激活峰值</td><td>2.50</td><td>1.8%</td><td>0.98</td><td>0.7%</td><td class="txt">“peak activation”，P 按 8192 token、D 按 2048 token 探测</td></tr>
+  <tr><td>CUDA Graph 池</td><td>0</td><td>0%</td><td>1.71</td><td>1.2%</td><td class="txt">“Graph capturing finished … took 1.71 GiB”（原生树 1.32 GiB）</td></tr>
+  <tr><td><b>KV 池（实际分配）</b></td><td><b>15.70</b></td><td><b>11.2%</b></td><td><b>20.94</b></td><td><b>14.9%</b></td><td class="txt">P 11,737 块、D 15,654 块。启动时报的 “Available KV cache memory” 16.59 / 23.74 GiB 未扣图池，
+    可扩展 KV 预热后只提交放得下的块；调度器的块数也取这个值（<code>finalize_extensible_kv_cache</code>），KV 使用率以它为分母</td></tr>
+  <tr><td>利用率上限内未分配</td><td>0.89</td><td>0.6%</td><td>1.09</td><td>0.8%</td><td class="txt">上限（P 125.76、D 129.95 GiB）减去以上各项；不足一块或留作分配器余量</td></tr>
+  <tr><td>利用率上限外的留白</td><td>13.97</td><td>10.0%</td><td>9.78</td><td>7.0%</td><td class="txt">(1 − 利用率) × 139.73</td></tr>
+  <tr><td>CUDA 不可见</td><td>0.67</td><td>0.5%</td><td>0.67</td><td>0.5%</td><td class="txt"><code>nvidia-smi</code> 140.40 − CUDA 139.73</td></tr>
+  <tr><td>合计</td><td>140.40</td><td>100%</td><td>140.40</td><td>100%</td><td></td></tr>
+</table></div>
+<p class="small">与原生树相比，PR 树的 KV 池 P 少 0.60 GiB（15.70 vs 16.30），主要是上限内未分配的 0.89 GiB；D 少 2.67 GiB（20.94 vs 23.61）：非 torch + 激活多约 1.1 GiB（原生为相减估计）、图池多 0.39 GiB、上限内未分配 1.09 GiB。
+  burst 报告 HiSparse 章节与 <code>summary_*.json</code> 的 <code>kv_gib</code> 记的是 16.59 / 23.74（“Available KV cache memory”），不是实际分配值。</p>
+
+<h3 class="sub">NIXL · 二级：KV 池的容量口径</h3>
+<div class="scroll"><table>
+  <tr><th>实例（PR 树）</th><th>实际 KV GiB / 卡</th><th>块数</th><th>每块</th><th>日志 token</th><th>日志 token / GiB</th><th>实测每个解码请求占用</th></tr>
+  <tr><td>P</td><td>15.70</td><td>11,737</td><td>1.37 MiB</td><td>399,271</td><td>25,431</td><td>—</td></tr>
+  <tr><td>D</td><td>20.94</td><td>15,654</td><td>1.37 MiB</td><td>1,512,012</td><td>72,207</td><td>0.57–0.60 GiB（池的 2.74–2.85%）</td></tr>
+</table></div>
+<ul>
+  <li>P、D 每块字节相同，D 的池子字节与块数都只比 P 多 1.33×；日志 token 比 3.79× = 1.33 × 口径 2.84×（同原生树，滑窗准入上限随 <code>--max-num-batched-tokens</code> 变化）。</li>
+  <li>PR 树的日志 token 与原生树不可比（D 1.51M vs 2.51M，P 0.40M vs 0.77M；本树的容量公式不同）。按字节看两棵树相近：原生 D 每个持块请求约 0.51–0.59 GiB，PR 树 D 每个解码请求约 0.57–0.60 GiB。
+    由此 PR 树每台 D 最多同时容纳约 35 个解码请求（20.94 ÷ 0.59），原生 D 约 44 个（23.61 ÷ 0.54）。</li>
+</ul>
+
+<h3 class="sub">NIXL · 三级：P 池内部（每卡 15.70 GiB = 100%）</h3>
+<p>代码映射：PR 树的 P 先做 prefill；算完后代理才把 <code>kv_transfer_params</code> 交给 D，P 的块要等 D 用 NIXL 读完、发回通知才释放。D 满时这些请求停在 P 上等 D 接纳，块一直被占
+  （本地补丁加了兜底：10 s 无进展时释放持块最多的等待请求）。指标里 P 的 <code>deferred</code> = <code>len(self.deferred_waiting)</code>（被跳过或处于阻塞状态的等待请求，含 store 加载中），
+  <code>capacity</code> = 其余等待请求；本树还有 <code>kv_holding_waiting</code> 队列（持块的等待请求），不在 <code>deferred_waiting</code> 里时会被计入 capacity。</p>
+<p><b>拆分方法</b>同原生 P：每请求占用取同档 D 的实测值（折合 P 池 3.65–3.80%）；“算完等 D”取实测下界——各 P 首 token 计数之和 − 各 D 首 token 计数之和 − D 的 deferred（瓶颈时间线的 <code>wait_d</code>），
+  与 Little 估计（请求速率 × “P 完成 → D 首 token”）相符：5P3D p256 / p320 / p384 实测 50.1 / 29.3 / 19.2 条，估计 51.5 / 32.0 / 21.0 条。</p>
+<div class="legend"><span><i class="c-def"></i>store 预取中（deferred）</span><span><i class="c-run"></i>prefill 中（running）</span><span><i class="c-lease"></i>算完、等 D 接纳 / 读取</span>
+  <span><i class="c-unk"></i>未归因</span><span><i class="c-free"></i>未被引用</span></div>
+<div class="barrow"><b>4P4D p256</b><div class="bar"><div class="c-def" style="width:22.2%">22.2%</div><div class="c-run" style="width:6.7%">6.7%</div><div class="c-lease" style="width:1.1%"></div><div class="c-unk" style="width:47.1%">47.1%</div><div class="c-free" style="width:22.9%">22.9%</div></div></div>
+<div class="barrow"><b>5P3D p256</b><div class="bar"><div class="c-def" style="width:13.0%">13.0%</div><div class="c-run" style="width:5.0%">5.0%</div><div class="c-lease" style="width:38.1%">等 D 38.1%</div><div class="c-unk" style="width:25.2%">25.2%</div><div class="c-free" style="width:18.7%">18.7%</div></div></div>
+<div class="barrow"><b>5P3D p320</b><div class="bar"><div class="c-def" style="width:16.8%">16.8%</div><div class="c-run" style="width:5.6%">5.6%</div><div class="c-lease" style="width:21.4%">等 D 21.4%</div><div class="c-unk" style="width:36.2%">36.2%</div><div class="c-free" style="width:20.0%">20.0%</div></div></div>
+<div class="barrow"><b>5P3D p384</b><div class="bar"><div class="c-def" style="width:17.8%">17.8%</div><div class="c-run" style="width:6.0%">6.0%</div><div class="c-lease" style="width:14.3%">14.3%</div><div class="c-unk" style="width:40.9%">40.9%</div><div class="c-free" style="width:21.0%">21.0%</div></div></div>
+<div class="scroll"><table>
+  <tr><th>配置</th><th>P KV 均值</th><th>每请求占 P 池</th><th>每台 running / deferred</th><th>每台 capacity</th><th>每台算完等 D</th><th>store 预取中 ≈</th><th>prefill 中 ≈</th><th>算完等 D ≈</th><th>未归因</th><th>未被引用</th></tr>
+  <tr><td>4P4D p256</td><td>77.1%</td><td>3.79%</td><td>1.76 / 5.87</td><td>42.4</td><td>0.30</td><td>22.2%</td><td>6.7%</td><td>1.1%</td><td>47.1%</td><td>22.9%</td></tr>
+  <tr><td>5P3D p256</td><td>81.3%</td><td>3.80%</td><td>1.32 / 3.40</td><td>11.7</td><td>10.02</td><td>13.0%</td><td>5.0%</td><td>38.1%</td><td>25.2%</td><td>18.7%</td></tr>
+  <tr><td>5P3D p320</td><td>80.0%</td><td>3.65%</td><td>1.55 / 4.59</td><td>37.3</td><td>5.86</td><td>16.8%</td><td>5.6%</td><td>21.4%</td><td>36.2%</td><td>20.0%</td></tr>
+  <tr><td>5P3D p384</td><td>79.0%</td><td>3.72%</td><td>1.62 / 4.79</td><td>61.2</td><td>3.84</td><td>17.8%</td><td>6.0%</td><td>14.3%</td><td>40.9%</td><td>21.0%</td></tr>
+</table></div>
+<ul>
+  <li><b>P 池在两种交接下都约 80%。</b>同树同配置（4P4D p256、P Humming）Mooncake 推送为 77.5%、NIXL 为 77.1%：P 的占用由它自己的 store 预取、prefill 与等待持块决定，交接协议不改变它的总量。</li>
+  <li><b>NIXL 把“等 D”的压力从 D 挪到了 P。</b>4P4D 时 D 不满，算完的请求 0.54 s 内就被读走，只占 P 池约 1%；5P3D p256 时 D 99% 的时间贴满，
+    每台 P 平均有 10 个算完的请求在等 D 接纳（平均多等 14 s），占 P 池 38%。随着 p320 / p384 时 P 自己成为瓶颈、送往 D 的请求变少，这部分降到 21% / 14%。</li>
+  <li><b>“未归因”与“等 D”此消彼长，合计在 48–63%。</b>P 的块总量受准入约束：等 D 的请求占得多，能接纳的新请求就少。未归因部分的分析见下。</li>
+</ul>
+
+<h4 id="nixl-unk">P 池“未归因”部分的分析：大概率是正在 prefill 的请求临时占用的滑窗块</h4>
+<p><b>原理。</b>混合注意力模型的滑窗层在分块 prefill 时，要为本次 chunk 里每个 token 写入滑窗 KV，所以一个正在 prefill 的请求要同时持有“窗口 + 整个 chunk”的滑窗块，
+  这一步算完、下一次分配时才把窗口外的块还回去。解码时每步只有 1–3 个 token，只需要窗口大小的块。若各组共用一个打包块池、每个块号不论属于哪一组都占一整个块步长，
+  块小（4、8 token）的滑窗组每个 token 的代价就远高于压缩的全注意力组。于是同一个请求，在 P 上 prefill 时的占用远大于它在 D 上解码时的占用，
+  而上面的拆分给 P 的 running 请求用的是 D 上测得的每请求占用，漏掉了这部分。</p>
+<p><b>代码映射（PR 树）。</b></p>
+<ul>
+  <li>滑窗组分配时 <code>get_num_blocks_to_allocate</code> 按 <code>cdiv(已算 + 本次新 token, block_size)</code> 减去窗口外已跳过的块计数；跳过的块由 <code>remove_skipped_blocks</code> 释放，
+    它只在下一次 <code>allocate_slots</code>（按已处理完的 token，异步调度时还要扣掉在飞的 token）或请求结束时调用。</li>
+  <li>请求结束时 <code>_connector_finished</code> 先调 <code>remove_skipped_blocks</code> 再把块表交给 NIXL，所以“算完等 D”的请求只持有与 D 相当的块；临时的大占用只属于正在 prefill 的请求。</li>
+  <li>打包布局下所有组从同一个块池分配块号，每个块号占一整个步长（1.370 MiB）；容量估算 <code>_max_memory_usage_bytes_from_groups</code> 也是“各组块数之和 × 每块字节”。</li>
+  <li>KV 使用率 = 1 − 空闲队列 ÷ 总块数（<code>BlockPool.get_usage</code>），引用数为 0 的前缀缓存块在空闲队列里，不计入；所以未归因部分是被引用的块。</li>
+</ul>
+<p><b>量级核对。</b>本树自己的容量公式给出了每个 chunk token 的块代价：P（chunk 8192）日志 399,271 token / 16.59 GiB、D（chunk 2048）1,512,012 token / 23.74 GiB，
+  换算成单请求上限 8,143 与 3,077 块，差值除以 6,144 token 得 <b>0.825 块 / chunk token</b>；而全注意力等部分约 0.005 块 / 上下文 token。一个满 8192 的 chunk 约 6,750 块，相当于 P 池的 58%。</p>
+<div class="scroll"><table>
+  <tr><th>配置</th><th>未归因（P 池）</th><th>折合块数 / 台 P</th><th>折合在算 chunk token</th><th>每台 running × 每请求新算 token</th><th>比值</th><th>每个 running 请求摊到</th></tr>
+  <tr><td>4P4D p256</td><td>47.1%</td><td>5,528</td><td>6,705</td><td>1.76 × 5.11K = 9.00K</td><td>0.74</td><td>26.8%</td></tr>
+  <tr><td>5P3D p256</td><td>25.2%</td><td>2,958</td><td>3,587</td><td>1.32 × 4.84K = 6.39K</td><td>0.56</td><td>19.1%</td></tr>
+  <tr><td>5P3D p320</td><td>36.2%</td><td>4,249</td><td>5,153</td><td>1.55 × 5.06K = 7.84K</td><td>0.66</td><td>23.4%</td></tr>
+  <tr><td>5P3D p384</td><td>40.9%</td><td>4,800</td><td>5,822</td><td>1.62 × 5.40K = 8.75K</td><td>0.67</td><td>25.2%</td></tr>
+  <tr><td>4P4D p256，同树 Mooncake 推送</td><td>≥ 46.0%</td><td>—</td><td>—</td><td>1.78 running</td><td>—</td><td>25.8%</td></tr>
+</table></div>
+<p class="small">折合 chunk token = 未归因块数 ÷ 0.825；每请求新算 token = P 的 <code>prompt_tokens_by_source{local_compute}</code> ÷ 完成数。Mooncake 行按同样方法重算（每请求占用取该档 D：0.55 GiB，P 池的 3.33%；交接上限 7.1%）。</p>
+<ul>
+  <li><b>量级吻合：</b>未归因的块相当于每台 P 有 3.6K–6.7K 个 chunk token 的滑窗块在手，是“running 数 × 每请求新算 token”的 56–74%（running 请求的新 token 常被拆成多个 chunk，采样时不一定整段在手）。</li>
+  <li><b>跟着 prefill 走：</b>四档的未归因随 running × 新算 token 一起变化，每个 running 请求摊到 19–27% 的 P 池，远大于按 D 测得的 3.7–3.8%。</li>
+  <li><b>与交接协议无关：</b>同树同配置换回 Mooncake 推送，未归因 ≥ 46.0%、每个 running 摊到 25.8%，与 NIXL 的 47.1% / 26.8% 相同。</li>
+  <li><b>其他候选的上限都小：</b>store 写入作业会给请求的整张块表加引用、直到所有 rank 报告完成才释放（<code>_reference_save_blocks</code> / <code>update_connector_output</code>），能在请求结束后继续占块；
+    按每台 P 约 0.8–0.9 个请求/s、每请求约 11 次 put × 40–50 ms 估，即使串行也只约 1–2% 的 P 池，排队时间没有计量。
+    已加载完前缀、等 prefill 预算的请求在 <code>deferred_waiting</code> 里，已计入“store 预取中”。按长度加权也解释不了：D 上解码请求的时间加权平均输入是总体均值的 1.36 倍，P 上至多 1.30 倍（用 1P1D 的逐请求数据估算），只会让 P 的估算偏高。</li>
+</ul>
+<p><b>仍是推断。</b>0.825 块 / token 来自本树的准入上限公式（含窗口与取整），不是实测分配；各滑窗组的块大小与层数没有在本树的日志里核对。
+  直接验证可以在空闲的 P 上发一个无前缀、约 8K token 的请求，以 10–20 Hz 采 <code>vllm:kv_cache_usage_perc</code>：若本节成立，prefill 期间应升到约 0.825 × 8K ÷ 11,737 ≈ 56%，结束后回落到接近 0。
+  若成立，P 池的大头是 prefill 的临时工作区，而不是缓存的前缀；降低 P 的 <code>--max-num-batched-tokens</code>，或让小块的滑窗组不占整个打包步长，都会直接腾出 P 的显存。</p>
+
+<h3 class="sub">NIXL · 三级：D 池内部（每卡 20.94 GiB = 100%）</h3>
+<p>代码映射：NIXL 下 D 只在请求到达（即 P 已算完）时分配整段 prompt 的块，置为 <code>WAITING_FOR_REMOTE_KVS</code>（deferred），读完即转为 running。D 上持块的只有这两类；
+  deferred 只覆盖读取本身（以及被抢占后从 store 重载），所以几乎为 0。<code>capacity</code> 里的请求还没分配块。</p>
+<div class="legend"><span><i class="c-def"></i>读取 / 重载中（deferred）</span><span><i class="c-run"></i>解码中（running）</span><span><i class="c-free"></i>未被引用</span></div>
+<div class="barrow"><b>4P4D p256</b><div class="bar"><div class="c-def" style="width:0.4%"></div><div class="c-run" style="width:33.7%">33.7%</div><div class="c-free" style="width:65.9%">65.9%</div></div></div>
+<div class="barrow"><b>5P3D p256</b><div class="bar"><div class="c-def" style="width:1.0%"></div><div class="c-run" style="width:95.5%">95.5%</div><div class="c-free" style="width:3.5%"></div></div></div>
+<div class="barrow"><b>5P3D p320</b><div class="bar"><div class="c-def" style="width:1.0%"></div><div class="c-run" style="width:88.7%">88.7%</div><div class="c-free" style="width:10.3%">10.3%</div></div></div>
+<div class="barrow"><b>5P3D p384</b><div class="bar"><div class="c-def" style="width:0.9%"></div><div class="c-run" style="width:83.0%">83.0%</div><div class="c-free" style="width:16.1%">16.1%</div></div></div>
+<div class="scroll"><table>
+  <tr><th>配置</th><th>D KV 均值</th><th>每台 running / deferred</th><th>每台 capacity</th><th>每请求占 D 池</th><th>解码中 ≈</th><th>读取 / 重载中 ≈</th><th>未被引用</th><th>D 实际占用</th></tr>
+  <tr><td>4P4D p256</td><td>34.1%</td><td>11.9 / 0.14</td><td>0.0</td><td>2.84%</td><td>33.7%</td><td>0.4%</td><td>65.9%</td><td>7.15 GiB</td></tr>
+  <tr><td>5P3D p256</td><td>96.5%</td><td>33.5 / 0.35</td><td>16.1</td><td>2.85%</td><td>95.5%</td><td>1.0%</td><td>3.5%</td><td>20.20 GiB</td></tr>
+  <tr><td>5P3D p320</td><td>89.7%</td><td>32.4 / 0.38</td><td>9.2</td><td>2.74%</td><td>88.7%</td><td>1.0%</td><td>10.3%</td><td>18.79 GiB</td></tr>
+  <tr><td>5P3D p384</td><td>83.9%</td><td>29.8 / 0.32</td><td>5.8</td><td>2.79%</td><td>83.0%</td><td>0.9%</td><td>16.1%</td><td>17.57 GiB</td></tr>
+</table></div>
+<p class="small">D 上只有这两类持块，按请求数比例拆分与按每请求占用拆分等价；“每请求占 D 池” = D KV ÷ (running + deferred)，也是 P 池拆分所用的每请求占用的来源。</p>
+<ul>
+  <li><b>与原生 Mooncake 相反，D 上几乎全是在解码的请求。</b>原生 TP8 4P4D 同档 D 池 98%，其中 58–67% 是等 P 推送的预留；NIXL 下这一类不到 1%。</li>
+  <li><b>D 是否被填满只取决于“到达率 × 解码时长 × 每请求占用”。</b>4P4D 时 P 是瓶颈，每台 D 只解码约 12 个请求、用掉 34%；5P3D 每台 D 要承接 5/3 台 P 的产出，解码 30–34 个，接近每台约 35 个的上限，于是贴满。</li>
+  <li><b>5P3D 的 D 占用随并发递减（96.5% → 89.7% → 83.9%），是因为瓶颈从 D 转到了 P。</b>
+    <ul>
+      <li>p256 时 D 是瓶颈：最满的 D 99% 的时间 ≥97%，每台 P 有 10 个算完的请求在等 D（P 池 38%，平均多等 14 s）。p384 时 P 是瓶颈：P 排队 330 条，等 D 的只剩每台 3.8 个（14%，5.3 s）。</li>
+      <li>并发多出的 50% 堆在 P，D 收到的工作量几乎不变：D 合计生成 3,354 → 3,458 → 3,418 tok/s（相差 ≤3%）。</li>
+      <li>工作量不变时，D 的占用由每步多快决定：每台 D 的产出 ≈ 在跑 ÷ ITL，p256 33.5 ÷ 30.6 ms ≈ 1,095 tok/s，p384 29.8 ÷ 27.2 ms ≈ 1,096 tok/s，同样的产出用更少、更快的在跑请求完成。</li>
+      <li>ITL 变短的起因是 D 不再一直贴满：抢占 322 → 259 → 140，同样在跑 30–40 时每轮验证 71 → 70 → 68 ms；随后正反馈放大（在跑少 → batch 小 → 每步快 → 停留短 → 在跑更少），
+        p256 有 76% 的时间在跑 30–40，p384 只有 50%、另有 38% 在 20–30。</li>
+      <li>均值还包含没满的时段：平均 KV &lt; 80% 的时间 0% → 18% → 37%。</li>
+      <li>另有一小部分与负载无关：每个请求的输出长度由轨迹给定，三档统计段里请求的平均输入 87.9K → 82.2K → 82.2K token、输出 899 → 852 → 860 token，是样本构成不同，使每请求占用 2.85% → 2.74% → 2.79%。</li>
+    </ul></li>
+</ul>
+
+<h3 class="sub">NIXL · D 何时仍会填满：时间分布与准入</h3>
+<div class="scroll"><table>
+  <tr><th>配置</th><th>档</th><th>窗口 tok/s</th><th>TTFT / ITL</th><th>D KV 均值</th><th>各 D 中位</th><th>各 D p90</th><th>最满的 D ≥97% 的时间</th>
+    <th>每台 D 在跑</th><th>D 准入等待（和）</th><th>D 抢占</th><th>P 排队（和）</th><th>P 完成 → D 首 token</th></tr>
+  <tr><td>PR·TP8 4P4D NIXL</td><td>p256</td><td>3,108.4</td><td>61.4 s / 15.7 ms</td><td>34.1%</td><td>28–37%</td><td>45–56%</td><td>0%</td><td>11.9</td><td>0.0</td><td>0</td><td>193.2</td><td>0.54 s</td></tr>
+  <tr><td>PR·TP8 5P3D NIXL</td><td>p256</td><td>3,388.3</td><td>37.3 s / 30.6 ms</td><td>96.5%</td><td>98.0–98.4%</td><td>99.7%</td><td>99%</td><td>33.5</td><td>48.3</td><td>322</td><td>75.7</td><td>14.0 s</td></tr>
+  <tr><td>PR·TP8 5P3D NIXL</td><td>p320</td><td>3,482.6</td><td>62.7 s / 29.0 ms</td><td>89.7%</td><td>96.6–97.1%</td><td>99.5–99.6%</td><td>78%</td><td>32.4</td><td>27.5</td><td>259</td><td>209.6</td><td>8.0 s</td></tr>
+  <tr><td>PR·TP8 5P3D NIXL</td><td>p384</td><td>3,445.7</td><td>91.2 s / 27.2 ms</td><td>83.9%</td><td>84.7–94.7%</td><td>99.3–99.5%</td><td>65%</td><td>29.8</td><td>17.4</td><td>140</td><td>329.9</td><td>5.3 s</td></tr>
+</table></div>
+<p class="small">数据：<code>summary_{A8m_4p4d,B8m_5p3d}_nx_b_p*.json</code>、<code>bn_*.json</code>，第 15–45 分钟统计段。中位、p90 为各 D 的 1 Hz 采样分布；“≥97% 的时间”按 10 s 格、取最满的那台 D；
+  “P 完成 → D 首 token”取代理逐请求日志的均值。PR 树与原生树的代码、P 的 MoE 后端与日志 token 口径都不同，本节只在 PR 树内部比较。</p>
+<ul>
+  <li><b>4P4D：D 被 P 饿着。</b>P 是瓶颈（P 排队 193 条、GPU 94%），每台 D 每秒只收到约 0.85 个请求、平均解码 13.8 s，Little 预测在跑 11.7、实测 11.9；
+    每个在跑请求约占 D 的 2.9%，合计 34%。“P 完成 → D 首 token” 0.54 s 是 NIXL 交接本身（代理转发、D 分配、读 KV、首步解码），全系统同时在途约 1.8 个请求，D 准入等待为 0。</li>
+  <li><b>5P3D：D 少一台、P 多一台，正在解码的请求就把 D 填满了。</b>每台 D 在跑 30–34 个，按每个约 2.9% 已接近池子上限。p256 时 99% 的时间贴满，准入等待 48、抢占 322；
+    已算完的请求在 P 上平均多等 14 s 才被 D 接纳。吞吐比 4P4D 高 9.0%（3,388 vs 3,108）。</li>
+  <li><b>p320 / p384 的均值 90% / 84% 不是余量。</b>各 D 中位 85–97%、p90 都在 99% 以上，最满的 D 有 78% / 65% 的时间 ≥97%；
+    这些时段里集中了 99% 的准入等待和 206 / 210、115 / 119 次抢占事件（10 s 格计）。均值被另外 18% / 37% 平均 KV &lt; 80% 的时段拉低：这两档 P 排队 210 / 330 条，P 已是主要瓶颈，送到 D 的请求时多时少。</li>
+  <li><b>按时段看。</b>p320 统计段前 10 分钟 D KV 的 5 分钟均值只有 78–81%（P 积压 250 条以上、还没大量出货），之后升到 93–98%；p384 在 72–93% 之间来回。</li>
+  <li><b>长请求一次放不下。</b>每个在跑请求平均约占 2.9%（上下文约 85K token），p90 长度（约 170K）约 6%、最长（255K）约 8–9%。D 在 92–94% 时，队首若是长请求，后面的请求都要等。</li>
+  <li><b>同一组配置打开 HiSparse</b>（D 的显存只留热数据）：p256 吞吐 +11.8%、抢占清零；p320 −0.2%、p384 +4.0%——后两档 P 已是主要瓶颈。
+    p320 的 −0.2% 不是稳态值：前 25 分钟开档高约 4%，最后 5 分钟 D 越过 HiSparse 的 90% 显存水位、吞吐 −20%，两者抵消（见 burst 报告「问题的回答」七）。</li>
+</ul>
+
+<h2 id="kvmean">附：TP8 4P4D 各档 P / D 的 KV 均值</h2>
+<div class="scroll"><table>
+  <tr><th>档</th><th>窗口 tok/s</th><th>TTFT 均值 s</th><th>P KV 均值（4 台平均）</th><th>D KV 均值（4 台平均）</th><th>P 排队（4 台和）</th><th>D 抢占</th></tr>
+  <tr><td>p128</td><td>2,436.4</td><td>15.7</td><td>41.4%</td><td>56.7%</td><td>24.0</td><td>0</td></tr>
+  <tr><td>p192</td><td>2,239.4</td><td>52.0</td><td>61.4%</td><td>98.2%</td><td>105.5</td><td>542</td></tr>
+  <tr><td>p256</td><td>2,067.4</td><td>104.0</td><td>60.4%</td><td>98.3%</td><td>208.2</td><td>609</td></tr>
+  <tr><td>p320</td><td>1,966.8</td><td>167.1</td><td>59.0%</td><td>98.3%</td><td>350.6</td><td>455</td></tr>
+  <tr><td>p384</td><td>1,899.4</td><td>215.8</td><td>60.5%</td><td>98.2%</td><td>444.5</td><td>471</td></tr>
+</table></div>
+<p class="small">p192 起两侧的 KV 均值都进入平台：P 约 60%、D 约 98%，多出的并发全部变成 P 与 D 门外的 capacity 排队。</p>
+
+<h2 id="caveat">口径与局限</h2>
+<ul>
+  <li>整卡拆分用 rank 0 的启动日志；八个 rank 的权重、KV 相同。原生树的激活一项为相减所得，含 NCCL 等非 torch 占用；D 的激活与图池的分界有误差（合计 1.88 GiB 是准的）。
+    PR 树的各项取自日志的直接拆分。CUDA 可见总量 139.73 GiB 取自 PR 树日志，原生树在同型号机器上运行、按同一值计算。</li>
+  <li>D 池内只有 running 与 deferred 两类持块，按请求数比例拆分即可。P 池内的拆分借用同档 D 测得的每请求占用，前提是同一请求在 P、D 上占块相近；
+    “未归因”是总量减去可计数部分的余项，原因未确定。“算完等推送 / 等 D”在原生树取上限（速率 × P 完成到 D 首 token），在 PR 树取瓶颈时间线的实测下界。</li>
+  <li>KV 使用率只计引用数非零的块；未被引用的块里可能存着有效前缀（p128 时 P 的 GPU 命中 33%），也可能只是装箱留白。</li>
+  <li>主机侧未计入：头节点 1,800 GB 的 MooncakeStore 池（统计段内峰值 1,060–1,580 GB），承担 P 的二级前缀缓存与 D 抢占后的重载。</li>
+  <li>每档只跑一次；本文不涉及跨机器比较。</li>
+</ul>
+<footer>生成于 2026-11-11 · 数据与代码路径见页首 · 与 <code>report_agentx_64card_burst_detail.html</code> 同目录</footer>
+</main>
+</body></html>

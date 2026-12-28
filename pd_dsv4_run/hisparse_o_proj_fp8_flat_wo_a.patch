@@ -1,0 +1,25 @@
+diff --git a/vllm/models/deepseek_v4/nvidia/ops/o_proj.py b/vllm/models/deepseek_v4/nvidia/ops/o_proj.py
+--- a/vllm/models/deepseek_v4/nvidia/ops/o_proj.py
++++ b/vllm/models/deepseek_v4/nvidia/ops/o_proj.py
+@@ -86,10 +86,20 @@
+             if hasattr(wo_a, "weight_scale")
+             else wo_a.weight_scale_inv
+         )
++        if wo_a.weight.dim() == 2 and hasattr(wo_a, "weight_scale_inv"):
++            # FP8-expert checkpoints load the wo_a block scale into
++            # weight_scale_inv; weight_scale is left at its init value.
++            weight_scale = wo_a.weight_scale_inv
++        w, ws = wo_a.weight, weight_scale
++        if w.dim() == 2:
++            # FP8-expert checkpoints keep a flat (n_groups * o_lora_rank, r)
++            # weight; view it into the grouped layout the einsum expects.
++            w = w.view(n_groups, o_lora_rank, w.shape[1])
++            ws = ws.view(n_groups, ws.shape[0] // n_groups, ws.shape[1])
+         fp8_einsum(
+             "bhr,hdr->bhd",
+             (o_proj_input, o_scale),
+-            (wo_a.weight, weight_scale),
++            (w, ws),
+             z,
+             recipe=einsum_recipe,
+         )

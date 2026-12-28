@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>unified KV 下 P 节点为什么慢：单 token 开销归因、显存普查与泄漏修复（2026-11-01）</title>
+<style>
+body{font:14.5px/1.7 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1100px;margin:28px auto;padding:0 22px;color:#1f2328}
+h1{font-size:23px;margin-bottom:4px} h2{font-size:18.5px;border-bottom:1px solid #d0d7de;padding-bottom:5px;margin-top:42px}
+h3{font-size:15.5px;margin-top:26px}
+.sub{color:#57606a;font-size:13px}
+.tldr{background:#f0f7ff;border-left:4px solid #0969da;padding:10px 16px;margin:16px 0}
+.warn{background:#fff8e6;border-left:4px solid #d4a72c;padding:10px 16px;margin:16px 0}
+.ok{background:#effaf1;border-left:4px solid #2da44e;padding:10px 16px;margin:16px 0}
+table{border-collapse:collapse;margin:10px 0;font-size:13.5px}
+th,td{border:1px solid #d0d7de;padding:5px 10px;text-align:right;vertical-align:top}
+th{background:#f6f8fa} td.l,th.l{text-align:left}
+code{background:#f6f8fa;padding:1px 5px;border-radius:3px;font-size:12.5px}
+pre{background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;padding:10px 12px;overflow-x:auto;font-size:12.5px;line-height:1.5}
+.add{color:#116329;background:#dafbe1;display:block} .del{color:#82071e;background:#ffebe9;display:block}
+svg text{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+.fig{border:1px solid #eaeef2;border-radius:6px;padding:12px;margin:14px 0;background:#fff}
+.cap{color:#57606a;font-size:12.5px;margin-top:6px}
+.legend span{display:inline-block;margin-right:14px;font-size:12px} .legend i{display:inline-block;width:11px;height:11px;margin-right:4px;vertical-align:-1px;border-radius:2px}
+.cards{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:14px 0}
+.card{border:1px solid #d0d7de;border-radius:8px;padding:8px 10px;font-size:12.5px;background:#fbfcfd}
+.card b{display:block;font-size:13.5px;margin-bottom:2px}
+.card .k{color:#57606a}
+ol li,ul li{margin:3px 0}
+</style>
+</head>
+<body>
+
+<h1>unified KV 下 P 节点为什么慢：单 token 开销归因、显存普查与泄漏修复</h1>
+<div class="sub">DeepSeek V4 Pro · PP2×TP4 · AgentX p64 · 甲对（28.12.25.181 + 128.166）与丙对（28.12.25.81 + 131.87）· 树 <code>headrb1_fix</code> / <code>headrb1_leakfix</code> · 2026-10-31 深夜至 11-01 上午</div>
+
+<div class="tldr">
+<b>结论</b>
+<ol>
+<li><b>P 每个 token 慢 47%，原因是一个常驻在 P 卡上的忙等 kernel。</b>解码端用来远程读页的 copy engine 在每张 P 卡上常驻 4 个从不退出、空闲时也在忙等的 CTA。它会拖慢按 SM 数量发射的持久化 GEMM（最多慢 2 倍）和集合通信；注意力 kernel 不受影响。在原生部署的 P 卡上放一个同样形态的模仿 kernel，原生就慢到和 unified KV 一模一样（误差 &lt; 0.5%）。</li>
+<li><b>P 显存里约 21 个百分点是泄漏。</b>D 结束请求后，要先完成一次“把页写回 P”的 restore 事务，才给 P 发释放通知。但 D 的 30 秒通知截止时间从请求结束就开始计，restore 又经常要 20–30 秒，越线的请求（每次运行 14–17 个）被 D 放弃通知，P 则继续续租，最长可达 50 分钟。</li>
+<li><b>泄漏已修复并验证。</b>修复只改 D 端一个函数，改为 restore 期间不计时。修复后超时请求从 17 个降到 0，这类占用从 46.5% 降到 30.5%。但吞吐只提高 1.5%，在噪声范围内：当前瓶颈是 P 的计算速度（第 1 条），以及一块与显存无关的约 20% 空转。</li>
+<li><b>三处口径需要更正。</b>报告里“M3 的 P GPU 100%”是常驻 kernel 造成的假象；“P 新算 26–28%”大部分是失败准入造成的计数灌水，实际约 7.7%；我上一轮说“显存压力让 P 损失约 37% 吞吐”高估了。</li>
+</ol>
+</div>
+
+<div class="fig">
+<svg id="waterfall" viewBox="0 0 1000 250" width="100%"></svg>
+<div class="cap">图 1 · P 的有效计算速度从原生到 M3 实际值的分解（单位 tok/s，PP2×TP4，8192 分块）。前两级是单请求冷 prefill 的实测；第三级是负载下满步的速度（上下文更长）；最后一级是负载下的实际值。M3 实际值取 diag3 的 14 分钟窗口（1,246）以及普查和修复两次运行的 30 分钟窗口（1,309 / 1,306）。</div>
+</div>
+
+<!-- ============================================================ -->
+<h2>1. 通用原理</h2>
+
+<h3>1.1 常驻忙等 kernel 为什么能拖慢“看起来与它无关”的 GEMM</h3>
+<p>为了减少调度开销，很多大矩阵乘和集合通信 kernel 会按 GPU 的 SM 数量一次发射正好一波 CTA，每个 CTA 循环处理多块工作，并且假设所有 CTA 同时驻留。只要有几个 SM 被别的常驻 kernel 占住，就有几个 CTA 必须等第一波结束才能开始（多出一个“尾波”）；或者它们和忙等 kernel 挤在同一个 SM 上，跑得更慢。不管哪种情况，整个 kernel 都要等最慢的那个 CTA。按工作量发射大量 CTA 的 kernel（例如稀疏注意力）本来就要跑很多波，少几个 SM 只损失几个百分点。这种开销与上下文长度无关，表现为“每个 token 固定变慢”。</p>
+<div class="fig">
+<svg id="smgrid" viewBox="0 0 1000 230" width="100%"></svg>
+<div class="cap">图 2 · 示意：78 个 SM 中有 4 个被常驻 kernel 占住（红色）。一个按 78 个 CTA 发射的持久化 GEMM 只能先跑 74 个，剩下 4 个要等第一波结束，耗时接近翻倍。限制客户端可见 SM 数（MPS 95%）并不能避免这个问题，因为它不指定 CTA 落在哪几个 SM 上（见 §3.3）。</div>
+</div>
+
+<h3>1.2 两段式释放与截止时间的计时起点</h3>
+<p>资源持有方（这里是 P）等使用方（D）的“完成通知”才释放资源，另外有租约兜底。使用方为了不无限期挂着，给“发出通知”设了截止时间。如果截止时间从请求结束就开始计，又有另一个合法事务（这里是 restore：把 D 上的页写回 P）在这段时间里持有请求，那么事务一旦拖过截止线，使用方就放弃通知；而持有方看到对端的绑定“还活着”，会持续续租。结果是资源被长时间占住，表现为显存泄漏。</p>
+<div class="fig">
+<svg id="seq" viewBox="0 0 1000 330" width="100%"></svg>
+<div class="cap">图 3 · 一个真实泄漏请求的时间线（普查运行，<code>chatcmpl-3ae9415c…</code>）。restore 用了 33 秒，超过从请求结束起算的 30 秒截止时间，D 放弃通知，P 进入最长 150 次 × 约 20 秒的续租。修复后，截止时间从 restore 结束才开始计，通知在 restore 提交后立即发出。</div>
+</div>
+
+<!-- ============================================================ -->
+<h2>2. 做了哪些实验</h2>
+<div class="cards">
+<div class="card"><b>A · 单步效率</b><span class="k">甲对 diag3，M3 p64</span><br>P 每步的 token 数、耗时、空转，与显存占用逐秒对齐</div>
+<div class="card"><b>B · 单 token 开销归因</b><span class="k">丙对，单请求冷 prefill</span><br>每个变体只切换一个开关，加 torch profile 与模仿 kernel</div>
+<div class="card"><b>C · 块普查</b><span class="k">丙对，M3 p64</span><br>每 5 秒按持有者统计 P 池里每个物理块</div>
+<div class="card"><b>D · 泄漏根因</b><span class="k">丙对与甲对日志</span><br>restore 时长、终止通知超时、续租</div>
+<div class="card"><b>E · 修复与验证</b><span class="k">工作区仓库 + 丙对</span><br>单元回归测试 + 同配置重跑 M3 p64</div>
+</div>
+<p>所有 GPU 实验都在 hook 和框架层面完成，没有改产品代码；只有实验 E 改了一个函数。丙对每个变体约 12 分钟，AgentX p64 每次约 1 小时 40 分钟。</p>
+
+<!-- ============================================================ -->
+<h2>3. 实验 B：P 每个 token 慢 47% 来自哪里</h2>
+
+<h3>3.1 开关实验</h3>
+<div class="fig">
+<svg id="attrib" viewBox="0 0 1000 245" width="100%"></svg>
+<div class="cap">图 4 · 64K token 单请求冷 prefill 的耗时（丙对，直接发给 P，固定随机种子；每项 3 次中位数，极差 ≤ 0.3%）。红色是 unified KV 的变体，紫色是“原生 + 模仿常驻 kernel”。</div>
+</div>
+<table>
+<tr><th class="l">变体（只改一个开关）</th><th>16K</th><th>64K</th><th>128K</th><th>热前缀 64K+6K</th><th>相对原生</th></tr>
+<tr><td class="l">原生</td><td>5.04</td><td>15.87</td><td>31.59</td><td>2.95</td><td>1.00</td></tr>
+<tr><td class="l">原生 + MPS</td><td>5.04</td><td>15.84</td><td>31.53</td><td>2.94</td><td>1.00</td></tr>
+<tr><td class="l">unified KV 原样</td><td>7.38</td><td>23.27</td><td>46.50</td><td>4.37</td><td>1.47</td></tr>
+<tr><td class="l">unified KV 关闭 bundle 布局</td><td>7.36</td><td>23.23</td><td>46.41</td><td>4.33</td><td>1.46</td></tr>
+<tr><td class="l"><b>原生 + 模仿常驻 kernel</b></td><td><b>7.40</b></td><td><b>23.36</b></td><td><b>46.63</b></td><td><b>4.31</b></td><td><b>1.47</b></td></tr>
+<tr><td class="l">unified KV + 客户端限 95% SM</td><td>7.73</td><td>24.42</td><td>48.66</td><td>4.59</td><td>1.54</td></tr>
+<tr><td class="l">原生 + 模仿 kernel + 限 95% SM</td><td>7.74</td><td>24.47</td><td>48.79</td><td>4.51</td><td>1.54</td></tr>
+<tr><td class="l" colspan="6">无法运行的变体：C4A 存储页 64（守恒池要求每个 C4A 层独占一个 KV 组，启动检查拒绝）、存储页 32（P 只剩 0.95 GiB KV）、关闭 MPS（peer fetch 要求 copy engine 作为 MPS 客户端）。</td></tr>
+</table>
+<p>三组长度上倍数都是 1.46–1.47，不随上下文变化，说明多出来的是每 token 固定开销。排除了 MPS 和 bundle 布局之后，用模仿 kernel 做因果验证：在原生 P 的 8 张卡上各放一个 4 CTA、占满共享内存、轮询设备内存的忙等 kernel，原生就变得和 unified KV 一样慢；两边再各加 95% SM 限制，结果仍然一致。</p>
+
+<h3>3.2 kernel 级对照：只有持久化 GEMM 和通信变慢</h3>
+<div class="fig">
+<svg id="kernels" viewBox="0 0 1000 190" width="100%"></svg>
+<div class="cap">图 5 · 单次调用耗时之比（unified KV ÷ 原生），8192-token 分块，stage0 rank0 的 torch profile（甲对，由另一会话采集，<code>runs3m/prof_p_1101_0107</code>）。stage0 每步耗时 1.65 s → 2.36 s。</div>
+</div>
+
+<h3>3.3 copy engine 是什么形态，以及微基准</h3>
+<ul>
+<li>P 侧日志：<code>Unified KV peer fetch engine resident … ctas=4</code>，每张 P 卡一个常驻进程，作为 MPS 客户端运行。</li>
+<li>扩展里的持久 kernel <code>ukv_peer_fetch_persistent_kernel</code>：每线程 168–216 个寄存器，SASS 里没有 <code>NANOSLEEP</code> / <code>YIELD</code>，空闲时在忙等。</li>
+<li>P 完全空闲时（连续 15 秒没有任何一步、没有运行中请求、D 的 GPU 为 0%），P 卡的 <code>nvidia-smi</code> 利用率仍是 100%（10 个样本全部如此）。</li>
+</ul>
+<div class="fig">
+<svg id="micro" viewBox="0 0 1000 170" width="100%"></svg>
+<div class="cap">图 6 · 本机（H20-3e）微基准：8192×7168×4096 的 bf16 矩阵乘，单次耗时。模仿 kernel 只占 78 个 SM 中的 4 个（约 5%），却让矩阵乘慢了 18%；限到 95% SM 仍慢 16%；模仿 kernel 协作退出后恢复原值。</div>
+</div>
+
+<!-- ============================================================ -->
+<h2>4. 实验 A：负载下 P 的单步效率</h2>
+<div class="fig">
+<svg id="stage1" viewBox="0 0 1000 230" width="100%"></svg>
+<div class="legend"><span><i style="background:#4e79a7"></i>满步（8192 token）计算</span><span><i style="background:#9ab8d8"></i>不满步计算</span><span><i style="background:#d0d7de"></i>空转</span></div>
+<div class="cap">图 7 · 瓶颈阶段（stage1）的时间构成。无负载基准：串行冷 prompt；diag3：甲对 14 分钟稳态窗口；普查 / 修复：丙对 30 分钟窗口（按每次调用的 GPU 区间统计）。</div>
+</div>
+<table>
+<tr><th class="l">指标</th><th>无负载基准</th><th>diag3</th><th>普查（修复前）</th><th>修复后</th></tr>
+<tr><td class="l">P 实际计算 tok/s</td><td>2,549</td><td>1,246</td><td>1,309</td><td>1,306</td></tr>
+<tr><td class="l">预算填充率</td><td>100%</td><td>73.3%</td><td>81.0%</td><td>87.2%</td></tr>
+<tr><td class="l">满步占比 / &lt;2K 碎步占比</td><td>100% / 0%</td><td>58% / 17%</td><td>70% / 12%</td><td>76% / 8%</td></tr>
+<tr><td class="l">stage1 满步耗时</td><td>3,089 ms</td><td>4,119 ms</td><td>4,295 ms</td><td>4,484 ms</td></tr>
+<tr><td class="l">调度 + 结果处理（主机）</td><td>53 ms</td><td>1,361 ms</td><td>1,248 ms</td><td>1,373 ms</td></tr>
+<tr><td class="l">门外等待均值</td><td>0</td><td>18.1</td><td>24.4</td><td>23.6</td></tr>
+</table>
+<div class="fig">
+<svg id="idlekv" viewBox="0 0 1000 250" width="100%"></svg>
+<div class="cap">图 8 · 按 P 显存占用分档的 stage1 空转比例（逐秒对齐 GPU 区间与 1 Hz 指标）。diag3 的相关性最强；普查和修复两次运行里，占用低于 60% 时也有 23% 左右的空转，说明大部分空转与显存无关。</div>
+</div>
+
+<!-- ============================================================ -->
+<h2>5. 实验 C：P 池里的块都被谁占着</h2>
+<p>普查 hook 在 P 的调度器里每 5 秒遍历一次所有请求的块表，按物理块去重（bundle 化的 15 个 C4A 组共用一个块只算一次），每个块归给优先级最高的持有者。使用的块数与 vLLM 报告的占用率完全吻合（86.3%）。负载下每次普查耗时约 0.3 秒，约占引擎时间 5%。</p>
+<div class="fig">
+<svg id="census" viewBox="0 0 1000 150" width="100%"></svg>
+<div class="legend" id="censusLegend"></div>
+<div class="cap">图 9 · P 池（每个 worker 80,239 个块）在 30 分钟窗口内的平均构成。“只剩 C4A 块”指 P 上已完成、只剩 C4A bundle 块的请求，包括 D 正在解码的、restore 进行中的，以及泄漏的；修复前其中约 21 个百分点是泄漏（窗口内平均 11.6 个请求）。</div>
+</div>
+<table>
+<tr><th class="l">持有者</th><th>修复前</th><th>请求数</th><th>修复后</th><th>请求数</th></tr>
+<tr><td class="l">运行中的 prefill</td><td>21.9%</td><td>2.0</td><td>26.2%</td><td>2.4</td></tr>
+<tr><td class="l">异步加载中 / 已加载未提升 / 已加载待调度</td><td>4.9 / 2.3 / 4.0%</td><td>4.6</td><td>5.9 / 4.9 / 4.0%</td><td>5.9</td></tr>
+<tr><td class="l">已完成、等交接（还握着非 C4A 组）</td><td>6.3%</td><td>2.4</td><td>7.7%</td><td>2.9</td></tr>
+<tr><td class="l"><b>已完成、只剩 C4A 块</b></td><td><b>46.5%</b></td><td><b>26.0</b></td><td><b>30.5%</b></td><td><b>15.2</b></td></tr>
+<tr><td class="l">无主 pin</td><td>0.4%</td><td></td><td>0.5%</td><td></td></tr>
+<tr><td class="l">空闲带哈希（前缀缓存） / 干净空闲</td><td>10.7 / 3.0%</td><td></td><td>14.7 / 5.5%</td><td></td></tr>
+</table>
+<ul>
+<li>每个“只剩 C4A 块”的请求平均握着 1,451 个块，是其 C4A 块理论值（每 256 token 4 块）的约 91%：各层独立把约 40% 的页交给 D，空出的槽位分散在不同块里，几乎腾不出整块。</li>
+<li>一个运行中的 prefill 平均握着约 11.3K 个块（池的 14%）。warmup 阶段单个 96.5K token 的请求就握着 16K 块，并且每算完一个 8192 分块增加约 480 块，是长程组增量的 3 倍；多出来的部分来自窗口和压缩器状态组（含按 4096 token 间隔保留的尾部）。</li>
+</ul>
+<div class="fig">
+<svg id="timeline" viewBox="0 0 1000 285" width="100%"></svg>
+<div class="cap">图 10 · 修复前普查运行中“只剩 C4A 块”的请求数随时间变化（约每 2.5 分钟取一个样本；横轴为运行开始后的分钟数，窗口位置为近似）。计时窗口结束、D 已空闲后，仍有 17 个请求一直握着 P 池 24% 的块。</div>
+</div>
+
+<!-- ============================================================ -->
+<h2>6. 实验 D：泄漏的根因</h2>
+<div class="fig">
+<svg id="hist" viewBox="0 0 1000 230" width="100%"></svg>
+<div class="cap">图 11 · 普查运行中 382 次 restore 的历时分布（D 端从“冻结”到“提交”）。241 次落在 20–30 秒，紧贴 30 秒的终止通知截止线；≥ 30 秒的 21 次里有 17 次就是泄漏的那 17 个请求，另外 4 次恰好在截止前一刻完成。</div>
+</div>
+<div class="fig">
+<svg id="runs" viewBox="0 0 1000 200" width="100%"></svg>
+<div class="cap">图 12 · 各次 M3 运行中终止通知超时的不同请求数（D 端告警 <code>terminal notification … timed out; … relying on producer lease TTL</code>）。所有运行里，P 端续租都没有达到 150 次上限，即这些请求在窗口内一直没有被释放。</div>
+</div>
+<p><b>为什么 restore 要 20–30 秒。</b>restore 要在 D、P 之间来回好几跳（D 冻结并发出 offer → P 准备 → P worker 拷贝、写入、回报 → P 提交 → D 提交），每一跳都要等对端下一个模型步才会被处理。负载下 P 的步间隔约 5 秒。图 3 的泄漏请求里，真正的数据拷贝约 1 秒，其余都是等待。这和 store 加载链路慢的原因同源。</p>
+<p><b>代码位置。</b><code>pull_worker.py</code> 的 <code>get_finished()</code> 在请求结束时设置 <code>_demand_terminal_deadlines[req] = now + 30 s</code>；<code>_send_demand_terminal_notifications()</code> 跳过 <code>_archive_holds_request()</code> 为真的请求，但不推迟它的截止时间；restore 结束后第一次检查就走了超时分支（<code>_retire_request_binding()</code>，不发 <code>send_notif</code>）。P 端 <code>base_worker.py</code> 的 <code>_expire_leased_sends()</code> 对仍在 <code>_unified_kv_lease_exempt</code> 里的请求续租，上限 <code>_MAX_UNIFIED_KV_LEASE_RENEWALS = 150</code>，每次约 20 秒。</p>
+
+<!-- ============================================================ -->
+<h2>7. 实验 E：修复与验证</h2>
+<h3>7.1 修复（只改 D 端一个函数）</h3>
+<pre><span class="del">        candidates = [
+            req_id
+            for req_id in self._demand_terminal_pending
+            if not self._archive_holds_request(req_id)
+        ]</span><span class="add">        # The deadline bounds this consumer's own hold, so it only starts once
+        # the archive (bounded by its own timeout) lets go of the request.
+        now = time.monotonic()
+        candidates = []
+        for req_id in self._demand_terminal_pending:
+            if self._archive_holds_request(req_id):
+                self._demand_terminal_deadlines[req_id] = (
+                    now + self._demand_terminal_timeout_s
+                )
+            else:
+                candidates.append(req_id)</span></pre>
+<ul>
+<li>restore 自身有 60 秒超时，超时即取消并释放请求，所以修复后的等待仍然有界。</li>
+<li>回归测试 <code>test_terminal_deadline_waits_for_the_archive_to_release_the_request</code>：旧代码失败、新代码通过。<code>freeze_case</code> 夹具补了两个生产代码一定会设置的字段。</li>
+<li><code>test_archive_integration.py</code> 与 <code>test_nixl_unified_kv_batching.py</code> 在改动前后都是同样 8 个失败（既有问题），终止通知相关的 4 个测试全部通过。改动在工作区里，尚未提交。</li>
+</ul>
+
+<h3>7.2 端到端验证（丙对，同配置同 hook，只换成带修复的树）</h3>
+<div class="fig">
+<svg id="verify" viewBox="0 0 1000 330" width="100%"></svg>
+<div class="cap">图 13 · 修复前后对比（左：显存相关；右：性能相关）。显存明显改善，吞吐与时延的变化在单次运行的噪声范围内（同配置重复运行约差 1.3%）。</div>
+</div>
+<table>
+<tr><th class="l">指标</th><th>修复前</th><th>修复后</th></tr>
+<tr><td class="l">终止通知超时的请求</td><td>17</td><td><b>0</b></td></tr>
+<tr><td class="l">P 显存占用均值（普查）</td><td>86.3%</td><td>79.7%</td></tr>
+<tr><td class="l">只剩 C4A 块的占比</td><td>46.5%</td><td>30.5%</td></tr>
+<tr><td class="l">前缀缓存（空闲带哈希）</td><td>10.7%</td><td>14.7%</td></tr>
+<tr><td class="l">P 运行中 / 门外等待</td><td>1.54 / 24.2</td><td>1.76 / 23.3</td></tr>
+<tr><td class="l">输出吞吐</td><td>153.5 tok/s</td><td>155.8 tok/s</td></tr>
+<tr><td class="l">TTFT 均值 / p90</td><td>166.0 / 269.6 s</td><td>161.4 / 270.0 s</td></tr>
+<tr><td class="l">ITL 均值</td><td>62.6 ms</td><td>63.0 ms</td></tr>
+<tr><td class="l">P 实际计算速度</td><td>1,309 tok/s</td><td>1,306 tok/s</td></tr>
+</table>
+<div class="ok">修复让 P 的步调度明显改善（预算填充率 81% → 87%，碎步 12% → 8%），但每步也随之变长（平均每步装的请求更多），P 的计算速度没变，所以吞吐不变。这说明当前 M3 的瓶颈已经不是显存，而是 P 的计算速度。</div>
+
+<!-- ============================================================ -->
+<h2>8. 口径更正</h2>
+<table>
+<tr><th class="l">之前的说法</th><th class="l">更正</th><th class="l">依据</th></tr>
+<tr><td class="l">M3 的 P GPU 利用率 100%，说明 P 算力饱和</td><td class="l">常驻忙等 kernel 让 P 卡在空闲时也显示 100%，这个指标不能说明饱和</td><td class="l">§3.3</td></tr>
+<tr><td class="l">M3 的 P 新算 25.6% / 28.0%（原生 5.6% / 7.8%）</td><td class="l">计数器在每次准入尝试时都累加查询、只在成功时累加 store 命中；按请求拆解，实际调度的 prefill 只占 prompt 的 7.7%（原生 5.5%）</td><td class="l">11:45 诊断运行逐请求拆解</td></tr>
+<tr><td class="l">显存压力让 P 损失约 37% 吞吐</td><td class="l">低占用时也有约 20% 空转；修复泄漏、腾出 16 个百分点后吞吐不变</td><td class="l">图 8、§7.2</td></tr>
+<tr><td class="l">D 解码期保留的 C4A 块约占 P 池 22–25%</td><td class="l">只剩 C4A 块的占用实测 46.5%，其中约 21 个百分点是泄漏</td><td class="l">§5、§6</td></tr>
+</table>
+
+<h2>9. 下一步</h2>
+<ol>
+<li><b>收益最大：让常驻 kernel 空闲时退避休眠，或只在有解码请求时驻留。</b>理论上 P 的单 token 时间可降到约 0.68 倍。需要改编译好的 peer-fetch 扩展；可以先用模仿 kernel 测不同退避策略的影响。</li>
+<li><b>与显存无关的约 20% 空转</b>：嫌疑是主机侧每步约 1.3 秒的调度与结果处理，以及加载链路按步对齐的控制时延，需要单独拆解。</li>
+<li><b>restore 的 20–30 秒</b>：它本身让 P 多握着约 4 个请求的块（约 7%），也是泄漏的诱因。可以让 restore 的控制面不按模型步对齐；P 端 150 × 20 秒的续租上限也偏长。</li>
+<li>泄漏修复补一条 PR 前需要的验证：在 p128 下重跑，确认 restore 更长时同样不再泄漏。</li>
+</ol>
+
+<h2>10. 数据与产物</h2>
+<ul>
+<li>实验 A：甲对 <code>/dockerdata/agentx_repro/runs3m/diag3_m3_p64_1031_2334/</code>（A 机的 step 与 stage0 exec、B 机的 stage1 exec）。</li>
+<li>实验 B：丙对 25.81 <code>/dockerdata/ukv3m/agentx_repro/runs3m/attrib_1101/&lt;变体&gt;/p4/*/chunk_bench.json</code>；kernel profile：甲对 <code>runs3m/prof_p_1101_0107/trace_*/profiler_out_0.txt</code>。</li>
+<li>实验 C / E：丙对 <code>runs3m/census_m3_p64_1101/</code>、<code>runs3m/leakfix_m3_p64_1101/</code>（<code>diag/census_*.jsonl</code>、<code>step_*.jsonl</code>、<code>exec_*.jsonl</code>）。</li>
+<li>hook：丙对 <code>/dockerdata/ukv3m/agentx_repro/diag_census/</code>（<code>sitecustomize.py</code> 普查与单步计时、<code>spinner.py</code> 模仿 kernel、<code>spin_bench.sh</code>）。</li>
+<li>修复：工作区 <code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py</code>、<code>tests/v1/unified_kv/test_archive_integration.py</code>；丙对验证树 <code>trees/headrb1_leakfix</code>。</li>
+<li>丙对框架诊断入口（默认不生效，原件备份为 <code>*.pre_attrib</code>）：<code>start_3m.sh</code>（<code>UKV_MPS</code>、<code>UKV_EXTRA_ENV</code>）、<code>run_3m.sh</code>（<code>UKV_OVERRIDE_ENV</code>）、<code>run_case_3m.py</code>（<code>UKV_MPS</code>、<code>UKV_FORCE_MPS</code>）、<code>store_master_3m.sh</code>（<code>UKV_STORE_MASTER_PORT</code>、<code>UKV_STORE_POOL_PORT</code>）。25.81 上 50051 / 50052 曾被外部连接临时占用，验证运行用的是 29851 / 29852。</li>
+</ul>
+
+<script>
+const NS='http://www.w3.org/2000/svg';
+function el(svg,name,attrs,text){const e=document.createElementNS(NS,name);for(const k in attrs)e.setAttribute(k,attrs[k]);if(text!=null)e.textContent=text;svg.appendChild(e);return e;}
+function S(id){return document.getElementById(id);}
+
+/* generic horizontal bars */
+function hbars(id,title,items,opt){
+  const svg=S(id),x0=opt.label||260,x1=opt.right||900,y0=opt.top||40,h=opt.rowH||28,max=opt.max;
+  el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},title);
+  items.forEach((it,i)=>{const y=y0+i*h,w=(x1-x0)*it[1]/max;
+    el(svg,'text',{x:x0-8,y:y+h*0.62,'font-size':12.5,'text-anchor':'end'},it[0]);
+    el(svg,'rect',{x:x0,y:y+3,width:Math.max(1,w),height:h-8,fill:it[2]||'#4e79a7',rx:2});
+    el(svg,'text',{x:x0+w+6,y:y+h*0.62,'font-size':12},it[3]!=null?it[3]:String(it[1]));});
+  if(opt.ref!=null){const x=x0+(x1-x0)*opt.ref/max;el(svg,'line',{x1:x,x2:x,y1:y0-4,y2:y0+items.length*h,stroke:'#57606a','stroke-dasharray':'4,3'});
+    if(opt.refLabel)el(svg,'text',{x:x+4,y:y0-8,'font-size':11,fill:'#57606a'},opt.refLabel);}
+}
+
+/* Fig 1 waterfall */
+(function(){const svg=S('waterfall');el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'P 的有效计算速度（tok/s）：从原生到 M3 实际');
+  const steps=[['原生，无负载冷 prompt',4130,'#59a14f',''],['M3，无负载冷 prompt',2549,'#e15759','×0.62 常驻忙等 kernel'],['M3，负载下满步',1989,'#f28e2b','×0.78 上下文更长'],['M3，负载下实际',1290,'#8c959f','×0.65 空转 + 不满步']];
+  const x0=250,x1=900,max=4130,h=46;
+  steps.forEach((s,i)=>{const y=40+i*h,w=(x1-x0)*s[1]/max;
+    el(svg,'text',{x:x0-8,y:y+27,'font-size':12.5,'text-anchor':'end'},s[0]);
+    el(svg,'rect',{x:x0,y:y+8,width:w,height:30,fill:s[2],rx:2});
+    el(svg,'text',{x:x0+w+8,y:y+28,'font-size':12.5,'font-weight':600},(i==3?'1,246–1,309':s[1].toLocaleString()));
+    if(s[3])el(svg,'text',{x:x0+w+8+(i==3?92:44),y:y+28,'font-size':11.5,fill:'#57606a'},s[3]);});
+})();
+
+/* Fig 2 SM grid */
+(function(){const svg=S('smgrid');el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'一张 H20-3e 的 78 个 SM，其中 4 个被常驻忙等 kernel 占住');
+  for(let i=0;i<78;i++){const r=Math.floor(i/13),c=i%13,busy=i<4;
+    el(svg,'rect',{x:20+c*26,y:40+r*26,width:22,height:22,rx:3,fill:busy?'#e15759':'#c9daf0',stroke:'#fff'});}
+  el(svg,'text',{x:20,y:215,'font-size':12,fill:'#57606a'},'红：copy engine 的 4 个常驻 CTA（每线程 168–216 寄存器，忙等）');
+  const x0=400; el(svg,'text',{x:x0,y:52,'font-size':12.5,'font-weight':600},'一个按 78 个 CTA 发射的持久化 GEMM');
+  el(svg,'text',{x:x0,y:84,'font-size':12},'无常驻 kernel：');
+  el(svg,'rect',{x:x0+110,y:70,width:240,height:20,fill:'#4e79a7'});el(svg,'text',{x:x0+356,y:85,'font-size':11.5},'78 个 CTA 一波跑完 → T');
+  el(svg,'text',{x:x0,y:124,'font-size':12},'有常驻 kernel：');
+  el(svg,'rect',{x:x0+110,y:110,width:240,height:20,fill:'#4e79a7'});el(svg,'text',{x:x0+230,y:125,'font-size':11,fill:'#fff','text-anchor':'middle'},'第 1 波 74 个 CTA');
+  el(svg,'rect',{x:x0+350,y:110,width:240,height:20,fill:'#e15759',opacity:.75});el(svg,'text',{x:x0+470,y:125,'font-size':11,fill:'#fff','text-anchor':'middle'},'尾波 4 个 CTA');
+  el(svg,'text',{x:x0+110,y:150,'font-size':11.5,fill:'#57606a'},'→ 接近 2T（实测 DeepGEMM 1.99 倍）；');
+  el(svg,'text',{x:x0+110,y:166,'font-size':11.5,fill:'#57606a'},'或 CTA 与忙等 kernel 挤在同一个 SM，同样拖慢最慢的那个');
+  el(svg,'text',{x:x0,y:198,'font-size':12},'稀疏注意力（按工作量发射，多波）：');
+  el(svg,'text',{x:x0,y:216,'font-size':12},'少 4 个 SM 只影响约 5% → 实测 1.00 倍');
+})();
+
+/* Fig 3 sequence */
+(function(){const svg=S('seq');const x0=150,sc=19,X=t=>x0+t*sc;
+  el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'一个泄漏请求的 restore 与终止通知（横轴：D 结束后的秒数）');
+  for(let t=0;t<=40;t+=5){el(svg,'line',{x1:X(t),x2:X(t),y1:40,y2:250,stroke:'#eaeef2'});el(svg,'text',{x:X(t),y:265,'font-size':11,'text-anchor':'middle',fill:'#57606a'},t+' s');}
+  el(svg,'text',{x:10,y:78,'font-size':13,'font-weight':600},'D（解码端）');el(svg,'text',{x:10,y:168,'font-size':13,'font-weight':600},'P（prefill 端）');
+  el(svg,'line',{x1:x0,x2:X(40),y1:75,y2:75,stroke:'#8c959f'});el(svg,'line',{x1:x0,x2:X(40),y1:165,y2:165,stroke:'#8c959f'});
+  el(svg,'rect',{x:X(0),y:62,width:X(33)-X(0),height:26,fill:'#fff3d6',stroke:'#bf8700'});el(svg,'text',{x:X(16.5),y:80,'font-size':11.5,'text-anchor':'middle'},'restore 持有请求（不发终止通知）33 s');
+  el(svg,'rect',{x:X(12),y:152,width:X(29)-X(12),height:26,fill:'#e7f0fa',stroke:'#4e79a7'});el(svg,'text',{x:X(20.5),y:170,'font-size':11.5,'text-anchor':'middle'},'P 准备、拷贝、提交（等 P 的模型步）');
+  const arrow=(t1,y1,t2,y2,c)=>{el(svg,'line',{x1:X(t1),y1:y1,x2:X(t2),y2:y2,stroke:c||'#57606a','stroke-width':1.6,'marker-end':'url(#am)'});};
+  const d=el(svg,'defs',{});const m=document.createElementNS(NS,'marker');m.setAttribute('id','am');m.setAttribute('viewBox','0 0 10 10');m.setAttribute('refX','9');m.setAttribute('refY','5');m.setAttribute('markerWidth','7');m.setAttribute('markerHeight','7');m.setAttribute('orient','auto');const p=document.createElementNS(NS,'path');p.setAttribute('d','M0,0 L10,5 L0,10 z');p.setAttribute('fill','#57606a');m.appendChild(p);d.appendChild(m);
+  arrow(0,90,12,150);el(svg,'text',{x:X(1),y:122,'font-size':11},'冻结 + offer（12 s）');
+  arrow(29,150,33,90);el(svg,'text',{x:X(33)+6,y:140,'font-size':11},'P 提交 → D（4 s）');
+  el(svg,'line',{x1:X(30),x2:X(30),y1:40,y2:250,stroke:'#cf222e','stroke-width':2,'stroke-dasharray':'5,3'});
+  el(svg,'text',{x:X(30)+4,y:50,'font-size':11.5,fill:'#cf222e'},'截止：D 结束 + 30 s');
+  el(svg,'text',{x:X(33)+6,y:104,'font-size':11.5,fill:'#cf222e'},'修复前：已过截止 → 放弃通知');
+  el(svg,'rect',{x:X(33),y:190,width:X(40)-X(33),height:22,fill:'#f28e8c'});el(svg,'text',{x:X(33)+4,y:205,'font-size':11,fill:'#fff'},'P 续租 →');
+  el(svg,'text',{x:X(33)+2,y:232,'font-size':11.5,fill:'#cf222e'},'最长约 50 分钟才释放');
+  el(svg,'text',{x:X(0),y:300,'font-size':12,fill:'#1a7f37'},'修复后：restore 持有期间截止时间不断后推；restore 一结束就给 P 的 8 个 rank 发通知，P 随即释放这个请求的 C4A 块。');
+  el(svg,'text',{x:X(0),y:320,'font-size':11.5,fill:'#57606a'},'日志时间：D 冻结 04:01:31 · P 准备 04:01:43 · P 提交 04:02:00 · D 提交与超时告警 04:02:04');
+})();
+
+/* Fig 4 attribution bars */
+hbars('attrib','64K 冷 prefill 耗时（秒，越短越好）',[
+ ['原生',15.87,'#59a14f','15.87'],['原生 + MPS',15.84,'#59a14f','15.84'],
+ ['unified KV 原样',23.27,'#e15759','23.27（×1.47）'],['unified KV 关闭 bundle 布局',23.23,'#e15759','23.23'],
+ ['原生 + 模仿常驻 kernel',23.36,'#8250df','23.36（×1.47）'],
+ ['unified KV + 限 95% SM',24.42,'#e15759','24.42'],['原生 + 模仿 kernel + 限 95% SM',24.47,'#8250df','24.47']
+],{max:26,label:270,ref:15.87,refLabel:'原生'});
+
+/* Fig 5 kernel ratios */
+hbars('kernels','单次调用耗时之比：unified KV ÷ 原生（1.0 = 不变）',[
+ ['稀疏注意力 sparse_prefill_fwd',1.00,'#59a14f','1.00'],['逐元素（silu、量化）',1.07,'#9fd39a','1.05–1.08'],
+ ['NCCL all-reduce',1.45,'#f28e2b','1.45'],['Marlin MoE GEMM',1.53,'#e15759','1.53'],['DeepGEMM fp8 GEMM（最大一个）',1.99,'#cf222e','1.99']
+],{max:2.2,label:270,ref:1.0,refLabel:'1.0'});
+
+/* Fig 6 micro */
+hbars('micro','bf16 矩阵乘单次耗时（ms）',[
+ ['基准',3.563,'#59a14f','3.563'],['+ 模仿常驻 kernel',4.211,'#8250df','4.211（+18%）'],['+ 模仿 kernel + 限 95% SM',4.133,'#8250df','4.133（+16%）'],['模仿 kernel 退出后',3.564,'#59a14f','3.564']
+],{max:4.6,label:270});
+
+/* stacked helper */
+function stacks(id,title,rows,cats,opt){
+  const svg=S(id),x0=opt.label||200,x1=opt.right||960,y0=opt.top||40,h=opt.rowH||34;
+  el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},title);
+  rows.forEach((r,i)=>{const y=y0+i*h;let x=x0;const tot=r[1].reduce((a,b)=>a+b,0);
+    el(svg,'text',{x:x0-8,y:y+h*0.58,'font-size':12.5,'text-anchor':'end'},r[0]);
+    r[1].forEach((v,j)=>{const w=(x1-x0)*v/tot;el(svg,'rect',{x:x,y:y+4,width:w,height:h-10,fill:cats[j][1]});
+      if(w>34)el(svg,'text',{x:x+w/2,y:y+h*0.58,'font-size':10.5,'text-anchor':'middle',fill:cats[j][2]||'#fff'},v.toFixed(opt.decimals||0)+'%');x+=w;});});
+  if(opt.legend){const L=S(opt.legend);L.innerHTML=cats.map(c=>`<span><i style="background:${c[1]}"></i>${c[0]}</span>`).join('');}
+}
+
+/* Fig 7 stage1 composition */
+stacks('stage1','stage1（瓶颈阶段）时间构成',[
+ ['无负载基准',[96,0,4]],['diag3（甲对）',[50,23,27]],['普查（修复前）',[59,16,25]],['修复后',[59,15,27]]
+],[['满步','#4e79a7'],['不满步','#9ab8d8','#1f2328'],['空转','#d0d7de','#1f2328']],{label:170,rowH:42});
+
+/* Fig 8 idle vs kv grouped bars */
+(function(){const svg=S('idlekv');el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'stage1 空转比例 vs P 显存占用分档');
+  const bins=['<60%','60–80%','80–90%','≥90%'];const series=[['diag3（甲对）','#e15759',[6,11,28,43]],['普查（修复前）','#4e79a7',[23,16,26,31]],['修复后','#59a14f',[23,18,23,28]]];
+  const x0=90,base=210,sc=3.6,gw=200;
+  for(let v=0;v<=40;v+=10){const y=base-v*sc;el(svg,'line',{x1:x0-6,x2:x0+4*gw,y1:y,y2:y,stroke:'#eaeef2'});el(svg,'text',{x:x0-10,y:y+4,'font-size':11,'text-anchor':'end',fill:'#57606a'},v+'%');}
+  bins.forEach((b,i)=>{el(svg,'text',{x:x0+i*gw+gw/2,y:base+18,'font-size':12,'text-anchor':'middle'},'占用 '+b);
+    series.forEach((s,j)=>{const v=s[2][i],x=x0+i*gw+30+j*48;el(svg,'rect',{x:x,y:base-v*sc,width:40,height:v*sc,fill:s[1]});el(svg,'text',{x:x+20,y:base-v*sc-4,'font-size':11,'text-anchor':'middle'},v+'%');});});
+  series.forEach((s,j)=>{el(svg,'rect',{x:320+j*130,y:12,width:11,height:11,fill:s[1]});el(svg,'text',{x:336+j*130,y:22,'font-size':11.5},s[0]);});
+  el(svg,'text',{x:x0,y:245,'font-size':11,fill:'#57606a'},'diag3 的 <60% 档只有 18 个样本；普查和修复两次运行各约 1,700–1,800 个样本。');
+})();
+
+/* Fig 9 census */
+stacks('census','P 池平均构成（% of 80,239 块）',[
+ ['修复前',[21.9,11.2,6.3,25.5,21.0,0.4,10.7,3.0]],
+ ['修复后',[26.2,14.8,7.7,30.5,0.0,0.5,14.7,5.5]]
+],[['运行中 prefill','#4e79a7'],['加载中 / 已加载','#f28e2b'],['等交接','#76b7b2'],['只剩 C4A（正常）','#8250df'],['只剩 C4A（泄漏）','#cf222e'],['无主 pin','#57606a'],['空闲带哈希','#9fd39a','#1f2328'],['干净空闲','#d0d7de','#1f2328']],{label:110,rowH:48,legend:'censusLegend',decimals:1});
+
+/* Fig 10 timeline */
+(function(){const svg=S('timeline');el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'修复前：“只剩 C4A 块”的请求数（柱）与 P 显存占用（线）');
+  const pts=[[55,14,.83],[58,23,.65],[61,21,.98],[63,30,.90],[66,27,.97],[68,31,.82],[71,29,.94],[74,34,.87],[76,35,.99],[79,27,.99],[81,20,.86],[84,32,.96],[87,29,.54],[89,20,.32],[90,18,.27],[92,17,.24],[94,17,.24]];
+  const X=m=>80+(m-50)*19,base=225,sc=4.6;
+  el(svg,'rect',{x:X(53),y:36,width:X(83)-X(53),height:base-36,fill:'#f0f7ff'});el(svg,'text',{x:X(53)+4,y:50,'font-size':11,fill:'#0969da'},'计时窗口（约）');
+  el(svg,'rect',{x:X(83),y:36,width:X(93)-X(83),height:base-36,fill:'#fff8e6'});el(svg,'text',{x:X(83)+4,y:50,'font-size':11,fill:'#bf8700'},'宽限');
+  for(let m=50;m<=95;m+=5)el(svg,'text',{x:X(m),y:base+16,'font-size':11,'text-anchor':'middle',fill:'#57606a'},m+' min');
+  pts.forEach(p=>{el(svg,'rect',{x:X(p[0])-5,y:base-p[1]*sc,width:10,height:p[1]*sc,fill:'#8250df'});});
+  let d='';pts.forEach((p,i)=>{d+=(i?'L':'M')+X(p[0])+','+(base-p[2]*170);});el(svg,'path',{d:d,fill:'none',stroke:'#e15759','stroke-width':2});
+  el(svg,'line',{x1:X(50),x2:X(95),y1:base-17*sc,y2:base-17*sc,stroke:'#cf222e','stroke-dasharray':'4,3'});
+  el(svg,'text',{x:X(50)+4,y:base-17*sc-6,'font-size':11.5,fill:'#cf222e'},'17（运行结束时的泄漏数）');
+  el(svg,'text',{x:X(66),y:base-31*sc-30,'font-size':11.5,fill:'#57606a'},'71.8 分钟：只剩 C4A 31 个，D 在跑 12 个');
+  el(svg,'rect',{x:80,y:262,width:11,height:11,fill:'#8250df'});el(svg,'text',{x:96,y:272,'font-size':11.5},'只剩 C4A 的请求数（左轴，每格 1 个请求高 4.6 px）');
+  el(svg,'line',{x1:440,x2:452,y1:268,y2:268,stroke:'#e15759','stroke-width':2});el(svg,'text',{x:456,y:272,'font-size':11.5},'P 显存占用（0–100%）');
+  el(svg,'text',{x:640,y:272,'font-size':11.5,fill:'#57606a'},'窗口结束后 D 在跑 0 个、KV 0%');
+})();
+
+/* Fig 11 histogram */
+(function(){const svg=S('hist');el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'restore 历时分布（382 次）');
+  const bins=[['0–10 s',36,'#9fd39a'],['10–20 s',84,'#59a14f'],['20–30 s',241,'#f28e2b'],['≥ 30 s',21,'#cf222e']];const x0=120,base=190,sc=0.55;
+  bins.forEach((b,i)=>{const x=x0+i*190;el(svg,'rect',{x:x,y:base-b[1]*sc,width:130,height:b[1]*sc,fill:b[2]});el(svg,'text',{x:x+65,y:base-b[1]*sc-6,'font-size':12,'text-anchor':'middle'},b[1]+(i==3?'（17 个泄漏）':''));el(svg,'text',{x:x+65,y:base+18,'font-size':12,'text-anchor':'middle'},b[0]);});
+  el(svg,'line',{x1:x0+3*190-30,x2:x0+3*190-30,y1:40,y2:base,stroke:'#cf222e','stroke-dasharray':'5,3'});el(svg,'text',{x:x0+3*190-26,y:52,'font-size':11.5,fill:'#cf222e'},'30 s 终止通知截止');
+})();
+
+/* Fig 12 runs */
+hbars('runs','终止通知超时的不同请求数',[
+ ['甲对 正式 p64',17,'#cf222e'],['甲对 正式 p128',16,'#cf222e'],['甲对 修复调度器后 p64',15,'#cf222e'],['甲对 diag3 p64',14,'#cf222e'],['丙对 普查 p64',17,'#cf222e'],['丙对 泄漏修复后 p64',0,'#59a14f','0']
+],{max:20,label:240});
+
+/* Fig 13 verify */
+(function(){const svg=S('verify');el(svg,'text',{x:10,y:22,'font-size':13.5,'font-weight':600},'修复前（灰）vs 修复后（绿）');
+  const left=[['超时请求数',17,0,20,''],['只剩 C4A 占比 %',46.5,30.5,60,'%'],['P 显存占用 %',86.3,79.7,100,'%'],['前缀缓存 %',10.7,14.7,20,'%']];
+  const right=[['输出吞吐 tok/s',153.5,155.8,180,''],['TTFT 均值 s',166.0,161.4,200,''],['P 计算 tok/s',1309,1306,1500,''],['预算填充率 %',81.0,87.2,100,'%']];
+  function panel(items,x0,w){items.forEach((it,i)=>{const y=50+i*68;el(svg,'text',{x:x0,y:y,'font-size':12.5,'font-weight':600},it[0]);
+    [[it[1],'#8c959f'],[it[2],'#59a14f']].forEach((v,j)=>{const ww=w*v[0]/it[3];el(svg,'rect',{x:x0,y:y+8+j*20,width:Math.max(1,ww),height:16,fill:v[1]});el(svg,'text',{x:x0+ww+6,y:y+21+j*20,'font-size':11.5},String(v[0])+it[4]);});});}
+  panel(left,20,360);panel(right,520,360);
+})();
+</script>
+</body>
+</html>

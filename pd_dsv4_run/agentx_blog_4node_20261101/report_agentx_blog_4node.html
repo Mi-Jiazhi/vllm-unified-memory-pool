@@ -1,0 +1,135 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<title>四机 DSv4 Pro：LMSYS H20 博客 P/D 布局（S1）AgentX p256 / p512</title>
+<style>
+body{font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1240px;margin:24px auto;padding:0 20px;color:#1f2328}
+h1{font-size:22px} h2{font-size:18px;border-bottom:1px solid #d0d7de;padding-bottom:4px;margin-top:32px} h3{font-size:15px}
+table{border-collapse:collapse;margin:10px 0;font-size:13px} th,td{border:1px solid #d0d7de;padding:4px 8px;text-align:right}
+th{background:#f6f8fa} td:first-child,td:nth-child(2){text-align:left}
+.charts{display:grid;grid-template-columns:1fr 1fr;gap:12px} .chart{width:100%;background:#fff;border:1px solid #eaeef2}
+.ct{font-size:13px;font-weight:600} .ax{font-size:11px;fill:#57606a} .bv{font-size:10px;fill:#1f2328} .grid{stroke:#eaeef2}
+.legend span{display:inline-block;margin-right:16px} .legend i{display:inline-block;width:12px;height:12px;margin-right:4px;vertical-align:-1px}
+.box{background:#f6f8fa;border-left:4px solid #0969da;padding:8px 14px;margin:12px 0} code{background:#f6f8fa;padding:1px 4px;border-radius:3px}
+</style></head><body>
+<h1>四机 DeepSeek V4 Pro：LMSYS H20 博客 P/D 布局（S1）在 AgentX p256 / p512 下的表现</h1>
+<p>AgentX 256K（AIPerf 0.12.0 <code>inferencex-agentx-mvp</code>，seed 42，thinking=high，S1 为 1200 s 发送窗口 + 600 s grace；M1 / M2 为 1800 s + 600 s）·
+S1：P、D 各 PP2-TP8（MoE-TP8，无 EP），chunked prefill 4096，store p256 600 GB / p512 2×600 GB · 树 <code>headrb1_fix</code> · 2026-11-01</p>
+<h2>1 通用原理</h2>
+<ul>
+<li><b>流水线并行 × 张量并行的容量算术。</b>MLA 类注意力的 latent KV 在张量并行的各 rank 上复制，TP 不降低每卡每 token 的 KV 字节；
+流水线并行按层切分，每卡只存一半层的 KV，同时权重也被摊到 2 倍的卡上。PP2-TP8 因此同时拿到两份收益：每卡权重约为单机 TP8 的一半，
+腾出的显存全部变成 KV，而每 token 的 KV 字节也减半，实例的 token 容量约为单机 TP8 的 10 倍以上。代价是每步串行经过两段，并多一次跨机激活传输。</li>
+<li><b>MoE 张量并行与专家并行。</b>专家并行按专家切分，prefill 时路由倾斜会让持有热门专家的 rank 成为拖尾；张量并行让每个 rank 对同一批 token 计算所有专家的一个切片，
+负载天然均衡，通信是 NVLink 上可预测的规约。代价是每个专家的 GEMM 维度被切小（这里每卡中间维 384），小批次下的算子效率下降。</li>
+<li><b>闭环负载下的瓶颈传递。</b>AgentX 每条通道的下一轮要等上一轮完成，任一阶段饱和都会以排队的形式体现在 TTFT 上，并压低完成数与输出吞吐。
+多轮 agent 会话约 90% 的 prompt 是历史前缀，prefill 端的真实负载是“新计算 token + 二级缓存加载”，所以前缀工作集能否留在 P 本地 / store 内决定 P 的有效吞吐。</li>
+<li><b>快照式 warmup 是串行的。</b>负载生成器在计时前把每条通道采样时刻之前的最后一个请求重放一次，以把缓存状态预热到采样时刻；这些请求逐条发出、间隔约 10 s，
+总时长 ≈ 通道数 × (单条冷 prefill + 10 s)，与服务端的并发吞吐无关。</li>
+<li><b>跨机 RoCE 的可达性判定。</b>RoCEv2 是三层可路由的；通信库在建立连接前会用主机路由表判断“从这个端口能否到达对端地址”。
+多 rail 网络里各端口在独立子网、主机缺少逐端口的策略路由时，这个用户态检查会误判不可达，而硬件路径本身是通的。</li>
+</ul>
+
+<h2>2 部署映射</h2>
+<table><thead><tr><th>角色</th><th>stage 0（API / 头节点）</th><th>stage 1（headless）</th><th>并行</th></tr></thead><tbody>
+<tr><td>P</td><td>28.12.129.209（API 8100、store master + pool owner、编排器 / 代理 / AIPerf / 采样器）</td><td>28.12.129.234（p512 的第二个 pool owner）</td>
+<td>PP2-TP8，MoE-TP8，eager，前缀缓存（retention 4096），显存 0.92，<code>max-num-seqs</code> 128</td></tr>
+<tr><td>D</td><td>28.12.25.81（API 8200）</td><td>28.12.131.87</td>
+<td>PP2-TP8，MoE-TP8，<code>FULL_AND_PIECEWISE</code> capture 256，无前缀缓存，显存 0.90，<code>max-num-seqs</code> 256</td></tr>
+</tbody></table>
+<ul>
+<li>代码与参数沿用 10-31 的 M1 / M2：树 <code>headrb1_fix</code>（四台 <code>scheduler.py</code> 统一为纠正过 stall valve 的版本），Pro b5968e91（MXFP4 专家走 Marlin），
+<code>--kv-cache-dtype fp8</code>、<code>--max-model-len 262144</code>、FP8 O 投影 + DeepGEMM dense linear、<code>PYTHONHASHSEED=0</code>、AIPerf 请求超时 10800 s、每档全栈重启。
+与 M1 / M2 不同：分块 4096（M1 / M2 为 8192）、P / D 去掉 <code>--enable-expert-parallel</code>、D 并发与 capture 256、发送窗口 1200 s（M1 / M2 为 1800 s）。</li>
+<li>P 连接器 <code>MultiConnector[NixlConnector kv_producer, MooncakeStoreConnector kv_both]</code>；P 每算完一块就写 store。D 只用 NIXL consumer。
+P stage k 的 KV 由 D stage k 经 UCX/RoCE 跨对拉取（209→81、234→87），两端 <code>pp_layer_split</code> 相同。</li>
+<li>NIXL 握手：PP 下各 stage 的握手元数据由引擎头节点的 EngineCore 统一发布，所以 P 两台的 <code>VLLM_NIXL_SIDE_CHANNEL_HOST</code> 都是 129.209，D 两台都是 25.81。</li>
+<li>跨对 RoCE：每台机器的 bond2–8 各在独立 /25 子网，主机到 <code>28.0.0.0/8</code> 的路由走 bond1，UCX 默认的 <code>route</code> 可达性检查因此拒绝 bond2–8（首次冒烟 0 次交接成功）；
+设 <code>UCX_IB_ROCE_REACHABILITY_MODE=all</code> 后 8 条 rail 全部可用，单 worker 交接约 19 GB/s。逐 rail 的 NCCL 实测证实硬件路径可达（send/recv 21–34 GB/s）。</li>
+<li>框架：<code>/dockerdata/ukv3m/agentx_repro/scripts4n/</code>（<code>scripts3m</code> 的四机扩展，部署名 <code>blog-s1</code>，布局 <code>UKV_LAYOUT=quad</code>），驱动 <code>blog_formal.sh</code>。</li>
+</ul>
+
+<div class="legend"><span><i style="background:#e15759"></i>S1 · P PP2-TP8 + D PP2-TP8（4 机）</span><span><i style="background:#59a14f"></i>M2 · 原生 PP2×TP4 1P1D（2 机）</span><span><i style="background:#4e79a7"></i>M1 · 原生 TP8 1P1D（2 机）</span></div>
+<div class="charts"><svg viewBox="0 0 560 230" class="chart"><text x="50" y="16" class="ct">输出吞吐（AIPerf，含 grace）</text><line x1="50" x2="550" y1="26.0" y2="26.0" class="grid"/><text x="44" y="30.0" class="ax" text-anchor="end">733</text><line x1="50" x2="550" y1="68.5" y2="68.5" class="grid"/><text x="44" y="72.5" class="ax" text-anchor="end">550</text><line x1="50" x2="550" y1="111.0" y2="111.0" class="grid"/><text x="44" y="115.0" class="ax" text-anchor="end">367</text><line x1="50" x2="550" y1="153.5" y2="153.5" class="grid"/><text x="44" y="157.5" class="ax" text-anchor="end">183</text><line x1="50" x2="550" y1="196.0" y2="196.0" class="grid"/><text x="44" y="200.0" class="ax" text-anchor="end">0</text><text x="112.5" y="218" class="ax" text-anchor="middle">p64</text><rect x="96.9" y="118.3" width="26.9" height="77.7" fill="#59a14f"/><text x="110.3" y="114.3" class="bv" text-anchor="middle">334.8</text><rect x="128.1" y="146.9" width="26.9" height="49.1" fill="#4e79a7"/><text x="141.6" y="142.9" class="bv" text-anchor="middle">211.9</text><text x="237.5" y="218" class="ax" text-anchor="middle">p128</text><rect x="221.9" y="107.1" width="26.9" height="88.9" fill="#59a14f"/><text x="235.3" y="103.1" class="bv" text-anchor="middle">383.2</text><rect x="253.1" y="179.7" width="26.9" height="16.3" fill="#4e79a7"/><text x="266.6" y="175.7" class="bv" text-anchor="middle">70.2</text><text x="362.5" y="218" class="ax" text-anchor="middle">p256</text><rect x="315.6" y="51.9" width="26.9" height="144.1" fill="#e15759"/><text x="329.1" y="47.9" class="bv" text-anchor="middle">621.2</text><text x="487.5" y="218" class="ax" text-anchor="middle">p512</text><rect x="440.6" y="60.7" width="26.9" height="135.3" fill="#e15759"/><text x="454.1" y="56.7" class="bv" text-anchor="middle">583.4</text><text x="550" y="16" class="ax" text-anchor="end">tok/s</text></svg><svg viewBox="0 0 560 230" class="chart"><text x="50" y="16" class="ct">每卡输出吞吐（含 grace）</text><line x1="50" x2="550" y1="26.0" y2="26.0" class="grid"/><text x="44" y="30.0" class="ax" text-anchor="end">28</text><line x1="50" x2="550" y1="68.5" y2="68.5" class="grid"/><text x="44" y="72.5" class="ax" text-anchor="end">21</text><line x1="50" x2="550" y1="111.0" y2="111.0" class="grid"/><text x="44" y="115.0" class="ax" text-anchor="end">14</text><line x1="50" x2="550" y1="153.5" y2="153.5" class="grid"/><text x="44" y="157.5" class="ax" text-anchor="end">7</text><line x1="50" x2="550" y1="196.0" y2="196.0" class="grid"/><text x="44" y="200.0" class="ax" text-anchor="end">0</text><text x="112.5" y="218" class="ax" text-anchor="middle">p64</text><rect x="96.9" y="70.1" width="26.9" height="125.9" fill="#59a14f"/><text x="110.3" y="66.1" class="bv" text-anchor="middle">20.93</text><rect x="128.1" y="116.3" width="26.9" height="79.7" fill="#4e79a7"/><text x="141.6" y="112.3" class="bv" text-anchor="middle">13.24</text><text x="237.5" y="218" class="ax" text-anchor="middle">p128</text><rect x="221.9" y="51.9" width="26.9" height="144.1" fill="#59a14f"/><text x="235.3" y="47.9" class="bv" text-anchor="middle">23.95</text><rect x="253.1" y="169.6" width="26.9" height="26.4" fill="#4e79a7"/><text x="266.6" y="165.6" class="bv" text-anchor="middle">4.39</text><text x="362.5" y="218" class="ax" text-anchor="middle">p256</text><rect x="315.6" y="79.2" width="26.9" height="116.8" fill="#e15759"/><text x="329.1" y="75.2" class="bv" text-anchor="middle">19.41</text><text x="487.5" y="218" class="ax" text-anchor="middle">p512</text><rect x="440.6" y="86.3" width="26.9" height="109.7" fill="#e15759"/><text x="454.1" y="82.3" class="bv" text-anchor="middle">18.23</text><text x="550" y="16" class="ax" text-anchor="end">tok/s/GPU</text></svg><svg viewBox="0 0 560 230" class="chart"><text x="50" y="16" class="ct">TTFT 均值</text><line x1="50" x2="550" y1="26.0" y2="26.0" class="grid"/><text x="44" y="30.0" class="ax" text-anchor="end">514</text><line x1="50" x2="550" y1="68.5" y2="68.5" class="grid"/><text x="44" y="72.5" class="ax" text-anchor="end">385</text><line x1="50" x2="550" y1="111.0" y2="111.0" class="grid"/><text x="44" y="115.0" class="ax" text-anchor="end">257</text><line x1="50" x2="550" y1="153.5" y2="153.5" class="grid"/><text x="44" y="157.5" class="ax" text-anchor="end">128</text><line x1="50" x2="550" y1="196.0" y2="196.0" class="grid"/><text x="44" y="200.0" class="ax" text-anchor="end">0</text><text x="112.5" y="218" class="ax" text-anchor="middle">p64</text><rect x="96.9" y="192.1" width="26.9" height="3.9" fill="#59a14f"/><text x="110.3" y="188.1" class="bv" text-anchor="middle">11.8</text><rect x="128.1" y="174.6" width="26.9" height="21.4" fill="#4e79a7"/><text x="141.6" y="170.6" class="bv" text-anchor="middle">64.6</text><text x="237.5" y="218" class="ax" text-anchor="middle">p128</text><rect x="221.9" y="161.8" width="26.9" height="34.2" fill="#59a14f"/><text x="235.3" y="157.8" class="bv" text-anchor="middle">103.5</text><rect x="253.1" y="97.0" width="26.9" height="99.0" fill="#4e79a7"/><text x="266.6" y="93.0" class="bv" text-anchor="middle">299.3</text><text x="362.5" y="218" class="ax" text-anchor="middle">p256</text><rect x="315.6" y="141.7" width="26.9" height="54.3" fill="#e15759"/><text x="329.1" y="137.7" class="bv" text-anchor="middle">164.2</text><text x="487.5" y="218" class="ax" text-anchor="middle">p512</text><rect x="440.6" y="51.9" width="26.9" height="144.1" fill="#e15759"/><text x="454.1" y="47.9" class="bv" text-anchor="middle">435.3</text><text x="550" y="16" class="ax" text-anchor="end">s</text></svg><svg viewBox="0 0 560 230" class="chart"><text x="50" y="16" class="ct">ITL 均值</text><line x1="50" x2="550" y1="26.0" y2="26.0" class="grid"/><text x="44" y="30.0" class="ax" text-anchor="end">226</text><line x1="50" x2="550" y1="68.5" y2="68.5" class="grid"/><text x="44" y="72.5" class="ax" text-anchor="end">170</text><line x1="50" x2="550" y1="111.0" y2="111.0" class="grid"/><text x="44" y="115.0" class="ax" text-anchor="end">113</text><line x1="50" x2="550" y1="153.5" y2="153.5" class="grid"/><text x="44" y="157.5" class="ax" text-anchor="end">57</text><line x1="50" x2="550" y1="196.0" y2="196.0" class="grid"/><text x="44" y="200.0" class="ax" text-anchor="end">0</text><text x="112.5" y="218" class="ax" text-anchor="middle">p64</text><rect x="96.9" y="144.5" width="26.9" height="51.5" fill="#59a14f"/><text x="110.3" y="140.5" class="bv" text-anchor="middle">68.6</text><rect x="128.1" y="133.1" width="26.9" height="62.9" fill="#4e79a7"/><text x="141.6" y="129.1" class="bv" text-anchor="middle">83.8</text><text x="237.5" y="218" class="ax" text-anchor="middle">p128</text><rect x="221.9" y="135.8" width="26.9" height="60.2" fill="#59a14f"/><text x="235.3" y="131.8" class="bv" text-anchor="middle">80.1</text><rect x="253.1" y="51.9" width="26.9" height="144.1" fill="#4e79a7"/><text x="266.6" y="47.9" class="bv" text-anchor="middle">191.8</text><text x="362.5" y="218" class="ax" text-anchor="middle">p256</text><rect x="315.6" y="159.3" width="26.9" height="36.7" fill="#e15759"/><text x="329.1" y="155.3" class="bv" text-anchor="middle">48.8</text><text x="487.5" y="218" class="ax" text-anchor="middle">p512</text><rect x="440.6" y="164.1" width="26.9" height="31.9" fill="#e15759"/><text x="454.1" y="160.1" class="bv" text-anchor="middle">42.4</text><text x="550" y="16" class="ax" text-anchor="end">ms</text></svg></div>
+<h2>主结果</h2>
+<table><thead><tr><th>部署</th><th>档位</th><th>输出 tok/s（含 grace）</th><th>窗口内估计 tok/s</th><th>每卡 tok/s（含 grace）</th><th>每卡 tok/s（窗口）</th><th>TTFT 均值 / p90（s）</th><th>ITL 均值 / p90（ms）</th><th>完成 / 取消 / 错误</th><th>客户端在途均值</th><th>warmup</th><th>输入均值</th></tr></thead><tbody><tr><td>S1 · P PP2-TP8 + D PP2-TP8（4 机）</td><td>p256</td><td>621.2</td><td>734.4</td><td>19.41</td><td>22.95</td><td>164.2 / 219.4</td><td>48.8 / 55.1</td><td>1017 / 5 / 0</td><td>159.3</td><td>92 min</td><td>94.0K</td></tr><tr><td>S1 · P PP2-TP8 + D PP2-TP8（4 机）</td><td>p512</td><td>583.4</td><td>607.4</td><td>18.23</td><td>18.98</td><td>435.3 / 671.5</td><td>42.4 / 49.6</td><td>1088 / 184 / 1</td><td>359.3</td><td>173 min</td><td>93.5K</td></tr><tr><td>M2 · 原生 PP2×TP4 1P1D（2 机）</td><td>p64</td><td>334.8</td><td>406.8</td><td>20.93</td><td>25.43</td><td>11.8 / 25.0</td><td>68.6 / 76.6</td><td>781 / 1 / 0</td><td>32.6</td><td>37 min</td><td>98.6K</td></tr><tr><td>M2 · 原生 PP2×TP4 1P1D（2 机）</td><td>p128</td><td>383.2</td><td>456.3</td><td>23.95</td><td>28.52</td><td>103.5 / 160.9</td><td>80.1 / 90.8</td><td>948 / 4 / 0</td><td>88.0</td><td>65 min</td><td>84.4K</td></tr><tr><td>M1 · 原生 TP8 1P1D（2 机）</td><td>p64</td><td>211.9</td><td>262.6</td><td>13.24</td><td>16.41</td><td>64.6 / 195.9</td><td>83.8 / 105.1</td><td>479 / 0 / 0</td><td>35.6</td><td>46 min</td><td>98.3K</td></tr><tr><td>M1 · 原生 TP8 1P1D（2 机）</td><td>p128 †</td><td>70.2</td><td>90.5</td><td>4.39</td><td>5.66</td><td>299.3 / 921.1</td><td>191.8 / 503.9</td><td>207 / 103 / 0</td><td>47.4</td><td>82 min</td><td>91.7K</td></tr></tbody></table>
+<p>每卡吞吐：S1 按 32 张卡（P 16 + D 16），M1 / M2 按 16 张卡。S1 的发送窗口为 1200 s，M1 / M2 为 1800 s，“含 grace”的吞吐受窗口长度影响，
+跨部署比较以“窗口内估计”为主。取消数为 grace 结束时仍未完成的请求，不计入 TTFT / ITL。M1 / M2 为 10-31 报告的数据（分块 8192）；
+† M1 p128 在该报告中没有稳定工作点，仅作参照。</p>
+<h2>容量、占用与瓶颈</h2>
+<table><thead><tr><th>部署</th><th>档位</th><th>P 每卡 KV（启动，各阶段）</th><th>D 每卡 KV（启动，各阶段）</th><th>P KV 占用 均值/峰值</th><th>D KV 占用 均值/峰值</th><th>P 运行 / 容量排队 / 等 store</th><th>D 运行 / 容量排队 / 等 KV</th><th>抢占 P / D</th><th>GPU 利用率 P / D</th></tr></thead><tbody><tr><td>S1 · P PP2-TP8 + D PP2-TP8（4 机）</td><td>p256</td><td>74.3/74.5 GiB · 10.79/10.91M</td><td>71.4/71.6 GiB · 10.37/10.49M</td><td>3% / 7%</td><td>18% / 29%</td><td>1.8 / 119.7 / 0.5</td><td>37.9 / 0.0 / 0.1</td><td>0 / 0</td><td>96% / 100%</td></tr><tr><td>S1 · P PP2-TP8 + D PP2-TP8（4 机）</td><td>p512</td><td>74.3/74.5 GiB · 10.79/10.91M</td><td>71.4/71.6 GiB · 10.37/10.49M</td><td>6% / 33%</td><td>12% / 21%</td><td>1.7 / 344.6 / 6.9</td><td>25.9 / 0.0 / 0.1</td><td>0 / 0</td><td>96% / 100%</td></tr><tr><td>M2 · 原生 PP2×TP4 1P1D（2 机）</td><td>p64</td><td>22.4/23.9 GiB · 2.04/2.07M</td><td>19.5/21.0 GiB · 1.78/1.81M</td><td>10% / 32%</td><td>49% / 67%</td><td>1.4 / 2.0 / 0.2</td><td>27.8 / 0.0 / 0.1</td><td>0 / 0</td><td>77% / 100%</td></tr><tr><td>M2 · 原生 PP2×TP4 1P1D（2 机）</td><td>p128</td><td>22.4/23.9 GiB · 2.04/2.07M</td><td>19.5/21.0 GiB · 1.78/1.81M</td><td>23% / 60%</td><td>60% / 98%</td><td>2.5 / 40.4 / 6.1</td><td>39.4 / 0.0 / 0.1</td><td>0 / 0</td><td>95% / 100%</td></tr><tr><td>M1 · 原生 TP8 1P1D（2 机）</td><td>p64</td><td>21.0 GiB · 0.99M</td><td>18.0 GiB · 0.85M</td><td>43% / 84%</td><td>81% / 100%</td><td>1.0 / 2.5 / 1.4</td><td>18.3 / 11.3 / 0.1</td><td>0 / 28</td><td>54% / 98%</td></tr><tr><td>M1 · 原生 TP8 1P1D（2 机）</td><td>p128 †</td><td>21.0 GiB · 0.99M</td><td>18.0 GiB · 0.85M</td><td>82% / 100%</td><td>68% / 100%</td><td>0.5 / 44.8 / 4.8</td><td>12.9 / 36.1 / 0.1</td><td>4 / 75</td><td>25% / 100%</td></tr></tbody></table>
+<p>队列与占用均为发送窗口内的 1 Hz 采样均值；KV token 数取自 vLLM 启动日志的 <code>GPU KV cache size</code>。</p>
+<h2>前缀复用与 store</h2>
+<table><thead><tr><th>部署</th><th>档位</th><th>P GPU 前缀命中 %</th><th>P store 命中 %</th><th>P 新计算 %</th><th>P 新计算 tok/s</th><th>store 读 GB（窗口）</th><th>store 写 GB（窗口）</th><th>store 峰值 / 容量 GB</th></tr></thead><tbody><tr><td>S1 · P PP2-TP8 + D PP2-TP8（4 机）</td><td>p256</td><td>80.5</td><td>12.5</td><td>7.0</td><td>4,746</td><td>464.4</td><td>77.6</td><td>393.4 / 600</td></tr><tr><td>S1 · P PP2-TP8 + D PP2-TP8（4 机）</td><td>p512</td><td>22.1</td><td>70.3</td><td>7.7</td><td>4,875</td><td>2,452.2</td><td>75.2</td><td>720.5 / 1,170</td></tr><tr><td>M2 · 原生 PP2×TP4 1P1D（2 机）</td><td>p64</td><td>87.1</td><td>7.4</td><td>5.5</td><td>2,370</td><td>130.1</td><td>61.8</td><td>141.9 / 600</td></tr><tr><td>M2 · 原生 PP2×TP4 1P1D（2 机）</td><td>p128</td><td>30.9</td><td>61.3</td><td>7.8</td><td>3,339</td><td>1,082.9</td><td>79.2</td><td>235.5 / 600</td></tr><tr><td>M1 · 原生 TP8 1P1D（2 机）</td><td>p64</td><td>34.1</td><td>59.0</td><td>6.9</td><td>1,813</td><td>1,273.3</td><td>43.8</td><td>124.6 / 600</td></tr><tr><td>M1 · 原生 TP8 1P1D（2 机）</td><td>p128 †</td><td>7.0</td><td>1.8</td><td>91.1</td><td>942,767</td><td>1,571.5</td><td>20.5</td><td>185.1 / 600</td></tr></tbody></table>
+<h2>单请求 prefill（直发 P，冒烟时测）</h2>
+<table><thead><tr><th>负载</th><th>S1 P：PP2-TP8，分块 4096（s）</th><th>M2 P：PP2×TP4，分块 8192（s）</th><th>M1 P：TP8，分块 8192（s）</th></tr></thead><tbody><tr><td>冷 prefill 16K</td><td>2.66</td><td>5.04</td><td>4.83</td></tr><tr><td>冷 prefill 64K</td><td>9.76</td><td>15.87</td><td>20.55</td></tr><tr><td>冷 prefill 128K</td><td>20.54</td><td>31.59</td><td>44.16</td></tr><tr><td>热前缀 64K + 6K</td><td>1.67</td><td>2.94</td><td>2.22</td></tr></tbody></table>
+<h2>3 结果分析</h2>
+<div class="box">一句话：S1 把 P、D 各扩到 16 卡后，KV 容量不再是约束（两端各约 1,050 万 token，窗口内占用 ≤ 33%），<b>P 的 prefill 算力是唯一瓶颈</b>；
+D 只用到很小一部分能力。p256 的窗口内吞吐为 734 tok/s，是 M2 p128（16 卡）的 1.61 倍，但每卡吞吐低 20%；
+p512 时 P 排队无法在 20 分钟窗口内消化，吞吐反降到 607 tok/s，TTFT 均值 435 s，grace 结束时取消 184 条。</div>
+
+<h3>3.1 瓶颈在 P：分块预算让 P 每步只能喂约一条长 prompt</h3>
+<ul>
+<li><b>原理。</b>chunked prefill 的每步 token 预算是固定的，一条 10 万 token 级的冷 prompt 会连续占满许多步；流水线并行下同时在飞的微批数约等于流水段数。
+所以 P 实际并发约为 2，其余请求无论 KV 是否充足都只能排队，P 的吞吐由“每秒能算多少新 token”决定。</li>
+<li><b>数据。</b>两档 P 的 running 均值都约 1.8，门外排队 120（p256）/ 345（p512），P GPU 96%；P 每秒新计算 4,746 / 4,875 token，两档几乎相同，说明 P 已经算满。
+P 的 KV 占用均值只有 3–6%，这里的排队与 KV 无关。</li>
+<li><b>每张 P 卡的效率比 M2 低。</b>16 卡 P 的新计算速率是 M2 p128（8 卡 P，3,339 tok/s）的 1.42 倍，即每卡约 300 vs 417 tok/s（−29%）。
+可能的原因（本轮没有拆分测量）：分块 4096（10-31 的 T0 中 TP8 从 8192 改为 4096 慢 8–11%）；MoE-TP8 把每个专家的中间维切到 384，小批 GEMM 效率下降；
+TP8 的规约比 TP4 更重；P 并发约 2 时流水线有空泡。单请求 prefill 比 M2 的 P 快 1.5–1.9 倍（见单请求表），但在高并发下吞吐只增加 42%。</li>
+</ul>
+
+<h3>3.2 D 大量闲置：ITL 改善，但拉低了每卡吞吐</h3>
+<ul>
+<li>D 平均只有 38（p256）/ 26（p512）条在跑，KV 占用 18% / 12%，峰值也不超过 29%；D 的 1,040 万 token 容量和 256 的并发上限远未用到。
+<code>nvidia-smi</code> 显示的 100% 只说明有 kernel 在跑（CUDA graph 解码持续占用），不代表算力饱和。</li>
+<li>D 负载轻，所以 ITL 比 M2 更好：48.8 / 42.4 ms，而 M2 为 68.6–80.1 ms、M1 p64 为 83.8 ms。</li>
+<li>每卡吞吐把 D 的 16 张卡也算进去，所以 S1 低于 M2：窗口内 22.95 vs 28.52 tok/s/卡（p256 对 M2 p128）。对这个以 prefill 为主的负载，P:D = 1:1 的卡数分配偏向了 D。</li>
+</ul>
+
+<h3>3.3 p512：窗口开头的突发在 20 分钟内消化不了</h3>
+<ul>
+<li><b>原理。</b>快照式回放在计时开始时让每条通道按录制间隔发出第一条请求，通道数翻倍，开头的突发也翻倍。闭环负载下，
+P 已饱和时，突发形成的队列只能靠 P 的固定速率慢慢消化；窗口如果比消化时间短，测到的是过载瞬态，而不是稳态。</li>
+<li><b>数据。</b>p512 前 5 分钟有 505 条新请求（p256 为 321），TTFT 按 5 分钟窗口为 256 → 523 → 644 → 719 s，一直在上升；最后 5 分钟只有 64 条新请求，
+因为大部分通道还在等上一轮。grace 结束时 184 条仍未完成而被取消（p256 只有 5 条），这部分 P 算力算是白费。窗口内吞吐 607 tok/s，比 p256 低 17%。</li>
+<li><b>前缀复用。</b>p512 的会话数翻倍后，前缀工作集（约 512 × 94K token）远超 P 本地前缀缓存（约 1,080 万 token），P 的 GPU 命中从 81% 降到 22%，
+由 store 补上 70%（窗口内读 2.45 TB，约 2 GB/s），新计算比例基本不变（7.0% → 7.7%）。等 store 的排队从 0.5 升到 6.9，store 读取开始进入关键路径。</li>
+<li><b>store 容量。</b>p256 峰值 393 GB（600 GB 内无驱逐），p512 峰值 721 GB，超过单个 600 GB；按已定的 2 × 600 GB 配置没有触到上限，命中率下降不是驱逐造成的。</li>
+</ul>
+
+<h3>3.4 与 M1 / M2 的对照</h3>
+<ul>
+<li>同为“P 饱和”的工作点：S1 p256（32 卡，窗口内 734 tok/s）vs M2 p128（16 卡，456 tok/s）：硬件 2 倍、并发 2 倍，吞吐 1.61 倍；TTFT 164 s vs 104 s，ITL 49 vs 80 ms。</li>
+<li>容量：S1 的 P / D 每实例约 1,080 / 1,040 万 token，是 M2（204 / 178 万）的 5–6 倍、M1（99 / 85 万）的 11–12 倍。M1 / M2 中 D 侧的容量排队与抢占在 S1 中完全消失（抢占 0 / 0）。</li>
+<li>口径差异：S1 的分块为 4096、发送窗口 1200 s、MoE 不开 EP；M1 / M2 为 8192、1800 s、EP8 / EP4。含 grace 的吞吐受窗口长度影响，比较以窗口内估计为准。</li>
+</ul>
+
+<h2>4 与 LMSYS 博客口径的差异</h2>
+<ul>
+<li><b>没有 Attention-CP8。</b>博客 P 的核心优化是注意力上下文并行（PP2-CP8-TP8）；本树 DSv4 不支持 PCP（见计划 §2.1），P 退化为 Attention-TP8。
+本轮 P 正是瓶颈，所以缺少 CP 直接决定了结果上限。</li>
+<li>专家权重为 MXFP4 + Marlin（博客基线为 FP8）；无投机解码、无 Humming；P 用 H20-141GB；负载是 AgentX 多轮会话回放（约 90% 前缀复用），不是随机定长输入。</li>
+<li>D② DP16-EP16 与它需要的 NIXL 异构 PP 交接本轮未做（用户 11-01 决定）。结论只适用于“本仓库 vLLM 下的 S1 布局”，不能与博客数字直接比较。</li>
+</ul>
+
+<h2>5 执行中的问题与处理</h2>
+<ul>
+<li><b>跨对 NIXL 握手失败（已解决）。</b>首次冒烟 D 的 <code>add_remote_agent</code> 返回 <code>NIXL_ERR_BACKEND</code>。原因见 2 节：UCX 的 RoCE 路由检查误判 bond2–8 不可达；
+quad 布局下设 <code>UCX_IB_ROCE_REACHABILITY_MODE=all</code>。M1 的同对跨机布局不受影响，也没有改动。</li>
+<li><b>store pool owner 启动后自行退出（一次，已加防护）。</b>第二次冒烟时 A 上的 pool owner 在服务启动 1 s 后自行停止（无 OOM / 段错误记录），store 命中为 0。
+store 脚本改为启动后 20 s 复查各 pool owner、失败整体重试；正式两档均一次成功。</li>
+<li><b>p512 的 1 条错误。</b>一条请求在 grace 期内流式返回时，代理从 D（跨对 TCP）读取被对端重置（<code>httpx.ReadError</code>），客户端记为错误；D 端日志无对应报错，1,272 条已发送请求中只此一次。
+<code>analyze.py</code> 原先不处理无指标的错误记录，已修正（M1 两档回放输出不变）。</li>
+<li><b>看门狗误报。</b>p256 grace 期间 P 已无请求（running / waiting 均为 0），vLLM 空闲时不打印统计行，看门狗按“日志静默 182 s”抓了一次栈，不影响结果。</li>
+<li><b>warmup 时长。</b>agentic warmup 串行发送、间隔约 10 s：p256 为 5,492 s（22 s/lane），p512 为 10,383 s（21 s/lane），两档墙钟共约 5 h 46 min（12:25–18:11）。</li>
+</ul>
+
+<h2>6 结论与建议</h2>
+<ul>
+<li>在本仓库 vLLM 下，S1（P、D 各 PP2-TP8）把 KV 容量问题彻底解决，但 AgentX 负载下 P 的 prefill 算力成为唯一瓶颈，D 的一半以上能力闲置。</li>
+<li>同样 32 张卡，若要提高吞吐，优先方向是把卡数偏向 P：例如 2 个 P 实例对 1 个 D，或 D 缩为单机（D 的 KV 占用峰值不到 30%）。
+其次是 P 的单卡效率：分块回到 8192、MoE 改回 EP8 做 A/B（本轮按计划不开 EP，冒烟时 TP8 正常运行，未做对比）。</li>
+<li>S2（D② DP16-EP16）在 P 不变的前提下，预计改变的主要是 D 侧的 ITL 与容量；由于 D 本来就不是瓶颈，吞吐差别很可能被 P 的饱和压平（计划 §6 风险 1 已预判），是否继续开发 NIXL 异构 PP 值得重新评估。</li>
+<li>p512 若要测稳态，需要更长的发送窗口（或更低的突发），否则测到的是过载瞬态。</li>
+</ul>
+
+</body></html>

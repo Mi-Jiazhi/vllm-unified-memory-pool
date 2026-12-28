@@ -1,0 +1,208 @@
+<header>
+  <h1>AgentX 256K 压测深度分析报告 · DeepSeek V4 Pro（b5968e91）· 8 节点 64 卡 · PR #53592 + NIXL 4P4D Baseline（p320，统一 u90 公平显存口径）</h1>
+  <div class="sub">核心焦点：<code>pr53592_nixl_4p4d_base_p320</code>（PP1×TP8、<code>MAIN_EP=0</code> TP 切分、P/D Humming W4A8 indexed、P/D 显存严格对齐 <code>0.90</code>、MTP k=2、Model Runner V2、NIXL 两阶段拉取、1800 s 发送窗 + 600 s grace，头节点 <code>28.12.27.89</code> 等 8 台 H20-3e）·
+    横向对标：同树 <code>PR·TP8 4P4D NIXL</code>（p128, p256）· 同树非对称 <code>PR·TP8 5P3D NIXL</code>（p128–p384）· UKV 公平基线 <code>PP2×TP4 4P4D Mooncake (u90)</code>（p256–p384）· 原生 <code>TP8 4P4D Mooncake</code>（p128–p384）·
+    完整保留 <code>report_agentx_64card_burst_detail.html</code> 交互式趋势图、时延分解、10 秒粒度瓶颈时间线、热图与逐实例账本 · 2026-11-15</div>
+</header>
+<main>
+  <nav class="toc">目录：
+    <a href="#concl">核心结论</a><a href="#windows">三窗口全口径解析</a><a href="#burst64">跨配置总表</a><a href="#step">D 单轮验证耗时</a>
+    <a href="#design">机理与 Little 定律</a><a href="#env">环境与统一规范</a>
+    <a href="#trend">交互趋势图</a><a href="#decomp">窗口合计与时延分解</a><a href="#bn">10s 瓶颈时间线与热图</a>
+    <a href="#detail">逐实例明细</a><a href="#summary">多维汇总表</a><a href="#caveat">口径与归档</a>
+  </nav>
+
+  <div class="callout">
+    <b>实验背景与口径说明</b><br>
+    <span class="pill">统一基线规范</span>本轮实验严格遵循 <code>BASELINE_NIXL_SPEC_ab12_and_pr53592_20261115.md</code> 定型规范：在 8 台 × 8 卡 H20-3e（64 卡）上部署 4 台 TP8 Prefill（<code>27.89, 130.156, 25.24, 131.237</code>）+ 4 台 TP8 Decode（<code>131.123, 24.176, 129.138, 26.16</code>），关闭 EP（<code>MAIN_EP=0</code> 纯 TP8 切分），P 与 D 的 <code>--gpu-memory-utilization</code> 统一锁死为 <b>0.90</b>（消除旧默认 D=0.93 的显存偏差），开启 Model Runner V2、MTP k=2（<code>probabilistic</code>）、Humming W4A8（indexed GEMM）、<code>--prefix-cache-retention-interval 2048</code> 与 1.8 TB 共享 MooncakeStore。<br>
+    <span class="pill">交接协议</span>采用 <code>NixlConnector</code> 两阶段拉取（<code>mc_proxy.py --pd-protocol nixl</code>）：代理先发 P 取回 <code>kv_transfer_params</code>，待 P 完成返回后再发往 D。因此 <b>D 绝不为仍在 P 排队的请求预留 KV 块</b>，彻底根除推送式协议下的无效显存占满与连环抢占。<br>
+    <span class="pill">统计窗口</span>压测采用 AIPerf <code>--burst-phase-starts</code>（320 条会话轨迹在 0 时刻同步突发），发送窗口 <code>1800 s</code> + <code>600 s</code> grace。为与 UKV 报告及历史 burst 报告双端对齐，下文第 2 节同时给出 <b>后半稳态 <code>[900, 1800)s</code></b>、<b>稳态发压 <code>[300, 1800)s</code></b> 与 <b>全发送窗 <code>[0, 1800)s</code></b> 三个切片；跨系列对比图统一采用跳过前 15 分钟积压消化期（<code>--skip-seconds 900</code>）的后半稳态口径；下方的交互瓶颈时间线完整展示本轮 <code>0–30</code> 分钟全过程演化！<br>
+    <span class="pill">零差错门禁</span>全程 <code>5,259</code> 条正式压测请求（及 <code>296</code> 条预热）<b>100% 完成，0 取消、0 客户端报错、0 引擎错误、NIXL 跨机 39,136 次读取（19.9 TB）0 失败、Decode 全程 0 抢占、0 本地重算</b>。
+  </div>
+
+  <h2 id="concl">核心结论</h2>
+  <div class="scroll"><table class="plain">
+    <tr><th>配置系列</th><th>机器组</th><th>稳态 tok/s p128</th><th>p256</th><th>p320</th><th>p384</th><th>峰值档</th>
+      <th>TTFT 均值 s（p128 / p256 / p320 / p384）</th><th>ITL ms（同上）</th><th>D KV 均值 %（同上）</th><th>D 抢占（同上）</th><th>P 排队，各 P 之和（同上）</th></tr>
+    {{concl_rows}}
+  </table></div>
+  <p class="small">高亮行（浅绿底）为本轮新跑的统一规范 64 卡基线 <code>PR·TP8 4P4D NIXL (u90, EP=0)</code> p320；其余系列为同口径 skip 900 s 稳态窗口横向参照。每列最高吞吐标绿加粗。</p>
+
+  <ul class="notes">
+    <li><b>1. <code>4P4D P320</code> 在 TP8 + NIXL 架构下完全由 Prefill 吞吐封顶，稳态输出锁定在 <code>2,827.1 tok/s</code>（<code>[300,1800)s</code> 为 <code>2,781.0 tok/s</code>）：</b>
+      4 台 TP8 Prefill 的 GPU 利用率高达 <b>94.9%–96.5%</b>，P KV 均值 <b>75.3%</b>（峰值 100%，统计段内触发 40 次 P 侧块回收），4 台 P 门口常驻 <b>339.6 条</b>等待请求（平均每台 P 排队 ~80 条），导致请求端到端等待几乎全部集中在 P 队列（平均排队 <code>103.8 s</code> + 纯 prefill 计算 <code>3.0 s</code> = TTFT 均值 <code>106.9 s</code>）。</li>
+    <li><b>2. NIXL 两阶段拉取使 Decode 侧处于极度轻载的“零拥塞超高速区”（<code>ITL = 12.8 ms</code>，<code>D KV = 31.4%</code>，<code>0</code> 抢占）：</b>
+      由于 P 侧总出货速率被限制在 <code>3.26 req/s</code>（单 D 到达率 <code>λ = 0.81 req/s</code>），且单请求在 D 上仅停留 <code>W_D = 11.4 s</code>，按 Little 定律每台 D 平均同时在跑仅 <b><code>8.85</code> 条请求</b>（4 台 D 合计 <code>35.4</code> 条，峰值也仅 21–26 条/D）。在 <code>util=0.90</code>（单 D <code>19.55 GiB = 1.21M tokens</code>）下，D KV 平均占用仅 <b>31.4%</b>，<code>capacity_wait = 0.0</code>，全程 <b>0 次抢占</b>，D 首 token 距 P 返回仅 <b>0.45 s</b>，单步生成时延快至 <b>12.8 ms/tok</b>（单用户等效 78 tok/s）。</li>
+    <li><b>3. 揭示为何同为 64 卡 <code>4P4D P320 (u90)</code>，<code>PP2×TP4 Mooncake</code>（3,544 tok/s）与本轮 <code>TP8 NIXL</code>（2,827 tok/s）呈现截然相反的瓶颈极性：</b>
+      <ul>
+        <li><b>Prefill 本地缓存容量差 3.9×：</b>TP8 在每张卡上复制完整 MLA 权重与压缩器开销，单台 TP8 P（<code>u90</code>）仅剩 <code>16.82 GiB = 0.40M tokens</code> KV 池，p320 下本地 GPU HBM 前缀命中率跌至 <b>0.3%</b>（92.3% 必须走跨网 MooncakeStore RDMA 拉取，单 P 吞吐卡在 ~0.81 req/s）；而 <code>PP2×TP4</code> 切分一半模型层后单 P 拥有 <code>1.58M tokens</code>，保留了 <b>19.9%</b> 的零拷贝本地 GPU 命中，4P 出货率高达 <code>4.34 req/s</code>（快 +33%），TTFT 仅 <code>21.5 s</code>。</li>
+        <li><b>Decode 负载与时延完全反转：</b><code>PP2×TP4 + Mooncake 推送</code> 把大流量连同排队请求一并压入 D，使 4D 撞死 <b>98.9% KV 显存墙</b>（391 次抢占，每台 D 积压 67.9 条在跑，ITL 恶化至 <b>79.8 ms</b>）；而本轮 <code>TP8 + NIXL</code> 把队列关在 P 门外，D 以 <b>12.8 ms</b>（快 <b>6.2×</b>！）极速排空，请求总时延 p99 反而从 <code>454.6 s</code> 大幅压降至 <b><code>205.4 s</code>（−54.8%）</b>！</li>
+      </ul>
+    </li>
+    <li><b>4. 对同集群第 2 档 <code>PR #53592 + NIXL + HiSparse 4P4D P320</code> 的精准先验推演：</b>
+      既然关档下 4 台 D 的 KV 占用仅 <b>31.4%</b>、<code>capacity</code> 等待为 0、抢占为 0，且全系统 99% 时间受限于 P 侧出货速率，开启 HiSparse 卸载 C4 层<b>不可能释放不存在的 D 显存瓶颈</b>，预计总吞吐将与本档持平或因热缓冲查表 + PCIe H2D 读取微降 1%–4%，ITL 从 ~13 ms 小幅升至 ~17–20 ms。在 TP8 NIXL 下，只有切到 <b>5P3D</b>（如表中 <code>PR·TP8 5P3D NIXL p320</code>：多一台 P 把吞吐推高 +23.2% 至 <code>3,482.6 tok/s</code>，同时把 3 台 D 的 KV 打满至 90%、触发 259 次抢占）才能真正进入 D 容量受限区。</li>
+  </ul>
+
+  <h2 id="windows">本轮实验三统计窗口全口径深度拆解 <small>与 <code>RESULTS_ukv_surpass_baseline_u90_and_5p3d_20261113.md</code> 三窗口口径严格一一对应</small></h2>
+  <div class="scroll"><table class="plain">
+    <tr><th>统计窗口口径</th><th>时长</th><th>窗口输出 tok/s</th><th>窗口输入 tok/s</th><th>req/s</th><th>完成 / 取消 / 错误</th>
+      <th>TTFT 均 / p50 / p90 (s)</th><th>ITL 均 / p50 / p90 (ms)</th><th>请求总时延 p99 (s)</th>
+      <th>4P 在跑 / 排队和</th><th>P GPU / KV</th><th>P 新算 tok/s / Store 命中</th>
+      <th>4D 在跑和（每 D）</th><th>D GPU / KV</th><th>D 抢占</th><th>NIXL 交接 GiB / 等待 s</th><th>瓶颈 P / D / 同 / 节奏 %</th></tr>
+    {{window_rows}}
+  </table></div>
+  <p class="small">补充：AIPerf 全程自报吞吐（分母含 1800 s 发送 + grace 排水期，总完成 5,259 条）：输出吞吐 <b>2,095.1 tok/s</b>，请求吞吐 <b>2.67 req/s</b>。6 个 5 分钟分时段输出吞吐依次为：<code>0–5m: 1,496.7</code> → <code>5–10m: 2,360.1</code> → <code>10–15m: 3,063.5</code> → <code>15–20m: 2,974.4</code> → <code>20–25m: 2,798.9</code> → <code>25–30m: 2,708.0 tok/s</code>（前 10 分钟完成冷启动爬坡，第 10 分钟起进入 2,708–3,064 tok/s 稳态平台，后半段最大偏离仅 5.2%）。</p>
+
+  <h2 id="burst64">跨配置与跨并发全景对照表
+    <small>本轮 <code>PR·TP8 4P4D NIXL (u90, EP=0)</code> p320 并列历史同树 4P4D / 5P3D、公平 u90 PP2×TP4 Mooncake 与原生 TP8 Mooncake</small></h2>
+  <div class="scroll"><table class="plain">
+    <tr><th>配置</th><th>档</th><th>机器</th><th>稳态窗口 tok/s</th><th>req/s</th><th>TTFT / ITL</th><th>客户端在途</th><th>完成 / 取消 / 错误</th>
+      <th>每台 D 在跑</th><th>D KV</th><th>D capacity / deferred</th><th>D 抢占</th><th>D 接受长度</th><th>P 排队（各 P 之和）</th><th>P GPU</th>
+      <th>P 的 prompt 来源 GPU / store / 新计算 %</th><th>瓶颈 P / D / 同受限 / 节奏 %</th><th>5 分钟窗口（最大偏离）</th><th>warmup s</th></tr>
+    {{burst_rows}}
+  </table></div>
+
+  <p class="small"><b>同并发 <code>p320</code> 四种 64 卡基线架构正面横评（全部在 skip 900 s 后半稳态窗口下对比）：</b></p>
+  <div class="scroll"><table class="plain">
+    <tr><th>64 卡 p320 基线架构</th><th>并行与 MoE</th><th>交接协议</th><th>D 水位 / 单 D KV</th><th>稳态输出 tok/s</th><th>TTFT 均 / p90 (s)</th><th>ITL 均值 (ms)</th><th>请求 p99 (s)</th>
+      <th>P 排队和 / 单 P prefill</th><th>每台 D 在跑 / D KV</th><th>D 抢占</th><th>核心受限机理</th></tr>
+    {{p320_cmp_rows}}
+  </table></div>
+
+  <h2 id="step">D 单轮验证耗时 <small>逐 D、10 s 窗口按每台 D 的在跑数分档后合并（<code>step_time_12n.py</code>，后半稳态窗口）</small></h2>
+  <p class="small">格式：单轮 ms / MTP 接受长度 / <b>每 token ms</b>（10 s 窗口数）。单轮耗时 = 在跑 × 窗口时长 ÷ 验证轮数，每 token 成本 = 单轮 ÷ 接受长度。</p>
+  <div class="scroll"><table class="plain">
+    <tr><th>配置</th><th>档</th><th>实例 / 汇总</th><th>在跑 1–10</th><th>10–20</th><th>20–30</th><th>30–40</th><th>40–50</th><th>50+</th></tr>
+    {{steptime_rows}}
+  </table></div>
+  <ul class="notes">
+    <li><b>单 D 算力效率极高且四台 D 完全对称：</b>本轮 <code>d0–d3</code> 四台实例在 <code>1–10</code> 并发档单轮仅 <b>24–26 ms</b>（<b>10.2–11.1 ms/tok</b>），在 <code>10–20</code> 并发档单轮仅 <b>33–34 ms</b>（<b>14.1–14.9 ms/tok</b>），MTP 接受长度稳定在 <b>2.33–2.36</b>（显著高于 <code>ab12</code> 树 V1/V2 的 <code>2.20–2.21</code>）。</li>
+    <li><b>与 <code>EP=1</code> 的微弱算子差异：</b>对比组 S 旧档 <code>PR·TP8 4P4D NIXL (EP=1)</code> 在 <code>10–20</code> 分档的 <code>38 ms / 16.2 ms/tok</code>，本轮 <code>MAIN_EP=0</code>（纯 TP8 Humming W4A8 indexed GEMM）在同并发分档下单轮更快约 <b>10%</b>（<code>34 ms / 14.5 ms/tok</code>），消除了小 batch 下跨卡 All-to-All 调度开销。</li>
+  </ul>
+
+  <section class="sec">
+  <h2 id="design">机理剖析：Little 定律与 P/D 队列解耦验证</h2>
+  <div class="box blue">
+    <h3>一 · Little 定律精确复现 D 侧低水位（为什么 320 并发下每台 D 只有 8.85 条在跑？）</h3>
+    <p>在 NIXL 两阶段拉取代理下，请求必须先走完 Prefill 才会进入 Decode，因此 Decode 子系统是一个纯粹的开放式服务站，严格服从 Little 定律 \(L_D = \lambda_D \times W_D\)：</p>
+    <ul>
+      <li><b>到达率 \(\lambda_D\)</b>：由上游 4 台饱和的 TP8 P 决定。在 <code>[900, 1800)s</code> 内 4 台 D 共完成 <code>2,889</code> 条请求，单台 D 平均到达率 \(\lambda_D = 722.25 / 900\text{ s} = \mathbf{0.803\text{ req/s}}\)。</li>
+      <li><b>驻留时间 \(W_D\)</b>：单请求平均输出约 <code>920 tokens</code>，因单步 ITL 仅 <code>12.8 ms</code>，单台 D 平均解码耗时仅 \(W_D = \mathbf{11.38\text{ s}}\)（外加排队 <code>0.14 s</code> + 首步预填 <code>0.06 s</code>）。</li>
+      <li><b>理论在跑并发 vs 实测值</b>：\(\lambda_D \times W_D = 0.803 \times 11.38 = \mathbf{9.14}\) 条/D，与采样器 1 Hz 实测均值 <b><code>8.85</code> 条/D</b>（<code>d0=10.0, d1=8.5, d2=8.1, d3=8.9</code>）高度吻合！</li>
+      <li><b>单在跑请求 KV 占用率</b>：\(\text{D KV\%} \div \text{在跑} = 31.4\% \div 8.85 = \mathbf{3.55\%/\text{req}}\)（对应 <code>u90</code> 下单 D <code>1.21M tokens</code> 容量可装约 <b>28 条</b> 97K 长请求；对比旧 <code>u93</code> <code>1.51M tokens</code> 的 <code>2.87%/req</code> 精确按 <code>1.51 / 1.21 = 1.25×</code> 比例缩放）。因为 \(8.85 \ll 28\)，所以 D 侧绝无可能发生显存满载或抢占。</li>
+    </ul>
+  </div>
+
+  <div class="scroll"><table class="plain">
+    <tr><th>实验档位（统计段）</th><th>协议</th><th>单 D 到达率 req/s</th><th>单 D decode 时长 s</th><th>Little 估算 \(\lambda_D W_D\) vs 实测在跑</th>
+      <th>单 D KV 池</th><th>D KV 均值</th><th>KV% ÷ 在跑</th><th>每台 D deferred / capacity</th><th>D 抢占</th></tr>
+    {{little_rows}}
+  </table></div>
+  </section>
+
+  <section class="sec">
+  <h2 id="env">环境与统一基线配置（Group 2 · 头节点 <code>28.12.27.89</code>）</h2>
+  <table class="txt">
+    <tr><th>维度</th><th>本轮实测精确配置（<code>pr53592_nixl_4p4d_base_p320</code>）</th></tr>
+    <tr><td>物理集群（64 卡）</td><td>太极实例 <code>8b1d89cea1b06b2e01a1ce66945b35c8</code>，8 台 × 8 卡 H20-3e（141 GB HBM3e，驱动 535.247.01，8 口 <code>mlx5_bond_{1..8}</code> RoCE GID 3，主机内存 2.26 TB，<code>/dev/shm</code> 494 GB）。<br>
+      <b>Prefill 4 台</b>：<code>p0=28.12.27.89</code>（兼 Head / Store / Proxy / AIPerf）、<code>p1=28.12.130.156</code>、<code>p2=28.12.25.24</code>、<code>p3=28.12.131.237</code>；<br>
+      <b>Decode 4 台</b>：<code>d0=28.12.131.123</code>、<code>d1=28.12.24.176</code>、<code>d2=28.12.129.138</code>、<code>d3=28.12.26.16</code>。</td></tr>
+    <tr><td>模型与软件栈</td><td>DeepSeek-V4-Pro <code>b5968e91</code>；vLLM PR #53592（head <code>e75ab15c</code>）+ <code>hisparse_nixl_pd_fix.patch</code>；虚拟环境 <code>/dockerdata/.vllm_hisparse</code>（Python 3.12.13, <code>torch 2.14.0+cu130</code>, <code>nixl 1.5.2</code>, <code>mooncake-transfer-engine-cuda13 0.3.14</code>, <code>flashinfer 0.7.2.post1</code>, <code>humming-kernels 0.1.18</code>）+ <code>/dockerdata/hisparse_run</code>（<code>gcc-13.4.0</code> + 新版 <code>libstdc++</code> + DeepGEMM JIT 缓存）。</td></tr>
+    <tr><td>Prefill（<code>p0–p3</code>）</td><td><code>PP1 × TP8</code>，<b><code>MAIN_EP=0</code>（纯 TP8 切分，不加 <code>--enable-expert-parallel</code>）</b>，<code>--moe-backend humming</code>（W4A8，<code>VLLM_HUMMING_MOE_GEMM_TYPE=indexed</code>，输入 <code>float8e4m3</code>），<code>--gpu-memory-utilization 0.90</code>（实测权重 <code>104.8 GiB</code>，可用 KV <b><code>16.82 GiB = 404,884 tokens</code></b>），<code>--max-num-batched-tokens 8192</code>，<code>--max-num-seqs 128</code>，<code>--enforce-eager</code>，<code>--enable-prefix-caching</code>，<code>--prefix-cache-retention-interval 2048</code>，MTP k=2（<code>probabilistic</code>，<code>VLLM_MOONCAKE_STORE_IGNORE_EAGLE=1</code>），<code>MultiConnector[MooncakeStoreConnector(kv_both), NixlConnector(kv_producer)]</code>。</td></tr>
+    <tr><td>Decode（<code>d0–d3</code>）</td><td><code>PP1 × TP8</code>，<b><code>MAIN_EP=0</code></b>，<code>FLASHMLA_SPARSE_DSV4</code>，<code>--moe-backend humming</code>（W4A8 indexed），<b><code>--gpu-memory-utilization 0.90</code></b>（实测权重 <code>104.52 GiB</code>，可用 KV <b><code>19.55 GiB = 1,209,300 tokens</code></b>，262K 并发上限 <code>4.61x</code>），<code>--max-num-batched-tokens 2048</code>，<code>--max-num-seqs 256</code>，<code>FULL_DECODE_ONLY</code> CUDA Graph（捕获 <code>[3,12,24,48,96,192,288,384,480,576,672,768]</code>），MTP k=2，<code>MultiConnector[NixlConnector(kv_consumer), MooncakeStoreConnector(kv_consumer)]</code>。</td></tr>
+    <tr><td>共享 Store 与代理</td><td>头节点 <code>28.12.27.89:50051/50052</code> 独立进程挂载 <code>1800 GB</code> RDMA 内存池（实测容量 <code>1,760 GB</code>，压测峰值使用 <b><code>1,190 GB</code></b>、<code>1,131,111</code> 个 key，未触发池满驱逐）；代理 <code>mc_proxy.py --pd-protocol nixl --prefill-routing session --decode-routing least_loaded --inject-thinking-high</code>；客户端 AIPerf <code>320:1800</code> + <code>600 s</code> grace + <code>--burst-phase-starts</code>。</td></tr>
+  </table>
+  </section>
+
+  <h2 id="trend">交互趋势图 <small>x 轴为并发档位（p128 / p256 / p320 / p384）· 点击图例显示/隐藏系列，双击单独聚焦某一配置</small></h2>
+  <div class="legend" id="legend-line"></div>
+  <div class="grid" id="line-charts"></div>
+
+  <h2 id="decomp">窗口合计、时延分解与 5 分钟演化曲线</h2>
+  <div class="grid" id="bar-charts"></div>
+
+  <section id="bn">
+  <h2>10 秒粒度瓶颈时间线与热图 <small>默认直接打开本轮 <code>PR·TP8 4P4D NIXL (u90, EP=0) p320</code> 的完整 <code>0–30</code> 分钟发压过程（滚轮缩放 / 拖拽平移 / 双击复位 / 悬停读数）</small></h2>
+  <div class="bn-note">
+    <b>怎么读本轮时间线。</b>默认加载 <code>PR·TP8 4P4D NIXL (u90, EP=0) [0–30m 全窗] · p320</code>：可以看到 <code>0′</code> 时刻 320 条 burst 会话同时涌入，<code>P 排队</code>瞬间拉满至 ~320 条，前 10 分钟随着共享 Store 命中率爬升，<code>D 运行</code>从个位数爬升至 ~35–45 条并稳定；全过程顶部色带在 <b>红色（P 瓶颈）</b> 与 <b>紫色（P、D 同受限：因 <code>wait_d</code> 交接在途 ≥ 1 条触发）</b> 之间交替，而 <code>D capacity</code> 始终贴死 0、<code>D KV 均值</code> 始终徘徊在 25%–40%、无任何 <code>×</code>（D 抢占）。下拉框亦可切换查看同档 <code>[15–30m 稳态窗]</code> 或对比 <code>PP2×TP4 4P4D Mooncake (u90) p320</code> 贴死 100% KV 墙并密集触发 483 次抢占的截然不同形态！
+  </div>
+  <div class="bn-controls">
+    <label>配置 <select id="bn-cfg"></select></label>
+    <label>档位 <select id="bn-lvl"></select></label>
+    <button id="bn-prev">◀ 上一档</button>
+    <button id="bn-next">下一档 ▶</button>
+    <span id="bn-stats" class="bn-stats"></span>
+  </div>
+  <div class="bn-wrap">
+    <div class="bn-legend" id="bn-legend"></div>
+    <div id="bn-svg"></div>
+    <div class="bn-tip" id="bn-tip"></div>
+    <p class="bn-hint">滚轮：缩放 x 轴 · 拖拽：平移 · 双击：复位默认时间窗 · 点击图例：显示/隐藏单条指标曲线</p>
+  </div>
+
+  <div class="card" id="bn-cmp-tl" style="margin-top:18px">
+    <h3>多配置时间线同屏叠加对比 <small>默认勾选本轮 <code>PR·TP8 4P4D NIXL (u90) [0–30m]</code> 与公平基线 <code>PP2×TP4 4P4D Mooncake (u90) [0–30m]</code> 正面对比 P 队列、D KV 与抢占脉冲</small></h3>
+    <div id="bn-cmp-tl-list" class="cmp-tl-list"></div>
+    <div class="bn-wrap">
+      <div id="bn-cmp-tl-svg"></div>
+      <div id="bn-cmp-tl-tip"></div>
+    </div>
+  </div>
+
+  <div class="card" id="bn-wait-card" style="margin-top:18px">
+    <h3>P 已完成 prefill、在等 D 的请求数（下界）</h3>
+    <div class="unit">各 P 首 token 计数之和 − 各 D 首 token 计数之和 − D 的 deferred。实线 = 统计段均值，虚线 = 统计段峰值。</div>
+    <div id="bn-wait-svg"></div>
+  </div>
+
+  <div class="grid" style="margin-top:18px">
+    <div class="card">
+      <h3>D 反压：P 因 D 反压停摆的时间占比</h3>
+      <div class="unit">P 有排队、无在跑且未读 store、但仍占着 KV 的 P-秒占比。</div>
+      <div id="bn-stall-svg"></div>
+    </div>
+    <div class="card">
+      <h3>P 等 store 加载：P 空转的时间占比</h3>
+      <div class="unit">P 无在跑请求、正在从 MooncakeStore 读前缀的 P-秒占比。</div>
+      <div id="bn-store-svg"></div>
+    </div>
+  </div>
+
+  <h2>瓶颈占比汇总与 2 分钟格热图 <small>点击表格行或热图色块可直接跳转到上方对应档位的 10 秒时间线</small></h2>
+  <div class="grid">
+    <div class="card" id="bn-sum-card"><h3>瓶颈占比（10 秒一格取主导项）</h3><div id="bn-sum"></div></div>
+    <div class="card" id="bn-heat-card"><h3>瓶颈热图（每格 2 分钟）</h3><div id="bn-heat"></div>
+      <div class="legend" id="bn-heat-legend"></div></div>
+  </div>
+
+  <div class="card" id="bn-cmp" style="margin-top:18px">
+    <h3>双配置逐项对比器 <small>任选两档（配置 × 并发）自动计算差值百分比；绿字代表 B 优于 A，红字代表 B 劣于 A</small></h3>
+    <div class="bn-controls">
+      <label>A <select id="cmp-a-cfg"></select> <select id="cmp-a-lvl"></select></label>
+      <button id="cmp-swap" title="交换 A 与 B">⇄ 交换</button>
+      <label>B <select id="cmp-b-cfg"></select> <select id="cmp-b-lvl"></select></label>
+      <span class="bn-stats" id="cmp-note"></span>
+    </div>
+    <div class="scroll"><table id="cmp-table"></table></div>
+  </div>
+  </section>
+
+  <section class="sec">
+  <h2 id="detail">逐实例明细（P₀–P₃, D₀–D₃ 八台主机全量账本）</h2>
+  <div class="scroll">{{inst_tables}}</div>
+  </section>
+
+  <h2 id="summary">多维分类汇总表</h2>
+  <div id="tables" class="sec"></div>
+
+  <section class="sec">
+  <h2 id="caveat">数据归档与复现索引</h2>
+  <ul>
+    <li><b>远端原始产物归档（头节点 <code>28.12.27.89</code>）：</b><code>/dockerdata/ukv3m/agentx_repro/runs12n/pr53592_nixl_4p4d_p320_20261115/pr53592_nixl_4p4d_base_p320/</code>（含 1 Hz 采样 <code>metrics.jsonl</code>、逐请求 <code>requests.jsonl</code>、逐交接 <code>handoff.jsonl</code>、<code>parts/{p0..p3,d0..d3}_r0.log</code> 与 AIPerf 导出）。</li>
+    <li><b>本地提取切片与构建脚本：</b>切片 JSON 存于 <code>pd_dsv4_run/agentx_12node_20261103/data/pr53592_4p4d_p320_u90/</code>（含 <code>skip=0 / 300 / 900</code> 三套 <code>summary / bn / steptime</code>）；构建脚本为 <code>pd_dsv4_run/agentx_12node_20261103/build_pr53592_4p4d_p320_detail.py</code>。</li>
+    <li><b>启动规范文档：</b><code>pd_dsv4_run/BASELINE_NIXL_SPEC_ab12_and_pr53592_20261115.md</code>。</li>
+  </ul>
+  </section>
+
+  <footer>DeepSeek V4 Pro · 8 节点 64 卡 · PR #53592 + NIXL 4P4D Baseline（p320, u90, EP=0）可视化深度实验报告 · 生成时间 2026-11-15</footer>
+</main>

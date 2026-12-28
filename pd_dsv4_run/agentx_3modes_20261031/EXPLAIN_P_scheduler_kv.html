@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>P 节点的调度逻辑，以及它与 P 端 KV 显存占用的关系</title>
+<style>
+body{font:14.5px/1.7 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1100px;margin:28px auto;padding:0 22px;color:#1f2328}
+h1{font-size:23px;margin-bottom:4px} h2{font-size:18.5px;border-bottom:1px solid #d0d7de;padding-bottom:5px;margin-top:40px}
+h3{font-size:15.5px;margin-top:26px}
+.sub{color:#57606a;font-size:13px}
+.tldr{background:#f0f7ff;border-left:4px solid #0969da;padding:10px 16px;margin:16px 0}
+.warn{background:#fff8e6;border-left:4px solid #d4a72c;padding:10px 16px;margin:16px 0}
+.ok{background:#effaf1;border-left:4px solid #2da44e;padding:10px 16px;margin:16px 0}
+table{border-collapse:collapse;margin:10px 0;font-size:13.5px}
+th,td{border:1px solid #d0d7de;padding:5px 10px;text-align:right;vertical-align:top}
+th{background:#f6f8fa} td.l,th.l{text-align:left}
+code{background:#f6f8fa;padding:1px 5px;border-radius:3px;font-size:12.5px}
+svg text{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+.fig{border:1px solid #eaeef2;border-radius:6px;padding:12px;margin:14px 0;background:#fff}
+.cap{color:#57606a;font-size:12.5px;margin-top:6px}
+.eq{background:#f6f8fa;padding:8px 14px;border-radius:6px;font-family:ui-monospace,Menlo,monospace;font-size:13px;margin:8px 0}
+ol li,ul li{margin:3px 0}
+/* token budget bar */
+.bud{display:flex;height:30px;border:1px solid #8c959f;border-radius:4px;overflow:hidden;font-size:11.5px;color:#fff;margin:4px 0}
+.bud div{display:flex;align-items:center;justify-content:center;white-space:nowrap;overflow:hidden}
+.budrow{display:flex;align-items:center;gap:10px;margin:6px 0}
+.budrow .lab{width:150px;flex:none;font-size:12.5px;color:#57606a}
+.budrow .bud{flex:1}
+/* flowchart */
+.flow{display:grid;grid-template-columns:1fr 1.25fr;gap:22px}
+.lane{border:1px solid #d0d7de;border-radius:8px;padding:10px 12px;background:#fbfcfd}
+.lane h4{margin:0 0 8px;font-size:14px}
+.nd{border:2px solid #8c959f;border-radius:6px;padding:6px 10px;font-size:12.8px;background:#fff;margin:0}
+.nd.dec{border-color:#bf8700;background:#fff8e6}
+.nd.ok{border-color:#1a7f37;background:#dafbe1}
+.nd.bad{border-color:#cf222e;background:#ffebe9}
+.nd.kv{border-color:#0969da;background:#ddf4ff}
+.nd.fix{border-color:#8250df;background:#fbefff}
+.nd small{color:#57606a;display:block;font-size:11.5px;margin-top:2px}
+.dn{text-align:center;color:#57606a;font-size:15px;line-height:1.2;margin:2px 0}
+.br{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.br3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+.tag{display:inline-block;font-size:11px;padding:0 6px;border-radius:9px;background:#eaeef2;color:#57606a;margin-left:4px}
+.legend span{display:inline-block;margin-right:14px;font-size:12px} .legend i{display:inline-block;width:11px;height:11px;margin-right:4px;vertical-align:-1px;border-radius:2px}
+</style>
+</head>
+<body>
+
+<h1>P 节点的调度逻辑，以及它与 P 端 KV 显存占用的关系</h1>
+<div class="sub">对象：当前修复树 <code>headrb1_fix</code> 的 vLLM V1 调度器（P 端）· DeepSeek V4 Pro · AgentX 三种模式（M1 原生 TP8 1P1D、M2 原生 PP2×TP4、M3 unified KV PP2×TP4）· 2026-10-31</div>
+
+<div class="tldr">
+<b>一句话：</b>P 的调度器是“按步迭代、每步有 token 预算、先来先服务、分页显存”的连续批处理调度器。它只会回收<b>正在运行</b>的请求的显存；凡是“握着块但不在运行”的请求，它都没有回收手段。所以 P 的 KV 占用基本等于各类持有者的“到达率 × 持有时长 × 块数”之和（Little 定律），而调度规则决定了每类持有者握多久。
+<ol>
+<li><b>前缀缓存不算占用。</b>释放的块带着哈希回到空闲队列，分配新块时按 LRU 顺序被驱逐。占用越高，前缀缓存的容身之地越小。</li>
+<li><b>原生模式（M1/M2）</b>：P 算完 prompt，D 把 KV 拉走（秒级）后就整段释放。M2 p64 的 P 占用只有 11%，前缀缓存留得住，本地命中 87%。</li>
+<li><b>unified KV（M3）</b>：交接后 P 还要替 D 保管 C4A 层的冷页，一直保管到 D 解码结束（按 Little 定律约 83 s）。而且 C4A 用的是“bundle 块”，一个物理块装 15 层各自的第 k 页，要 15 层都放手才能还给池子。各层独立选出 40% 的页交给 D，这些空槽散落在不同块里，几乎腾不出整块；能把冷页集中起来的重排默认关闭。再加上 store 异步加载每个请求要先握住整段前缀约 35 s，P 占用达到 82%，本地前缀命中跌到 1–2%。命中跌下来又迫使更多请求走 store、握块更久，形成正反馈。</li>
+<li><b>“门外排队”不一定是显存不够。</b>每步 8192 token 的预算基本只够一个请求的一个分块，所以三种模式下 P 同时运行的请求都只有 1–2.5 个。M2 p128 门外排 41 个，但 KV 只用了 24%，那是算力或预算受限。</li>
+</ol>
+</div>
+
+<!-- ============================================================ -->
+<h2>1. 通用原理</h2>
+
+<h3>1.1 迭代级调度与 token 预算</h3>
+<p>连续批处理调度器每一步（一次前向）重新挑选参与计算的请求。每步有一个 token 上限，长 prompt 按上限切成若干“分块”，跨多步算完（chunked prefill）。每一步先照顾已在运行的请求（让它们继续下一块），剩下的预算再按先来先服务准入新请求。对只做 prefill 的实例，没有解码 token 来填缝，一个长 prompt 的分块就能吃满整步预算，所以同时运行的请求数天然很小，这和显存无关。</p>
+<div class="fig">
+<div class="budrow"><div class="lab">冷请求（128K 未命中）</div><div class="bud"><div style="width:100%;background:#4e79a7">请求 X 的第 k 块：8192 token（整步预算）</div></div></div>
+<div class="budrow"><div class="lab">热请求（前缀命中，只算尾部）</div><div class="bud"><div style="width:67%;background:#59a14f">请求 Y 的尾部 5.5K</div><div style="width:33%;background:#f28e2b">请求 Z 的第 1 块 2.7K</div></div></div>
+<div class="cap">图 1 · 一步的 token 预算（示意）。AgentX 下 P 平均每个请求只需新算约 5.5K token（M3）或更少（M2），所以一步里通常是 1–2 个请求。实测 P 平均运行数：M1 0.8、M2 1.5–2.5、M3 1.5。</div>
+</div>
+
+<h3>1.2 分页显存、引用计数与“可驱逐的空闲”</h3>
+<p>KV 按固定 token 数切成块，块有引用计数。请求结束或被抢占时块的引用归零，块回到空闲队列，但<b>保留内容哈希</b>，之后的请求如果前缀相同还能直接命中复用，这就是 GPU 前缀缓存。分配新块时从空闲队列头部取，取到带哈希的块就顺手驱逐那条缓存。于是：</p>
+<div class="fig">
+<svg viewBox="0 0 1000 190" width="100%">
+  <defs><marker id="ar1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#57606a"/></marker></defs>
+  <text x="40" y="24" font-size="13.5" font-weight="600">一个 KV 块池（全部块）</text>
+  <rect x="40" y="40" width="506" height="44" fill="#4e79a7"/>
+  <text x="293" y="67" font-size="12.5" fill="#fff" text-anchor="middle">被在途请求引用 → 计入“KV 占用率”</text>
+  <rect x="546" y="40" width="276" height="44" fill="#9fd39a"/>
+  <text x="684" y="60" font-size="12" text-anchor="middle">空闲但带哈希</text>
+  <text x="684" y="76" font-size="12" text-anchor="middle">= GPU 前缀缓存（LRU）</text>
+  <rect x="822" y="40" width="138" height="44" fill="#d0d7de"/>
+  <text x="891" y="67" font-size="12" text-anchor="middle">干净空闲</text>
+  <path d="M420,92 C460,130 600,130 640,92" fill="none" stroke="#57606a" stroke-width="1.6" marker-end="url(#ar1)"/>
+  <text x="530" y="140" font-size="12" text-anchor="middle">请求释放：块回到空闲队列，哈希保留</text>
+  <path d="M900,92 C860,170 520,170 480,92" fill="none" stroke="#cf222e" stroke-width="1.6" marker-end="url(#ar1)"/>
+  <text x="690" y="182" font-size="12" fill="#cf222e" text-anchor="middle">分配新块：从空闲队列头取，取到带哈希的块就驱逐该缓存项</text>
+</svg>
+<div class="cap">图 2 · 占用率 = 1 − 空闲块 / 总块。前缀缓存只能住在“空闲”里：占用越高，缓存被冲掉得越快，本地命中越低。</div>
+</div>
+
+<h3>1.3 准入控制：整段放得下、预留、水位</h3>
+<p>分块 prefill 如果只检查“第一块放得下”就准入，后面的块可能申请不到，只能靠抢占补救。常见的准入门槛是：<b>该请求剩余的整段序列</b>（扣除前缀命中）现在就放得下才准入。更进一步可以给“已准入但还没算完”的请求预留它们后续要用的块，新准入只能用扣除预留后的余量；也可以再留一个全局水位。混合注意力模型有多种 KV 布局，这些判定要按每个分配池分别做。</p>
+
+<h3>1.4 重算式抢占</h3>
+<p>运行中的请求申请下一块失败时，调度器从运行队列挑一个受害者（FCFS 策略下挑最后进来的），释放它全部的块、计算进度清零，放回等待队列最前，之后重新查前缀、重新算。抢占只作用于<b>运行队列</b>里的请求。</p>
+
+<h3>1.5 两阶段准入：异步外部加载</h3>
+<p>带二级缓存（分布式内存池）的实例，对命中外部前缀的请求要先把 KV 搬进显存再算尾部。为了让搬运与其它请求的计算重叠，调度器在<b>搬运开始前</b>就为整段命中前缀分配好块，然后请求进入“等外部 KV”状态，不占计算预算。搬完以后它回到等待队列，下一次被调度时再为尾部申请块。第二、三阶段的请求<b>握着整段前缀的块，却不在运行队列里</b>，抢占碰不到它们，这是一种典型的“持有并等待”。</p>
+
+<h3>1.6 P/D 分离下的块生命周期与 Little 定律</h3>
+<p>prefill 实例算完 prompt 并不等于可以释放：解码实例还要把 KV 拉走。原生方案里拉完即释放（秒级）。部分驻留方案（解码端只常驻部分页，其余页留在 prefill 端按需远程读取）里，prefill 端要一直替解码端保管这些页，直到解码结束。稳态下：</p>
+<div class="eq">P 的平均占用块数 ≈ Σ<sub>持有者类型 i</sub> λ<sub>i</sub>（每秒进入该状态的请求数）× T<sub>i</sub>（在该状态停留的时间）× B<sub>i</sub>（该状态下握的块数）</div>
+<p>调度规则影响的正是 T<sub>i</sub>：谁能被回收、谁要等循环走到才放行、谁要等外部事件（D 拉完、D 解码完）才放手。</p>
+
+<!-- ============================================================ -->
+<h2>2. 映射到本仓库</h2>
+
+<h3>2.1 一步调度的完整流程（<code>vllm/v1/core/sched/scheduler.py</code> 的 <code>Scheduler.schedule()</code>）</h3>
+<p>关键参数（三种模式相同）：<code>--max-num-batched-tokens 8192</code>（每步预算）、<code>--max-num-seqs 128</code>、<code>scheduler_reserve_full_isl=True</code>（默认，整段放得下才准入）、<code>watermark=0</code>、FCFS 策略、P 开前缀缓存。</p>
+
+<div class="fig">
+<div class="flow">
+<div class="lane">
+<h4>阶段 A：运行队列 <code>self.running</code>（按入队顺序）</h4>
+<div class="nd">取下一个运行中请求 r；<code>n = min(剩余 token, 预算)</code></div>
+<div class="dn">↓</div>
+<div class="nd dec"><code>allocate_slots(r, n)</code>：只为这 n 个 token 申请块<small>不检查整段、不扣他人预留</small></div>
+<div class="dn">↓</div>
+<div class="br">
+  <div class="nd ok">成功：调度 r，<code>预算 −= n</code>，看下一个</div>
+  <div class="nd bad">失败：<code>self.running.pop()</code> 抢占<b>队尾</b>：<code>_preempt_request()</code> 释放全部块、进度清零、<code>waiting.prepend_request()</code> 插回等待队列<b>最前</b>，然后重试<small>受害者就是 r 自己 → 阶段 A 结束</small></div>
+</div>
+<div class="dn">↓</div>
+<div class="nd">本步只要发生过抢占 → <b>跳过阶段 B</b>（<code>if not preempted_reqs</code>）</div>
+<p style="font-size:12.5px;color:#57606a;margin:10px 0 0">P 上的运行中请求都是还没算完的 prefill，所以阶段 A 的失败就是“下一块申请不到”。M3 两档出现 11 / 18 次抢占，M1/M2 的 P 为 0。</p>
+</div>
+
+<div class="lane">
+<h4>阶段 B：等待队列（FCFS；<code>skipped_waiting</code> 优先）</h4>
+<div class="nd">循环条件：有等待请求、<code>预算 &gt; 0</code>、运行数 &lt; 128；看队首 q</div>
+<div class="dn">↓</div>
+<div class="nd dec">q 在等外部 KV 且完成信号还没到？<small>到了就 <code>_try_promote_blocked_waiting_request()</code> 提升为 WAITING / PREEMPTED；<b>只有循环走到它时才会提升</b></small></div>
+<div class="dn">↓ 未完成 → 挪进本步跳过队列，<code>continue</code></div>
+<div class="nd kv">q 从未算过（<code>num_computed_tokens == 0</code>）：本地前缀查找 <code>get_computed_blocks()</code> + store 查找 <code>get_num_new_matched_tokens()</code><small>store 查询还没返回 → 跳过，下步再试</small></div>
+<div class="dn">↓</div>
+<div class="br">
+  <div class="nd kv">store 命中（异步）：<code>n = 0</code>，只为命中前缀分配块；<code>reserved = _inflight_prefill_reserved_blocks()</code>（所有在途 prefill 剩余所需块，按池）</div>
+  <div class="nd">否则：<code>n = min(剩余 token, 预算)</code>，<code>reserved = 0</code><span class="tag">已加载完成者也走这里</span></div>
+</div>
+<div class="dn">↓</div>
+<div class="nd dec"><code>allocate_slots(..., full_sequence_must_fit=True, reserved_blocks=reserved)</code><small>剩余整段放得下 且 本次分配 ≤ 空闲 − 预留（每个池分别判定）</small></div>
+<div class="dn">↓</div>
+<div class="br3">
+  <div class="nd bad">失败，q 没握块：<code>break</code><small>FCFS，后面的一个都不看</small></div>
+  <div class="nd fix">失败，q 已握块（<code>num_computed_tokens &gt; 0</code>）：挪开、<code>continue</code><small>修复树新增，防队首死锁</small></div>
+  <div class="nd ok">成功：异步 → <code>WAITING_FOR_REMOTE_KVS</code>，记入 <code>_inflight_prefills</code>；否则 → RUNNING，<code>预算 −= n</code></div>
+</div>
+</div>
+</div>
+<div class="nd fix" style="margin-top:14px">收尾（修复树新增兜底）：本步一个 token 都没调度、运行队列为空、且有“加载完成并握块”的等待请求，持续超过 <code>VLLM_SCHED_STALL_EVICT_S</code>（10 s）→ <code>_maybe_evict_stalled_loaded_request()</code> 释放握块最多的一个。正式重跑中 0 次触发。</div>
+<div class="cap">图 3 · 一步调度。蓝框是“开始握块”的地方，红框是“放弃”的地方，紫框是修复树新增的两处（见 <code>EXPLAIN_sched_async_load_deadlock_fix.html</code>）。</div>
+</div>
+
+<p><b>与显存直接相关的四条规则：</b></p>
+<ol>
+<li><b>准入看整段，续块不看。</b>阶段 B 的新请求要求剩余整段序列放得下（<code>kv_cache_manager.py</code> 的 <code>allocate_slots()</code> 先用 <code>get_num_blocks_to_allocate_by_pool(num_tokens=全长)</code> 做一次 <code>can_allocate</code>）。准入之后的每一块只在阶段 A 按需申请，并且<b>不扣除别人的预留</b>。所以“准入时放得下”不保证“算到最后都放得下”，多个长 prompt 交错时靠抢占兜底。</li>
+<li><b>预留只约束新的异步加载。</b><code>_inflight_prefill_reserved_blocks()</code> 汇总 <code>_inflight_prefills</code> 中每个请求剩余所需的块，但只在 <code>load_kv_async</code> 分支传给 <code>allocate_slots</code>。普通 prefill、加载完成后算尾部的请求都不受这条约束。</li>
+<li><b>“空闲”包含前缀缓存。</b><code>can_allocate()</code> 用 <code>pool.get_num_free_blocks()</code>，也就是空闲队列长度，带哈希的缓存块也算在内。释放走 <code>kv_cache_manager.free()</code> → <code>block_pool.free_blocks(reversed(blocks))</code>，尾部块排在前面、先被驱逐。指标里的 KV 占用来自 <code>block_pool.get_usage()</code> = 1 − 空闲 / 总数。</li>
+<li><b>回收手段只有两种。</b>阶段 A 的抢占只碰 <code>self.running</code>；兜底驱逐只碰“加载完成、停摆 10 s 以上”的请求。交接后由连接器延迟释放（delay free）的块，调度器完全碰不到，只能等 <code>finished_sending</code> 到来后由 <code>_free_blocks()</code> 释放。</li>
+</ol>
+
+<h3>2.2 请求在 P 上的状态机，以及每个状态握多少块</h3>
+<div class="fig">
+<svg viewBox="0 0 1000 620" width="100%">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#57606a"/></marker>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#cf222e"/></marker>
+    <marker id="arp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#8250df"/></marker>
+  </defs>
+  <!-- nodes -->
+  <g font-size="12">
+  <rect x="30" y="200" width="165" height="74" rx="8" fill="#f6f8fa" stroke="#8c959f" stroke-width="2"/>
+  <text x="112" y="222" text-anchor="middle" font-weight="600">WAITING（新到达）</text>
+  <text x="112" y="242" text-anchor="middle" fill="#57606a">握块：0</text>
+  <text x="112" y="259" text-anchor="middle" fill="#57606a" font-size="11">本地命中块此时仍是“空闲”</text>
+
+  <rect x="250" y="50" width="200" height="92" rx="8" fill="#fff8e6" stroke="#bf8700" stroke-width="2"/>
+  <text x="350" y="72" text-anchor="middle" font-weight="600">WAITING_FOR_REMOTE_KVS</text>
+  <text x="350" y="90" text-anchor="middle">store 异步加载中</text>
+  <text x="350" y="110" text-anchor="middle" fill="#0969da">握块：整段命中前缀</text>
+  <text x="350" y="128" text-anchor="middle" fill="#cf222e" font-size="11">不在运行队列 → 不可抢占</text>
+
+  <rect x="510" y="50" width="210" height="92" rx="8" fill="#fff8e6" stroke="#bf8700" stroke-width="2"/>
+  <text x="615" y="72" text-anchor="middle" font-weight="600">已加载 · 等调度</text>
+  <text x="615" y="90" text-anchor="middle" font-size="11">WAITING/PREEMPTED，进度 &gt; 0</text>
+  <text x="615" y="110" text-anchor="middle" fill="#0969da">握块：整段前缀</text>
+  <text x="615" y="128" text-anchor="middle" fill="#cf222e" font-size="11">不可抢占；等尾部的块</text>
+
+  <rect x="510" y="250" width="210" height="92" rx="8" fill="#ddf4ff" stroke="#0969da" stroke-width="2"/>
+  <text x="615" y="272" text-anchor="middle" font-weight="600">RUNNING（分块 prefill）</text>
+  <text x="615" y="292" text-anchor="middle" fill="#0969da">握块：前缀 + 已算部分</text>
+  <text x="615" y="310" text-anchor="middle" fill="#0969da" font-size="11">+ 本块在窗口/状态组上的槽位</text>
+  <text x="615" y="328" text-anchor="middle" fill="#1a7f37" font-size="11">唯一可被抢占的状态</text>
+
+  <rect x="250" y="400" width="200" height="74" rx="8" fill="#ffebe9" stroke="#cf222e" stroke-width="2"/>
+  <text x="350" y="422" text-anchor="middle" font-weight="600">PREEMPTED</text>
+  <text x="350" y="442" text-anchor="middle" fill="#57606a">握块：0（块带哈希回池）</text>
+  <text x="350" y="459" text-anchor="middle" fill="#57606a" font-size="11">插回等待队列最前</text>
+
+  <rect x="775" y="250" width="200" height="92" rx="8" fill="#f6f8fa" stroke="#57606a" stroke-width="2"/>
+  <text x="875" y="272" text-anchor="middle" font-weight="600">FINISHED · 等交接</text>
+  <text x="875" y="290" text-anchor="middle" font-size="11">连接器 delay free</text>
+  <text x="875" y="310" text-anchor="middle" fill="#0969da">握块：整段 prompt</text>
+  <text x="875" y="328" text-anchor="middle" fill="#cf222e" font-size="11">调度器无法回收</text>
+
+  <rect x="775" y="430" width="200" height="92" rx="8" fill="#fbefff" stroke="#8250df" stroke-width="2"/>
+  <text x="875" y="452" text-anchor="middle" font-weight="600">仅 M3：D 解码中</text>
+  <text x="875" y="470" text-anchor="middle" font-size="11">full 组与 warm 页已释放</text>
+  <text x="875" y="490" text-anchor="middle" fill="#8250df">握块：C4A bundle 块</text>
+  <text x="875" y="508" text-anchor="middle" fill="#8250df" font-size="11">≈ 全部（见 2.4）</text>
+
+  <rect x="510" y="535" width="210" height="64" rx="8" fill="#dafbe1" stroke="#1a7f37" stroke-width="2"/>
+  <text x="615" y="560" text-anchor="middle" font-weight="600">释放</text>
+  <text x="615" y="580" text-anchor="middle" fill="#57606a" font-size="11">块带哈希回池 = 前缀缓存（可驱逐）</text>
+  </g>
+  <!-- edges -->
+  <g font-size="11.5" fill="#1f2328">
+  <line x1="150" y1="200" x2="262" y2="142" stroke="#57606a" stroke-width="1.6" marker-end="url(#ar)"/>
+  <text x="30" y="160">store 命中：先为整段</text><text x="30" y="175">命中前缀分配块</text>
+  <line x1="195" y1="250" x2="508" y2="290" stroke="#57606a" stroke-width="1.6" marker-end="url(#ar)"/>
+  <text x="222" y="244">本地命中 / 未命中：整段放得下 → 直接运行</text>
+  <line x1="450" y1="96" x2="508" y2="96" stroke="#57606a" stroke-width="1.6" marker-end="url(#ar)"/>
+  <text x="440" y="40">worker 报完成</text>
+  <text x="440" y="165" font-size="11" fill="#57606a">循环走到它时才提升</text>
+  <line x1="615" y1="142" x2="615" y2="248" stroke="#57606a" stroke-width="1.6" marker-end="url(#ar)"/>
+  <text x="624" y="190">为尾部申请块</text><text x="624" y="205" fill="#cf222e">失败：修复前整轮 break</text>
+  <line x1="540" y1="342" x2="430" y2="398" stroke="#cf222e" stroke-width="1.6" marker-end="url(#arr)"/>
+  <text x="480" y="394" fill="#cf222e">下一块申请失败 → LIFO 抢占</text>
+  <line x1="250" y1="437" x2="120" y2="276" stroke="#cf222e" stroke-width="1.6" marker-end="url(#arr)"/>
+  <text x="60" y="380" fill="#cf222e">重新查前缀</text><text x="60" y="395" fill="#57606a" font-size="11">（块未被驱逐可再命中）</text>
+  <line x1="720" y1="296" x2="773" y2="296" stroke="#57606a" stroke-width="1.6" marker-end="url(#ar)"/>
+  <text x="728" y="285">算完</text>
+  <line x1="800" y1="342" x2="700" y2="533" stroke="#57606a" stroke-width="1.6" marker-end="url(#ar)"/>
+  <text x="560" y="440">M1/M2：D 拉完（秒级）</text><text x="560" y="455" font-size="11" fill="#57606a">finished_sending → 释放</text>
+  <line x1="895" y1="342" x2="895" y2="428" stroke="#8250df" stroke-width="1.6" marker-end="url(#arp)"/>
+  <text x="903" y="385" fill="#8250df">M3：warm ACK</text><text x="903" y="400" fill="#8250df" font-size="11">释放部分页</text>
+  <line x1="775" y1="500" x2="722" y2="555" stroke="#8250df" stroke-width="1.6" marker-end="url(#arp)"/>
+  <text x="740" y="580" fill="#8250df">D 结束 + restore</text><text x="740" y="595" fill="#8250df" font-size="11">（超时 60 s）</text>
+  </g>
+</svg>
+<div class="cap">图 4 · P 上的请求状态机。黄色和灰色框都是“握块但不在运行”，调度器的抢占碰不到。紫色框只在 M3 存在，而且停留时间最长（等于该请求在 D 上的整个解码期）。</div>
+</div>
+
+<p>代码对应：异步加载在 <code>schedule()</code> 等待队列分支里置 <code>RequestStatus.WAITING_FOR_REMOTE_KVS</code> 并 <code>self._inflight_prefills.add(request)</code>。worker 回报完成后，<code>_update_from_kv_xfer_finished()</code> 把它放进 <code>finished_recving_kv_req_ids</code>；但真正的提升（<code>_update_waiting_for_remote_kv()</code> → <code>cache_blocks</code>）要等循环走到它。连接器侧的 store 查找是 <code>MooncakeStoreConnector</code> 调度器端的 <code>get_num_new_matched_tokens()</code>，默认返回 <code>(need_to_allocate, load_async=True)</code>。交接后的释放：原生模式下，D 拉完时由 <code>finished_sending</code> 触发 <code>_free_blocks()</code>；M3 先由 <code>_apply_unified_kv_warm_releases()</code> 在所有 P rank ACK 之后释放 full 组与 warm 页，剩下的等 D 的终止通知（restore 结束）再释放。</p>
+
+<h3>2.3 一个请求在 P 上的“块账单”（M3，按启动日志）</h3>
+<p>DSv4 的各个 KV 组共用<b>一个</b>块池：每个块 ID 是一段 299,520 B 的“通用块”，一个块只服务一种用途。P 第 1 阶段每个 worker 有 <b>80,239</b> 个块（23.88 GiB；第 0 阶段 22.38 GiB，约 75K 块）。启动日志 <code>Registering packed KV cache: block_stride=299520, num_blocks=80239</code> 与 <code>bytes per group block</code>：</p>
+<table>
+<tr><th class="l">组（第 1 阶段）</th><th>每块覆盖 token</th><th>每块用掉的字节</th><th class="l">随长度增长？</th><th class="l">100K token 需要的块</th></tr>
+<tr><td class="l">组 0：C4 indexer + C128A 合一组</td><td>256</td><td>144,240</td><td class="l">是</td><td>≈ 391</td></tr>
+<tr><td class="l">15 个 C4A 组，共用 bundle 块（第 k 块装 15 层各自的第 k 页）</td><td>64</td><td>15 × 9,344 = 140,160</td><td class="l">是</td><td>≈ 1,563</td></tr>
+<tr><td class="l">SWA 组、压缩器状态组（块 64 / 8 / 4 token）</td><td>—</td><td>—</td><td class="l">否：只留窗口/末尾，但一个分块在途时要给整块 token 留槽</td><td>见下</td></tr>
+</table>
+<ul>
+<li><b>长程部分</b>：每 256 token 用 1 + 4 = 5 个块。一个 100K token 的前缀约 1,950 块，占池的 <b>2.4%</b>，其中 80% 是 C4A bundle 块。</li>
+<li><b>窗口/状态部分（推断）</b>：vLLM 报的容量 1,515,539 token = 最大并发 × <code>max_model_len</code>，由 <code>get_kv_cache_capacity()</code> → <code>_max_memory_usage_bytes_from_groups()</code> 计算。由此反推，一个 262,144 token 的请求按 13,880 块计价，长程部分只占 5,120 块，另外约 <b>8.8K 块（池的 11%）</b>是窗口/状态组的准入额度。这部分不随长度增长，而随分块大小（8192）增长：块只有 4/8 token 的压缩器状态组，要为一整块 token 分配槽位。准入时 <code>allocate_slots(..., apply_admission_cap=True)</code> 会把这笔额度算进去。</li>
+</ul>
+<div class="warn">因此 vLLM 报的“P 能装 150 万 token”并不是长程容量。只看长程组的话，80,239 块大约能装 410 万 token。<b>同一份数据用两种分母会得出差很多的百分比</b>：<code>EXPLAIN_store_keys.html</code> §6 用 150 万 token 做分母，估出“加载中/已加载请求约占 P 池 38%”；按块计约为 12–15%（见 §3.3）。</div>
+
+<h3>2.4 M3 特有：C4A bundle 块让“40% 交给 D”在 P 侧几乎省不出块</h3>
+<p>守恒池下，每个 C4A 层<b>独立地</b>按稀疏注意力的得分挑出约 40% 的页常驻 D（<code>UNIFIED_KV_RESIDENT_PAGE_RATIO=0.4</code>、<code>WARM_POLICY=score_topk</code>），P 在 warm ACK 后释放这些页。但 P 侧开着 bundle 分配器（<code>producer_bundle_alloc</code> 默认 True）：第 k 个块装着 15 层各自的第 k 页，块的引用计数就是“还有几层占着”，<b>15 层都释放后整块才回池</b>。代码里 <code>vllm/v1/unified_kv/c4a_permutation.py</code> 的模块说明原话是：“each layer hands an independent ~40% of its pages to the consumer, so the slots a warm release empties are scattered and almost no block ends up fully empty”。解决办法是交接前把每层的冷页重排到前面、warm 页排到后面，这样尾部的块在所有层同时变空。这个开关 <code>UNIFIED_KV_PRODUCER_C4A_PERMUTE</code> <b>默认关闭，三模式的启动脚本也没开</b>。</p>
+<div class="fig">
+<svg id="bundle" viewBox="0 0 1000 300" width="100%"></svg>
+<div class="legend"><span><i style="background:#f28e8c"></i>冷页（留在 P）</span><span><i style="background:#9fd39a"></i>warm 页（交给 D，P 侧已释放该槽）</span><span><i style="background:#1a7f37"></i>整块可回池</span><span><i style="background:#cf222e"></i>整块仍被占</span></div>
+<div class="cap">图 5 · 15 层 × 20 个 bundle 块（示意，左图按每格独立 40% 随机生成）。左：当前配置，独立选页，一整列全绿的概率是 0.4<sup>15</sup> ≈ 10<sup>−6</sup>，所以 P 照样握着该请求<b>全部</b> C4A 块。右：开启重排后，尾部 40% 的列在所有层同时变空，可以回池。</div>
+</div>
+<p>效果估算：D 上平均 11.2（p64）/ 14.4（p128）个请求在解码，按 Little 定律每个请求在 D 上停留 11.16 / 0.1346 ≈ 83 s。按平均输入 99.5K / 88.7K token 计，P 替它们握着的 C4A 块约 17.4K / 20.0K，占池 <b>22% / 25%</b>。如果 warm 页真能腾出整块，这一项会降到 13% / 15%，也就是 bundle 粒度大约多占了 9–10 个百分点。这是按平均值的估算，没有直接测量。</p>
+
+<!-- ============================================================ -->
+<h2>3. 三种模式下，调度规则如何变成 P 的 KV 占用</h2>
+
+<h3>3.1 实测（30 分钟发送窗口均值）</h3>
+<table>
+<tr><th class="l">模式 · 档位</th><th>P KV 占用 均值/峰值</th><th>P 运行</th><th>P 等待队列（含预算受限）</th><th>P 等外部 KV</th><th>P 抢占</th><th>P 本地前缀命中</th><th>P store 命中</th><th>P GPU</th><th>D 运行</th></tr>
+<tr><td class="l">M1 原生 TP8 · p64</td><td>47% / 83%</td><td>0.8</td><td>3.4</td><td>1.8</td><td>0</td><td>27.3%</td><td>64.8%</td><td>46%</td><td>14.1</td></tr>
+<tr><td class="l">M2 原生 PP2×TP4 · p64</td><td><b>11%</b> / 30%</td><td>1.5</td><td>2.8</td><td>0.2</td><td>0</td><td><b>86.7%</b></td><td>7.8%</td><td>78%</td><td>27.0</td></tr>
+<tr><td class="l">M2 · p128</td><td>24% / 69%</td><td>2.5</td><td>40.6</td><td>6.1</td><td>0</td><td>32.2%</td><td>60.0%</td><td>95%</td><td>39.6</td></tr>
+<tr><td class="l">M3 unified KV · p64</td><td><b>82%</b> / 100%</td><td>1.5</td><td>17.4</td><td>6.2</td><td>11</td><td><b>1.8%</b></td><td>72.5%</td><td>100%</td><td>11.2</td></tr>
+<tr><td class="l">M3 · p128</td><td>82% / 100%</td><td>1.5</td><td>72.8</td><td>4.7</td><td>18</td><td>1.3%</td><td>70.8%</td><td>100%</td><td>14.4</td></tr>
+</table>
+<p>来源：<code>data/m{1,2,3}/summary.json</code> 与 <code>report_agentx_3modes.html</code>（正式运行用的是未修复的 <code>headrb1</code>；修复树重跑的 p64 吞吐，M2 / M3 与之相差在噪声范围内，M1 因不再卡住而高了 58%）。“等待队列”是 vLLM 的 waiting 数，不区分“预算用完”和“显存不够”。M2 p128 排 41 个、KV 却只用了 24%，就是预算和算力受限的例子。</p>
+
+<h3>3.2 同一个请求在 P 上握块的时间线</h3>
+<div class="fig">
+<svg viewBox="0 0 1000 330" width="100%">
+  <text x="10" y="20" font-size="13.5" font-weight="600">一个约 100K token 前缀的请求：P 握块的时长 × 块数（横轴为时间，条的高度表示握块多少）</text>
+  <!-- axis -->
+  <line x1="120" y1="290" x2="980" y2="290" stroke="#8c959f"/>
+  <g font-size="11" fill="#57606a">
+    <text x="120" y="306" text-anchor="middle">0</text>
+    <text x="300" y="306" text-anchor="middle">50 s</text>
+    <text x="480" y="306" text-anchor="middle">100 s</text>
+    <text x="660" y="306" text-anchor="middle">150 s</text>
+    <text x="840" y="306" text-anchor="middle">200 s</text>
+    <line x1="300" y1="286" x2="300" y2="294" stroke="#8c959f"/><line x1="480" y1="286" x2="480" y2="294" stroke="#8c959f"/>
+    <line x1="660" y1="286" x2="660" y2="294" stroke="#8c959f"/><line x1="840" y1="286" x2="840" y2="294" stroke="#8c959f"/>
+  </g>
+  <!-- M2 row: scale 3.6 px/s, origin 120 -->
+  <text x="10" y="72" font-size="13" font-weight="600">M2 原生</text>
+  <text x="10" y="88" font-size="11" fill="#57606a">p64</text>
+  <line x1="120" y1="75" x2="160" y2="75" stroke="#8c959f" stroke-dasharray="4,3" stroke-width="2"/>
+  <text x="120" y="110" font-size="11" fill="#57606a">虚线：排队约 11 s，不握块</text>
+  <rect x="160" y="55" width="11" height="40" fill="#4e79a7"/>
+  <rect x="171" y="65" width="7" height="30" fill="#76b7b2"/>
+  <text x="186" y="72" font-size="11.5">算尾部约 3 s（本地命中 87%）→ D 拉完（秒级）→ 整段释放，块变回前缀缓存</text>
+  <text x="186" y="88" font-size="11" fill="#57606a">握块时长只有几秒；TTFT 均值 14 s</text>
+  <!-- M3 row -->
+  <text x="10" y="172" font-size="13" font-weight="600">M3 unified KV</text>
+  <text x="10" y="188" font-size="11" fill="#57606a">p64（诊断重跑）</text>
+  <line x1="120" y1="200" x2="552" y2="200" stroke="#8c959f" stroke-dasharray="4,3" stroke-width="2"/>
+  <text x="200" y="215" font-size="11" fill="#57606a">准入前排队约 120 s（TTFT 158 s − 准入后 36 s；不握块，本地缓存在此期间被冲掉）</text>
+  <!-- a-e 8.4s, f-g 23.1s, h 2.8s, D 83s -->
+  <rect x="552" y="160" width="30" height="40" fill="#bf8700"/>
+  <rect x="582" y="160" width="83" height="40" fill="#e6a23c"/>
+  <rect x="665" y="140" width="10" height="60" fill="#4e79a7"/>
+  <rect x="675" y="168" width="299" height="32" fill="#8250df"/>
+  <text x="552" y="152" font-size="10.5" text-anchor="start">加载+回报</text>
+  <text x="590" y="125" font-size="10.5">等提升/等尾部块 23 s</text>
+  <line x1="623" y1="128" x2="623" y2="158" stroke="#8c959f"/>
+  <text x="680" y="134" font-size="10.5">算尾部 2.8 s</text>
+  <text x="824" y="189" font-size="11.5" fill="#fff" text-anchor="middle">D 解码约 83 s：P 握 C4A bundle 块</text>
+  <rect x="200" y="230" width="11" height="11" fill="#e6a23c"/>
+  <text x="217" y="240" font-size="11.5">黄：加载+回报 8.4 s、等提升/等尾部块 23 s —— 握整段前缀（约 1,950 块），不可抢占</text>
+  <rect x="200" y="248" width="11" height="11" fill="#4e79a7"/>
+  <text x="217" y="258" font-size="11.5">蓝：算尾部 2.8 s —— 整段前缀 + 分块在途的窗口/状态槽（推断约 8.8K 块）</text>
+  <rect x="200" y="266" width="11" height="11" fill="#8250df"/>
+  <text x="217" y="276" font-size="11.5">紫：D 解码约 83 s —— C4A bundle 块（约 1,560 块，长程块的 80%），之后 restore ≤ 60 s</text>
+</svg>
+<div class="cap">图 6 · 时间线。M3 各段取 <code>EXPLAIN_store_keys.html</code> §6 的诊断均值（store 命中请求：接纳→下发 2.1 s、排队 0.9 s、读取 0.3 s、回报 5.1 s、提升 8.8 s、等尾部块 14.3 s、计算 2.8 s），D 段由 Little 定律（11.16 个在跑 ÷ 0.1346 个/s）得出。按 Little 定律，<b>条的面积 × 到达率 ≈ 该请求类型对 P 平均占用的贡献</b>。M2 的面积几乎为零，M3 的面积主要来自紫色段和黄色段。</div>
+</div>
+
+<h3>3.3 M3 p64 的 P 池占用：能推出来的部分和推不出来的部分</h3>
+<div class="fig">
+<svg viewBox="0 0 1000 200" width="100%">
+  <text x="10" y="20" font-size="13.5" font-weight="600">P 池（第 1 阶段每 worker 80,239 块）的平均构成</text>
+  <text x="10" y="62" font-size="12.5" font-weight="600">M2 p64（实测）</text>
+  <rect x="150" y="44" width="91" height="30" fill="#4e79a7"/><text x="195" y="64" font-size="11" fill="#fff" text-anchor="middle">占用 11%</text>
+  <rect x="241" y="44" width="739" height="30" fill="#9fd39a"/><text x="610" y="64" font-size="11.5" text-anchor="middle">空闲 89%：前缀缓存住在这里 → 本地命中 87%</text>
+  <text x="10" y="122" font-size="12.5" font-weight="600">M3 p64（估算）</text>
+  <!-- 830 px = 100% ; 8.3 px per % -->
+  <rect x="150" y="104" width="108" height="30" fill="#8250df"/><text x="204" y="124" font-size="10.5" fill="#fff" text-anchor="middle">D 解码 C4A 13%</text>
+  <rect x="258" y="104" width="72" height="30" fill="#b48ef0"/><text x="294" y="124" font-size="10.5" fill="#fff" text-anchor="middle">bundle 9%</text>
+  <rect x="330" y="104" width="98" height="30" fill="#e6a23c"/><text x="379" y="124" font-size="10.5" fill="#fff" text-anchor="middle">加载/待调度 12%</text>
+  <rect x="428" y="104" width="168" height="30" fill="#4e79a7"/><text x="512" y="124" font-size="10.5" fill="#fff" text-anchor="middle">运行中 prefill ≈ 20%</text>
+  <rect x="596" y="104" width="236" height="30" fill="#8c959f"/><text x="714" y="124" font-size="10.5" fill="#fff" text-anchor="middle">未拆分 ≈ 28%</text>
+  <rect x="832" y="104" width="148" height="30" fill="#9fd39a"/><text x="906" y="124" font-size="10.5" text-anchor="middle">空闲 18%</text>
+  <text x="150" y="160" font-size="11.5" fill="#57606a">总占用 82% 是实测值；各段按 Little 定律从已有计数推算：D 段 = 11.16 × 99.5K × 4/256 块；加载/待调度 = 0.154 个/s × 31.5 s × 约 1,950 块；</text>
+  <text x="150" y="176" font-size="11.5" fill="#57606a">运行中 = 1.52 × (1,950 + 8.8K) 块（8.8K 来自 2.3 的反推）。“bundle 9%” = 若 warm 页能腾出整块就可省下的部分。</text>
+</svg>
+<div class="cap">图 7 · M3 p64 的 P 池占用估算。能用现有计数推出来的约 54%，剩下约 28% 没有指标能拆。候选：交接后等 warm ACK 的请求；restore / 导出事务里的合成请求与 pin（restore 超时 60 s）；检查点尾部 pin；在跑请求按 4096 间隔保留的窗口尾部；D 上在跑请求的平均上下文大于输入均值。要坐实需要每秒按持有状态统计一次块数。</div>
+</div>
+
+<h3>3.4 正反馈：为什么 M3 的 P 稳定在“满”的状态</h3>
+<div class="fig">
+<svg viewBox="0 0 1000 400" width="100%">
+  <defs><marker id="ar3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#cf222e"/></marker></defs>
+  <g font-size="12">
+  <rect x="330" y="20" width="340" height="56" rx="10" fill="#ffebe9" stroke="#cf222e" stroke-width="2"/>
+  <text x="500" y="43" text-anchor="middle" font-weight="600">P 池被“握块但不运行”的请求占满</text>
+  <text x="500" y="62" text-anchor="middle" fill="#57606a">占用 82%，峰值 100%</text>
+
+  <rect x="690" y="110" width="290" height="62" rx="10" fill="#fff" stroke="#8c959f" stroke-width="2"/>
+  <text x="835" y="134" text-anchor="middle">前缀缓存只能住在剩余 18% 里</text>
+  <text x="835" y="154" text-anchor="middle" fill="#57606a">被 LRU 迅速冲掉 → 本地命中 1–2%</text>
+
+  <rect x="690" y="230" width="290" height="62" rx="10" fill="#fff" stroke="#8c959f" stroke-width="2"/>
+  <text x="835" y="254" text-anchor="middle">复用改走 store 异步加载</text>
+  <text x="835" y="274" text-anchor="middle" fill="#57606a">先握整段前缀，平均约 31 s 才开始算</text>
+
+  <rect x="330" y="320" width="340" height="62" rx="10" fill="#fff" stroke="#8c959f" stroke-width="2"/>
+  <text x="500" y="344" text-anchor="middle">命中来源从本地变成 store（89% vs M2 本地 87%）</text>
+  <text x="500" y="364" text-anchor="middle" fill="#57606a">实际新算只有 7.7%（M2 5.5%），但每个都要走加载+等调度</text>
+
+  <rect x="20" y="230" width="290" height="62" rx="10" fill="#fff" stroke="#8c959f" stroke-width="2"/>
+  <text x="165" y="254" text-anchor="middle">P 的步更长、门外排得更多</text>
+  <text x="165" y="274" text-anchor="middle" fill="#57606a">每类持有者的 T 都变长</text>
+
+  <rect x="20" y="16" width="290" height="62" rx="10" fill="#fbefff" stroke="#8250df" stroke-width="2"/>
+  <text x="165" y="40" text-anchor="middle">外部输入：D 上每个解码中的请求</text>
+  <text x="165" y="60" text-anchor="middle" fill="#8250df">在 P 握 C4A bundle 块约 83 s</text>
+  </g>
+  <path d="M670,60 C720,70 760,90 800,108" fill="none" stroke="#cf222e" stroke-width="1.8" marker-end="url(#ar3)"/>
+  <path d="M835,172 L835,228" fill="none" stroke="#cf222e" stroke-width="1.8" marker-end="url(#ar3)"/>
+  <path d="M760,292 C730,320 700,340 672,348" fill="none" stroke="#cf222e" stroke-width="1.8" marker-end="url(#ar3)"/>
+  <path d="M330,350 C280,340 240,320 210,294" fill="none" stroke="#cf222e" stroke-width="1.8" marker-end="url(#ar3)"/>
+  <path d="M165,230 C165,150 260,110 330,74" fill="none" stroke="#cf222e" stroke-width="1.8" marker-end="url(#ar3)"/>
+  <path d="M310,47 L328,47" fill="none" stroke="#8250df" stroke-width="1.8" marker-end="url(#ar3)"/>
+</svg>
+<div class="cap">图 8 · M3 的正反馈环。注意：报告里 M3 “P 新计算 25.6% / 28.0%”来自 Prometheus 计数（查询 − 本地命中 − store 命中），而查询数在<b>每次准入尝试</b>时都会累加，store 命中只在分配成功时累加。11:45 诊断重跑按请求逐个拆解（<code>diag3m/decomp_diag.py</code>）的结果是：按计数重构 27.6%，其中 78% 是失败准入造成的灌水，P 实际调度的 prefill token 只占 prompt 的 7.7%，与按请求只记一次的 <code>vllm:prompt_tokens_by_source</code>（7.7%）一致。M2 没有紫色输入：P 占用低，前缀缓存留得住，store 加载少，环转不起来。M1 的 P 池只有 M2 的一半，p128 下一波异步加载就能把池子塞满，于是落进队首死锁（修复树已处理）。</div>
+</div>
+
+<!-- ============================================================ -->
+<h2>4. 调度规则与 KV 占用的对照</h2>
+<table>
+<tr><th class="l">调度规则（代码位置）</th><th class="l">对 P 的 KV 意味着什么</th><th class="l">在三种模式中的表现</th></tr>
+<tr><td class="l">每步预算 8192 token，按分块 prefill</td><td class="l">同时运行的请求很少；一个分块在途时，窗口/状态组临时要约 8.8K 块（池的 11%，M3 推断值）</td><td class="l">P 运行 0.8–2.5；门外排队大多是预算或算力受限，M2 p128 最明显</td></tr>
+<tr><td class="l">准入要求整段放得下（<code>full_sequence_must_fit</code>）</td><td class="l">新请求要“长程块 + 一块的窗口/状态额度”都放得下；占用 80–90% 时只剩约 1 个请求的余量</td><td class="l">M3 门外 17 / 73</td></tr>
+<tr><td class="l">续块只在阶段 A 按需申请，不扣他人预留</td><td class="l">准入后仍可能申请不到 → 抢占</td><td class="l">M3 抢占 11 / 18；M1/M2 为 0</td></tr>
+<tr><td class="l">LIFO 抢占、插回队首（<code>_preempt_request</code>）</td><td class="l">被抢占者的块带哈希回池，紧接着重新查找，可能再命中，也可能已被驱逐</td><td class="l">M3 的池里留给缓存的空间小，再命中概率低</td></tr>
+<tr><td class="l">异步加载先占整段前缀（<code>load_kv_async</code>，<code>n = 0</code>）</td><td class="l">每个 store 命中请求从接纳到开始计算约 31 s 都握着整段前缀，而且不可抢占</td><td class="l">M3 估计占池约 12%；M1 p128 一波 30 个把池子塞满</td></tr>
+<tr><td class="l">只有循环走到时才提升已加载请求（<code>_try_promote_blocked_waiting_request</code>）</td><td class="l">加载完成的块要等调度循环来“认领”，队首阻塞时会无限期握着</td><td class="l">修复前：M1 p128 死锁；修复后：握块的队首让路</td></tr>
+<tr><td class="l">预留只约束新的异步加载（<code>_inflight_prefill_reserved_blocks</code>）</td><td class="l">普通 prefill 和加载完成算尾部的请求会吃掉为别人预留的余量</td><td class="l">死锁的成因之一（见死锁修复文档）</td></tr>
+<tr><td class="l">交接后的块由连接器 delay free</td><td class="l">调度器无法回收；释放时机由 D 决定</td><td class="l">M1/M2：秒级；M3：等到 D 解码结束 + restore</td></tr>
+<tr><td class="l">M3：warm 页 ACK 后释放（<code>_apply_unified_kv_warm_releases</code>），C4A 用 bundle 块</td><td class="l">full 组和窗口组释放了，C4A bundle 块因为 15 层独立选页几乎全部留着</td><td class="l">D 解码期间约占 P 池 22–25%（估算）</td></tr>
+<tr><td class="l">停摆 10 s 兜底驱逐（修复树）</td><td class="l">只在“什么都没跑”时释放一个已加载请求</td><td class="l">正式重跑 0 次触发</td></tr>
+</table>
+
+<h2>5. 结论与可动的杠杆（均未实测）</h2>
+<ul>
+<li><b>P 的 KV 占用主要由“谁在握块、握多久”决定，而不是由同时算多少请求决定。</b>调度器的回收能力只覆盖运行队列，所以占用的高低取决于那些不可回收状态的停留时间：异步加载等待、交接等待、M3 的 D 解码期。</li>
+<li><b>M3 最大的单项是 D 解码期的 C4A 块</b>（估算 22–25%），其中约 9–10 个百分点来自 bundle 粒度。开启 <code>UNIFIED_KV_PRODUCER_C4A_PERMUTE=1</code> 理论上能收回这部分，需要实测确认它和 token buffer、导出路径的兼容性。</li>
+<li><b>异步加载的握块时长里，九成是调度等待而不是读取</b>（31 s 里读取只有 0.3 s）。缩短这一段（例如加载完成后尽快为尾部准入、给已加载请求单独留余量）比加快 store 更有效。</li>
+<li><b>先补一个按持有状态的块普查</b>（每秒统计：运行中、异步加载中、已加载待调度、交接待释放、M3 D 解码期、导出/restore pin、空闲带哈希、干净空闲），把图 7 里约 28% 的“未拆分”坐实，再决定先动哪一项。</li>
+</ul>
+
+<h2>6. 口径与来源</h2>
+<ul>
+<li>代码：<code>/dockerdata/agentx_repro/trees/headrb1_fix</code>，<code>vllm/v1/core/sched/scheduler.py</code>（<code>schedule()</code> 第 531–1230 行，<code>_maybe_evict_stalled_loaded_request</code>、<code>_preempt_request</code>、<code>_free_request</code>、<code>_inflight_prefill_reserved_blocks</code>、<code>_try_promote_blocked_waiting_request</code>、<code>_update_from_kv_xfer_finished</code>、<code>_apply_unified_kv_warm_releases</code>），<code>vllm/v1/core/kv_cache_manager.py</code>（<code>allocate_slots</code>），<code>vllm/v1/core/kv_cache_coordinator.py</code>（<code>can_allocate</code>），<code>vllm/v1/core/kv_cache_utils.py</code>（容量计算），<code>vllm/v1/unified_kv/{bundle_allocator,c4a_permutation,config}.py</code>，Mooncake store 调度器端 <code>get_num_new_matched_tokens</code>。</li>
+<li>配置：<code>/dockerdata/agentx_repro/scripts3m/{common.env,start_3m.sh}</code>。M3 设了 <code>UNIFIED_KV_RESIDENT_PAGE_RATIO=0.4</code>、<code>WARM_POLICY=score_topk</code>、<code>CONSERVE_POOL=1</code>，没设 <code>PRODUCER_C4A_PERMUTE</code>（默认 0）；P 的 <code>VLLM_PREFIX_CACHE_RETENTION_INTERVAL=4096</code>。</li>
+<li>块池形状：M3 正式运行 p64 的 P 第 1 阶段 worker 日志 <code>runs3m/formal_jia_ukv_1031_0627/p64/ukv_store_p64/prefill_b.log</code>（128.166）。</li>
+<li>实测数字：<code>data/m{1,2,3}/summary.json</code>（发送窗口 1 Hz 采样均值）；M3 分段时长取 <code>EXPLAIN_store_keys.html</code> §6（21:41 诊断重跑，修复树，277 个 store 命中请求）。</li>
+<li>估算项（图 5 右、图 7 各段、2.3 的 8.8K 块、2.4 的 22–25%）都按平均值和 Little 定律推出，没有直接测量，误差可能在 ±几个百分点甚至更大。</li>
+</ul>
+
+<script>
+(function(){
+  var svg=document.getElementById('bundle'),ns='http://www.w3.org/2000/svg';
+  function el(n,a,t){var e=document.createElementNS(ns,n);for(var k in a)e.setAttribute(k,a[k]);if(t!=null)e.textContent=t;svg.appendChild(e);return e;}
+  var s=20261031;function rnd(){s|=0;s=s+0x6D2B79F5|0;var t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}
+  var L=15,K=20,cw=19,ch=12,y0=40;
+  function panel(x0,title,warmFn){
+    el('text',{x:x0,y:22,'font-size':13,'font-weight':600},title);
+    for(var l=0;l<L;l++){
+      if(l%2==0)el('text',{x:x0-6,y:y0+l*(ch+2)+10,'font-size':9.5,'text-anchor':'end',fill:'#57606a'},'层'+(l+1));
+    }
+    var colFree=[];for(var k=0;k<K;k++)colFree.push(true);
+    for(var l=0;l<L;l++)for(var k=0;k<K;k++){
+      var w=warmFn(l,k);if(!w)colFree[k]=false;
+      el('rect',{x:x0+k*cw,y:y0+l*(ch+2),width:cw-2,height:ch,fill:w?'#9fd39a':'#f28e8c'});
+    }
+    var yb=y0+L*(ch+2)+6,n=0;
+    for(var k=0;k<K;k++){if(colFree[k])n++;el('rect',{x:x0+k*cw,y:yb,width:cw-2,height:14,fill:colFree[k]?'#1a7f37':'#cf222e'});}
+    el('text',{x:x0,y:yb+32,'font-size':11.5,fill:'#57606a'},'第 k 个 bundle 块是否可回池：'+n+' / '+K);
+  }
+  panel(70,'当前：每层独立选 40% warm 页',function(l,k){return rnd()<0.4;});
+  panel(570,'开启重排：每层冷页在前、warm 页在后',function(l,k){return k>=K-8;});
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,530 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<title>模式 3 的 P 侧控制面瓶颈：现象、原因与优化方向（2026-11-03）</title>
+<style>
+body{font:14px/1.7 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1080px;margin:28px auto;padding:0 22px;color:#1f2328}
+h1{font-size:22px;margin-bottom:4px} h2{font-size:17px;border-bottom:1px solid #d0d7de;padding-bottom:4px;margin-top:34px}
+h3{font-size:15px;margin:22px 0 6px}
+.sub{color:#57606a;font-size:13px} .box{background:#f6f8fa;border-left:4px solid #1a7f37;padding:10px 16px;margin:14px 0}
+.warn{border-left-color:#bf8700} table{border-collapse:collapse;margin:10px 0;font-size:13px;width:100%}
+th,td{border:1px solid #d0d7de;padding:5px 8px;text-align:right;vertical-align:top} th{background:#f6f8fa} td:first-child,th:first-child{text-align:left}
+td.l{text-align:left}
+figure{margin:14px 0 6px} figcaption{font-size:13px;color:#57606a;margin-top:4px}
+svg.fig{width:100%;height:auto;display:block;border:1px solid #eaeef2;border-radius:4px;background:#fff}
+svg.fig text{font-size:12px;fill:#1f2328} svg.fig .ax{font-size:11px;fill:#57606a} svg.fig .in{font-size:11px;fill:#1f2328}
+svg.fig .inw{font-size:11px;fill:#fff}
+.legend{font-size:13px;margin:6px 0} .legend span{display:inline-block;margin-right:16px;white-space:nowrap}
+.legend i{display:inline-block;width:12px;height:12px;margin-right:5px;vertical-align:-1px;border-radius:2px}
+code{background:#f6f8fa;padding:1px 4px;border-radius:3px;font-size:12.5px} li{margin:3px 0}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:16px} @media(max-width:760px){.cols{grid-template-columns:1fr}}
+</style></head><body>
+
+<h1>模式 3 的 P 侧控制面瓶颈：现象、原因与优化方向</h1>
+<p class="sub">2026-11-03 · 数据：丙对 e2（<code>runs3m/q7_permpp_1103/e2_m3_p64</code>，AgentX p64，1800 s 正式窗口，提前安装 + PP2 C4A 置换）·
+对照：b2、e1 与模式 2（a2，同一对机器）· 代码树 <code>trees/headrb1_permpp</code>（<code>.py</code> 汇总哈希 <code>02e8d1c6…</code>）</p>
+
+<div class="box">
+<p><b>一句话：P 的算力和前缀命中都不再是主要问题，瓶颈在控制面——"从 DRAM 取回前缀"以及每一步输出的处理，全部搭在模型步上、在一条引擎主线程上串行完成。</b></p>
+<ul>
+<li>一次加载里真正从 DRAM 读数据平均只要 <b>0.34 s</b>，但从准入到调度器得知加载完成平均 <b>9.28 s</b>，再到真正开始计算又要 <b>8.8 s</b>。</li>
+<li>P 两级流水线都在跑的时间只有 <b>51%</b>，<b>16%</b> 的时间一个计算步都没有；流水线没满的 49% 时间里，有 26.5 个百分点是主线程在处理上一步的输出（<code>update_from_output()</code>）。</li>
+<li><code>update_from_output()</code> 每次约 <b>0.5 s 基础 + 每个交接约 0.45 s</b>；<code>schedule()</code> 在准入加载时单次可达 1–2 s。这两项没做过 CPU profile，原因待查（第 4.3、4.4 节给出假设与验证方法）。</li>
+<li>门外平均排着约 9 个请求，但它们要先把约 10 万 token 的前缀从 DRAM 读回才能算。P 计算时本步 token 预算被正在算的请求占满，调度循环不再准入新请求，它们的加载就不会开始；计算结束后才开始加载，GPU 空等。<b>加载与计算是交替进行的，而不是重叠</b>（第 3.9 节）。</li>
+<li>结果：e2 的 TTFT 为 49.9 s（模式 2 为 11.6 s）；每个请求平均约 17 s 花在加载与放行环节（加载中 9.9 s、加载完未放行 4.6 s、加载完分配块失败 2.4 s），约 15 s 花在准入前的排队上（第 3.4 节）。</li>
+</ul>
+</div>
+
+<h2>1 现状</h2>
+<table>
+<thead><tr><th>指标</th><th>b2（基线）</th><th>e1（+提前安装）</th><th>e2（+PP2 置换）</th><th>模式 2（a2）</th></tr></thead>
+<tbody>
+<tr><td>TTFT 均值 / p90</td><td>101.8 / 163.8 s</td><td>64.1 / 110.4 s</td><td><b>49.9 / 85.7 s</b></td><td>11.6 / 27.3 s</td></tr>
+<tr><td>输出吞吐 / 完成请求</td><td>183.6 tok/s / 402</td><td>200.0 / 462</td><td>209.4 / 490</td><td>336.2 / 785</td></tr>
+<tr><td>P 两级都在跑 / 没有在途计算步</td><td>30% / 8%</td><td>48% / 16%</td><td>51% / 16%</td><td>—</td></tr>
+<tr><td>引擎主线程在同步 <code>apply_peer_fetch_installs_now</code></td><td>750 s</td><td>0</td><td>0</td><td>—</td></tr>
+<tr><td>P 本地命中 / store 命中（按查询计，含重试）</td><td>2.0% / 66.5%</td><td>1.3% / 62.1%</td><td>2.5% / 81.5%</td><td>87% / 8%</td></tr>
+<tr><td>D 平均在跑 / ITL（按 b2 批分布重新加权）</td><td>16.2 / 72.3 ms</td><td>21.3 / 72.0 ms</td><td>24.1 / 72.7 ms</td><td>26.9 / 53.5 ms</td></tr>
+</tbody></table>
+<p class="sub">前缀几乎都能命中（HBM 或 DRAM），所以命中率不是差距所在；差距在命中 DRAM 之后"拿回来、通知到、排上队"的时间，以及主线程处理每一步输出的时间。ITL 在同样批大小下与 b2 相同，上升只来自 D 的批变大。</p>
+
+<h2>2 原理</h2>
+<ul>
+<li><b>闭环负载的瓶颈会体现为排队。</b>每个会话的下一轮要等上一轮完成；P 是瓶颈时，P 每个请求的"服务时间"（计算 + 控制面延迟 + 资源等待）会被放大成门外排队，直接加到 TTFT 上。</li>
+<li><b>拉式通知 + 步节拍。</b>worker 线程里产生的事实（加载完成、块释放、warm ACK 等）不会主动通知调度器：worker 只在执行一个模型步的末尾汇报，调度器只在主线程处理那一步的输出时才看到。每经过一跳，就可能多等一个步周期；P 的一步约 5 s。</li>
+<li><b>单线程事件循环 + 批队列。</b>调度、处理输出、下发都在同一条主线程上串行执行。深度为 2 的批队列先调度下一步、再取最老一步的输出，输出天然晚一轮被处理；主线程处理输出时不能调度新步，这段时间直接变成流水线空位。</li>
+<li>三者叠加：一次 0.3 s 的 IO，要经过 4 次左右"等下一个步 / 等主线程"才能变成可计算的请求。</li>
+</ul>
+
+<h2>3 测量</h2>
+
+<h3>3.1 一次 DRAM 命中，从准入到开始计算</h3>
+<figure>
+<svg class="fig" id="fig-chain" role="img" aria-label="加载链路各环节平均耗时的堆叠条"></svg>
+<figcaption>e2 正式窗口内 436 个从 store 加载的请求，每段取 8 个 worker 中最慢者，前四段相加等于准入 → 调度器得知（9.28 s）。深蓝小段是真正的读取（最慢 worker 的均值）。下表为各段分布。</figcaption>
+</figure>
+<table>
+<thead><tr><th>环节</th><th>在等什么</th><th>均值</th><th>p50</th><th>p90</th></tr></thead>
+<tbody id="tab-chain"></tbody></table>
+
+<h3>3.2 实测片段：P 在等加载时没有计算步</h3>
+<div class="legend" id="lg-window"></div>
+<figure>
+<svg class="fig" id="fig-window" role="img" aria-label="e2 中 64 秒片段：P 的两个计算槽位与四个从 DRAM 加载前缀的请求"></svg>
+<figcaption>上两行是 P 流水线的两个计算槽（一个步从调度到输出算"在途"）。三段空白里没有任何计算步；对应时间里请求的读取只占一小块，其余是控制面等待。调度器一得知加载完成，计算立即恢复。鼠标悬停可看具体时间。</figcaption>
+</figure>
+
+<h3>3.3 放大请求 d：读完 39.77 s，调度器 43.81 s 才知道</h3>
+<div class="legend" id="lg-zoom"></div>
+<figure>
+<svg class="fig" id="fig-zoom" role="img" aria-label="请求 d 的通知路径：引擎主线程、两级 worker 与 P 计算步"></svg>
+<figcaption>时刻与 3.2 节同一坐标。#1913–#1915 是空步（0 token），它们只用来让 worker 汇报加载进度。读完后，worker 要等到执行 #1914 才能汇报；主线程又要先处理不含通知的 #1913 输出、再调度 #1915，才轮到 #1914 的输出。</figcaption>
+</figure>
+
+<h3>3.4 每个请求的 TTFT 去向（e2 均值）</h3>
+<div class="legend" id="lg-ttft"></div>
+<figure>
+<svg class="fig" id="fig-ttft" role="img" aria-label="e2 每请求 TTFT 构成与模式 2 对比"></svg>
+<figcaption>排队状态按调度器每步记录的状态累计；"未归类"是 TTFT 减去各项之和（首个记录步之前等）。模式 2 只有总值。</figcaption>
+</figure>
+
+<h3>3.5 引擎主线程的时间去向</h3>
+<div class="legend" id="lg-engine"></div>
+<figure>
+<svg class="fig" id="fig-engine" role="img" aria-label="引擎主线程时间构成：b2、e1、e2，以及 e2 流水线没满时"></svg>
+<figcaption>占正式窗口的百分比。"等批次结果"在流水线满时是正常的；最后一行只看 e2 流水线没满的 49% 时间：其中 26.5 个百分点在 <code>update_from_output()</code>，7.1 在 <code>schedule()</code>。主线程处理输出时不会有新步被调度。</figcaption>
+</figure>
+
+<div class="cols">
+<div>
+<h3>3.6 <code>update_from_output()</code> 随交接数增长</h3>
+<figure>
+<svg class="fig" id="fig-uo" role="img" aria-label="update_from_output 每次耗时与本次输出中的交接数"></svg>
+<figcaption>e2 正式窗口内 465 个带 token 的步。条为均值，细线为 p50–p90。约 0.5 s 基础 + 每个交接约 0.45 s。</figcaption>
+</figure>
+</div>
+<div>
+<h3>3.7 <code>schedule()</code> 耗时</h3>
+<table>
+<thead><tr><th>步类型</th><th>n</th><th>均值</th><th>p50</th><th>p90</th></tr></thead>
+<tbody>
+<tr><td>带 token 的步</td><td>465</td><td>0.72 s</td><td>0.35 s</td><td>1.90 s</td></tr>
+<tr><td>空步（记录到的）</td><td>625</td><td>0.14 s</td><td>0.00 s</td><td>0.51 s</td></tr>
+<tr><td>空步，排队请求 10–19 个</td><td>27</td><td>0.78 s</td><td>0.56 s</td><td>2.19 s</td></tr>
+</tbody></table>
+<p class="sub">另有约 6 万次空闲循环没有记录（0 token、没有准入尝试、距上次记录不到 0.25 s），说明空步本身很快；慢的是做准入（分配块、查 store）的步。请求 d 的例子中，准入了 4 个加载的那次空步 <code>schedule()</code> 用了 1.57 s。</p>
+</div>
+</div>
+
+<h3>3.8 流水线没满时，排队请求被什么卡住</h3>
+<table>
+<thead><tr><th>排队请求所处状态（按记录步之间的时间累计）</th><th>占正式窗口</th></tr></thead>
+<tbody>
+<tr><td>只有正在加载的请求</td><td>14.2%</td></tr>
+<tr><td>没有排队请求</td><td>8.5%</td></tr>
+<tr><td>已加载的请求分配块失败</td><td>5.0%</td></tr>
+<tr><td>加载已完成、尚未放回可调度队列</td><td>3.9%</td></tr>
+<tr><td>新请求准入时分配块失败</td><td>2.6%</td></tr>
+<tr><td>其他</td><td>1.3%</td></tr>
+</tbody></table>
+<p class="sub">来自 <code>analyze_why.txt</code> [2]。这些分类只覆盖相邻两个记录步之间的时间，合计 35.5%，小于流水线没满的 49%，只能看相对大小。</p>
+
+<h3>3.9 门外排着请求，P 为什么还会空闲：加载与计算交替进行</h3>
+<p>"在排队"不等于"可计算"。一个请求要依次经过：准入（分配整段前缀的显存块、发起加载）→ 从 DRAM 加载（准入到调度器得知平均 9.28 s）→ 放回可调度队列 → 计算。只有走完前几步的请求才是现在就能算的。</p>
+<div class="legend" id="lg-queue"></div>
+<figure>
+<svg class="fig" id="fig-queue" role="img" aria-label="P 门外排队请求的构成：整个窗口与 P 没有计算步时"></svg>
+<figcaption>e2 正式窗口，按记录到的调度步之间的时间加权的平均排队请求数（覆盖 1794 s；"P 没有计算步时"覆盖其中 105 s）。P 有活时，门外平均 4 个新请求还没被调度循环轮到，加载没有开始；P 空闲时，门外几乎全是"正在加载"。</figcaption>
+</figure>
+<ul>
+<li>门外请求数的分布：0 个 3%，1–5 个 30%，6–11 个 34%，12 个及以上 33%。所以 P 空闲不是因为门外没有请求，而是门外的请求都还不能算。</li>
+<li>每个请求平均有 8.72 s 处于"未被轮到：本步预算被运行中的请求占满"（47% 的请求遇到），4.05 s 处于"未被轮到：预算被排在前面的等待请求用完"（3.4 节）。这段时间里它们的加载都没有开始。</li>
+<li>3.2 节的时间线里能直接看到这个节奏。请求 a 在 P 计算期间排了 8.4 s 都没被准入，直到 3.4 s 才准入，读完后 P 从 4.6 s 空到 10.5 s。请求 c 在 10.5 s 到达、17.8 s 才准入，P 在 23.6–26.1 s 又空了一段。请求 d 到达时前一个计算步已基本结束，门外只有它和同批 3 个请求，4 个都在加载（3.3 节）。</li>
+<li>结论：P 在"计算、但后面的加载没开始"和"加载、但手头没有可算的"之间交替。加载完成通知变快（第 5 节第 2 条）能缩短每段空闲，但这个交替节奏要靠让加载在计算期间提前进行来消除（第 5 节第 1 条）。</li>
+</ul>
+
+<h2>4 原因：在代码里是怎么发生的</h2>
+<p class="sub">行号以工作区为准（<code>scheduler.py</code> 在远端树里因包含 stall-evict 修复会偏移约 70 行）。</p>
+
+<h3>4.1 加载完成是"拉"出来的，要搭模型步</h3>
+<ol>
+<li>调度器在 <code>schedule()</code>（<code>vllm/v1/core/sched/scheduler.py:532</code>）的等待循环里准入请求：<code>MooncakeStoreScheduler.get_num_new_matched_tokens</code> 查 store 命中（<code>mooncake/store/scheduler.py:195</code>），<code>allocate_slots</code> 为整段前缀分配块，请求进入 <code>WAITING_FOR_REMOTE_KVS</code>。</li>
+<li>加载任务随<b>这一步</b>的连接器元数据下发；worker 在执行这一步的 <code>start_load_kv</code>（<code>mooncake/store/worker.py:1534</code>）时才把任务交给接收线程（<code>KVCacheStoreRecvingThread</code>，<code>:839</code>，读取在 <code>_handle_request</code> <code>:889</code>）。worker 仍在执行先前的步时，要等它执行到这一步（请求 d：B 机 38.61 s、A 机 39.11 s 才收到）→ 3.1 节第 1 段，3.92 s。</li>
+<li>读完以后 worker 不会主动汇报：<code>get_finished</code>（<code>worker.py:1548</code>）只在每个模型步末尾由 <code>_get_kv_connector_output</code>（<code>vllm/v1/worker/kv_connector_model_runner_mixin.py:78</code>，调用在 <code>:103</code>）调用一次 → 第 3 段，2.20 s。</li>
+<li>汇报随步输出回到 EngineCore；<code>KVOutputAggregator</code>（<code>vllm/distributed/kv_transfer/kv_connector/utils.py:50</code>）要等 8 个 worker 都报了才算完成；主线程在 <code>update_from_output</code>（<code>scheduler.py:2289</code>）→ <code>_update_from_kv_xfer_finished</code>（<code>:3552</code>）里才得知 → 第 4 段，1.86 s。</li>
+<li>得知以后请求仍处于 <code>WAITING_FOR_REMOTE_KVS</code>，要等下一次 <code>schedule()</code> 的等待循环访问到它（<code>scheduler.py:830</code>）才经 <code>_update_waiting_for_remote_kv</code>（<code>:3485</code>）转回可调度；循环因预算或分配失败提前结束时就访问不到 → 第 5 段，均值 5.51 s、p90 17.8 s。之后还要等预算和块 → 第 6 段，3.33 s。</li>
+</ol>
+
+<h3>4.2 一条主线程串行处理一切</h3>
+<ul>
+<li><code>EngineCore.step_with_batch_queue</code>（<code>vllm/v1/engine/core.py:665</code>）：能调度就先调度新的一步（批队列深度 2），队列满或无可调度时才阻塞取最老一步的输出，然后 <code>update_from_output</code>。输出因此总是晚一轮处理，3.3 节中 #1914 的通知就被排在 #1913 的输出和 #1915 的调度之后。</li>
+<li>主线程在 <code>update_from_output()</code> 里时，不会有新步被调度：e2 中 <code>update_from_output()</code> 的 515 s 全部落在流水线没满的时段（3.5 节）。</li>
+</ul>
+
+<h3>4.3 <code>update_from_output()</code> 为什么慢（待 profile）</h3>
+<ul>
+<li>实测：带 token 的步，无交接时均值 0.54 s，每多一个交接约 +0.45 s（3.6 节）。P 上同时运行的请求只有 1–3 个，0.5 s 的基础开销与运行请求数无关。</li>
+<li>每个交接在主线程上做的事（候选）：构造 handoff（30 层 warm 页定稿）、<code>request_finished</code>、交接导出钉页（约 2000 块）、C4A 置换的调度器镜像（每请求移动约 1.7 万个槽位，并迁移对应的前缀缓存 key）、提前安装比对。</li>
+<li>每步都做的事（候选）：worker 元数据合并（warm 候选 top-k、warm release、写回换出块的 key 驱逐 <code>swapped_blocks</code>）、archive/restore 事件。</li>
+<li>验证方法：EngineCore 自带 CPU profiler，设 <code>VLLM_ENGINE_CORE_PROFILE_DIR=&lt;dir&gt;</code>，可选 <code>VLLM_ENGINE_CORE_PROFILE_WARMUP</code>（默认 400 个执行步）、<code>VLLM_ENGINE_CORE_PROFILE_STEPS</code>（默认 8），导出带 Python 栈的 chrome trace（<code>core.py:108–125</code>）。</li>
+</ul>
+
+<h3>4.4 <code>schedule()</code> 为什么慢（假设，未验证）</h3>
+<ul>
+<li>store 命中查询是同步的：<code>get_num_new_matched_tokens</code> 调 <code>LookupKeyClient.lookup(..., non_block=self.lookup_async)</code>（<code>mooncake/store/scheduler.py:152, 210</code>），<code>lookup_async</code> 默认 False，本部署未设置。查询是一次 ZMQ REQ，发往 <b>worker rank 0 进程里</b>的 <code>LookupKeyServer</code> 线程（<code>worker.py:1841, 1920</code>）。该进程同时在跑 eager 模式的模型步，查询线程可能要等 GIL，<code>schedule()</code> 在此期间阻塞。</li>
+<li>每次查询完 future 即删除（<code>worker.py:1976</code>），准入失败后下一步重试会再查一次。e2 正式窗口里会触发查询的准入尝试（新请求与发起加载）共 568 次，其中失败 73 次（[6]）；已加载请求的重试不再查询。</li>
+<li>验证方法：同上的 CPU profile；或单独打开 <code>lookup_async</code>（Mooncake 连接器 <code>kv_connector_extra_config</code>）对比 <code>schedule()</code> 耗时。</li>
+</ul>
+
+<h3>4.5 准入受本步 token 预算约束，加载因此不能提前</h3>
+<ul>
+<li><code>schedule()</code> 先在运行队列循环（<code>scheduler.py:589</code>）里给正在 prefill 的请求分配本步的 token 预算（8192）；等待队列循环（<code>:803</code>）只在 <code>token_budget &gt; 0</code> 时才执行，本步发生过抢占时整轮跳过（<code>:800</code>）。</li>
+<li>发起 store 加载就发生在等待队列循环里：准入时 <code>get_num_new_matched_tokens</code> 判定需要异步加载，<code>allocate_slots</code> 为整段前缀分配块，请求转入 <code>WAITING_FOR_REMOTE_KVS</code>，加载任务随这一步的元数据下发。</li>
+<li>因此 P 每步都算满 8192 token 时，门外的新请求根本不会被看到，它们的加载也不会开始。预算让出来以后才集中准入、集中加载，这时运行中的 prefill 往往已经算完，就出现 3.9 节的交替。</li>
+<li>提前加载要占显存：每个加载先占整段前缀约 2000 块（每 worker 块池 80,463 块），e2 中 P 块池平均已用 76%，分配失败本身已占 7.6% 的时间（3.8 节）。所以提前的数量必须有上限。</li>
+</ul>
+
+<div class="box warn">
+<p><b>测量口径的注意事项。</b>b2、s1、e1、e2 都带 <code>diag_why</code>、普查与 SM 扣减 hook。<code>diag_why</code> 的 <code>schedule()</code> 包装会遍历所有排队请求并每步写一行 JSON，普查每 10 s 一次（单次约 28 ms），二者对主线程的开销没有单独测量：相对比较是公平的，绝对耗时可能偏高。profile 时建议同时跑一次不带 hook 的对照。</p>
+</div>
+
+<h2>5 优化方向（建议顺序）</h2>
+<table>
+<thead><tr><th>#</th><th>做法</th><th>针对</th><th>预期</th><th>怎么验证</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="l">加载提前进行：准入与发起加载不再受本步计算 token 预算约束，P 计算期间就为排在前面的请求开始从 DRAM 加载；按显存块数设一个在途加载的上限，并与现有的准入预留、分配失败处理协调。</td><td class="l">3.9 节的交替节奏；每请求"未被轮到"8.72 + 4.05 s</td><td class="l">加载与计算重叠，P 没有计算步的时间（16%）与准入前排队明显减少</td><td class="l">同 e2 配置；[1] 流水线深度、[4] 排队状态、3.9 节式的队列构成</td></tr>
+<tr><td>2</td><td class="l">加载完成改为推送：接收线程读完后立即把完成事件放进一个跨进程通道，EngineCore 每轮循环轻量地收取、按 8 个 worker 汇总后直接置为可调度，不再等模型步输出与 <code>KVOutputAggregator</code>。加载任务的下发同样不等下一个模型步。</td><td class="l">3.1 第 1、3、4 段（3.92 + 2.20 + 1.86 s）</td><td class="l">准入 → 得知从 9.3 s 降到 1–2 s 量级；"只有正在加载"的空闲（14.2%）大幅减少</td><td class="l">同 e2 配置 AgentX p64；<code>analyze_why.py</code> [3][7]、3.2 节式时间线</td></tr>
+<tr><td>3</td><td class="l">加载完成即放行：在得知完成时就把请求转回可调度并放到队首，不依赖等待循环访问到它。</td><td class="l">第 5 段（均值 5.5 s，p90 17.8 s）</td><td class="l">去掉长尾</td><td class="l">[3] 的 learned → promoted</td></tr>
+<tr><td>4</td><td class="l">先 profile，再缩短 <code>update_from_output()</code>：拆开 0.5 s 基础与每交接 0.45 s，把交接相关的重活移出主线程或批量化。</td><td class="l">流水线没满时的 26.5 个百分点</td><td class="l">P 两级都在跑的比例上升</td><td class="l"><code>analyze_engine.py</code>、3.6 节</td></tr>
+<tr><td>5</td><td class="l">验证 4.4 的假设；成立则改为异步查询或把查询服务移出 worker 进程。</td><td class="l"><code>schedule()</code> 的秒级尖峰</td><td class="l">准入不再阻塞主线程</td><td class="l">CPU profile；3.7 节表</td></tr>
+<tr><td>6</td><td class="l">HBM 压力：置换开启后提高 <code>UNIFIED_KV_RESIDENT_PAGE_RATIO</code>（先试 0.5）。D 的 KV 均值 0.60、峰值 0.88，余量有限。</td><td class="l">分配失败（3.8 节 7.6%）、准入前排队</td><td class="l">次要</td><td class="l">普查 <code>census_mean.py</code></td></tr>
+</tbody></table>
+
+<h2>6 新 session 的起点</h2>
+<table>
+<thead><tr><th>内容</th><th>位置</th></tr></thead>
+<tbody>
+<tr><td>代码现状</td><td class="l">工作区未提交：提前安装（<code>vllm/v1/unified_kv/early_install.py</code> 等）、PP2 置换（<code>c4a_permutation.py</code>、<code>nixl/base_worker.py</code>、<code>nixl/base_scheduler.py</code>、<code>peer_fetch_negotiation.py</code>、<code>mooncake/store/worker.py</code>、<code>config.py</code>）。工作区里还有他人并行的改动（<code>pull_worker.py</code> 的 warm READ 分片、<code>host_slack.py</code> 等），使 3 个 <code>test_archive_scheduler.py::test_real_workers_*</code> 失败，与本线无关。</td></tr>
+<tr><td>树</td><td class="l">六台机器 <code>trees/headrb1_permpp</code>（<code>02e8d1c6255bc72ff1204834fd90a595</code>），基于 <code>headrb1_earlyinstall</code>（<code>0896f0cc…</code>）与 <code>headrb1_leakfix</code>（<code>64312588…</code>），三者都在。</td></tr>
+<tr><td>e2 配置</td><td class="l">丙对 <code>runs3m/q7_permpp_1103/queue.sh</code>：同 q5 b2 的 diag 与 SM 扣减，加 <code>UNIFIED_KV_EARLY_PEER_FETCH_INSTALL=1 UNIFIED_KV_PRODUCER_C4A_PERMUTE=1</code>，<code>UKV_TREE_NAME=headrb1_permpp</code>，store 端口 29851/29852。</td></tr>
+<tr><td>运行目录</td><td class="l">丙对 <code>/dockerdata/ukv3m/agentx_repro/runs3m/</code>：<code>q5_why_1102/b2_m3_p64</code>、<code>q6_early_1103/{s1_shadow_p64,e1_m3_p64}</code>、<code>q7_permpp_1103/e2_m3_p64</code>、<code>q1_prefix_1102/a2_m2_p64</code>（模式 2）。各目录下有 <code>analyze_why.txt</code>、<code>analyze_engine.txt</code>、<code>analyze_early.txt</code>、<code>diag/</code>、<code>diag_b/</code>。</td></tr>
+<tr><td>分析脚本</td><td class="l">丙对 <code>diag_why/</code>：<code>analyze_why.py CASE DIAG_A DIAG_B</code>（排队状态、加载各段）、<code>analyze_engine.py CASE DIAG_A</code>（主线程时间）、<code>analyze_early.py CASE DIAG_A</code>（计数、日志健康、交接 → 响应发出）、<code>itl_vs_batch.py label=CASE ...</code>、<code>census_mean.py label=RUN ...</code>。B 机的 <code>diag</code> 先拷到 <code>RUN/diag_b</code>。</td></tr>
+<tr><td>相关文档</td><td class="l">同目录 <code>PLAN_early_peer_fetch_install_20261103.md</code>（第 9、10 节）、<code>PLAN_c4a_permute_pp2_20261103.md</code>（第 8 节）、<code>HANDOFF_m3_unified_kv_20261102.md</code>。</td></tr>
+<tr><td>已知小问题</td><td class="l">e2 有 1 个请求 500：代理到 P 的连接层 <code>httpx.ReadError</code>，P 未收到该请求；丙对 <code>analyze.py</code>（<code>quick.sh</code>）会因该记录缺字段而报错，需跳过无 <code>input_sequence_length</code> 的记录。</td></tr>
+</tbody></table>
+
+<script>
+(() => {
+const NS = 'http://www.w3.org/2000/svg';
+const C = {
+  compute: '#f28e2b', computeLight: '#fbd0a6', wait: '#a9c9e8', read: '#1f5f99', ready: '#b07aa1',
+  queued: '#cfd3d7', admit: '#8c96a0', dside: '#59a14f', other: '#e6e8eb',
+  sched: '#76b7b2', update: '#e15759', blocked: '#d9dde2', apply: '#9c755f', misc: '#bab0ac'
+};
+const fmt = (v, d = 2) => Number(v).toFixed(d);
+function el(tag, attrs, parent, text) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function tip(e, s) { el('title', {}, e, s); }
+function legend(id, items) {
+  const box = document.getElementById(id);
+  items.forEach(([color, name]) => {
+    const s = document.createElement('span');
+    const i = document.createElement('i');
+    i.style.background = color;
+    s.appendChild(i);
+    s.appendChild(document.createTextNode(name));
+    box.appendChild(s);
+  });
+}
+function fitLabel(svg, text, x0, x1, y, cls) {
+  const t = el('text', { x: (x0 + x1) / 2, y, 'text-anchor': 'middle', 'dominant-baseline': 'middle', class: cls }, svg, text);
+  if (t.getComputedTextLength() > x1 - x0 - 6) t.remove();
+  return t;
+}
+
+function timeline(svg, o) {
+  const W = 1000, labelW = o.labelW || 120, right = 16, top = o.top || 12, laneH = 26, gap = 10;
+  const plotW = W - labelW - right;
+  const H = top + o.lanes.length * (laneH + gap) + 44;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const x = (t) => labelW + (Math.max(o.t0, Math.min(o.t1, t)) - o.t0) / (o.t1 - o.t0) * plotW;
+  const y = (i) => top + i * (laneH + gap);
+  const bottom = y(o.lanes.length) - gap + 6;
+  for (let k = 0; k <= o.ticks; k++) {
+    const t = o.t0 + (o.t1 - o.t0) * k / o.ticks;
+    el('line', { x1: x(t), x2: x(t), y1: top - 4, y2: bottom, stroke: '#eaeef2' }, svg);
+    el('text', { x: x(t), y: bottom + 16, 'text-anchor': 'middle', class: 'ax' }, svg, fmt(t, o.tickDigits || 0));
+  }
+  el('text', { x: labelW + plotW / 2, y: bottom + 34, 'text-anchor': 'middle', class: 'ax' }, svg, '时间（s，片段内坐标）');
+  o.lanes.forEach((name, i) => {
+    el('text', { x: labelW - 8, y: y(i) + laneH / 2, 'text-anchor': 'end', 'dominant-baseline': 'middle' }, svg, name);
+  });
+  (o.bands || []).forEach((b) => {
+    const r = el('rect', { x: x(b.a), y: y(b.lanes[0]), width: x(b.b) - x(b.a), height: y(b.lanes[1]) + laneH - y(b.lanes[0]), fill: '#fff', stroke: '#e15759', 'stroke-dasharray': '4 3' }, svg);
+    tip(r, b.tip);
+    fitLabel(svg, b.label, x(b.a), x(b.b), (y(b.lanes[0]) + y(b.lanes[1]) + laneH) / 2, 'in');
+  });
+  o.items.forEach((it) => {
+    if (it.b <= o.t0 || it.a >= o.t1) return;
+    const inset = it.inset || 0;
+    const r = el('rect', { x: x(it.a), y: y(it.lane) + inset, width: Math.max(1.5, x(it.b) - x(it.a)), height: laneH - 2 * inset, fill: it.color, rx: 2 }, svg);
+    tip(r, it.tip);
+    if (it.label) fitLabel(svg, it.label, x(it.a), x(it.b), y(it.lane) + laneH / 2, it.white ? 'inw' : 'in');
+  });
+  (o.points || []).forEach((p) => {
+    const cx = x(p.t), cy = y(p.lane) + laneH / 2;
+    const c = el('path', { d: `M${cx},${cy - 7} L${cx + 6},${cy} L${cx},${cy + 7} L${cx - 6},${cy} Z`, fill: p.color, stroke: '#1f2328', 'stroke-width': 0.8 }, svg);
+    tip(c, p.tip);
+  });
+  (o.marks || []).forEach((m) => {
+    el('line', { x1: x(m.t), x2: x(m.t), y1: top - 30 + (m.dy || 0), y2: bottom, stroke: '#1f2328', 'stroke-dasharray': '3 3' }, svg);
+    const t = el('text', { x: x(m.t) + 4, y: top - 30 + (m.dy || 0), class: 'ax', 'dominant-baseline': 'hanging' }, svg, m.label);
+    if (x(m.t) + 4 + t.getComputedTextLength() > W - 4) {
+      t.setAttribute('x', x(m.t) - 4);
+      t.setAttribute('text-anchor', 'end');
+    }
+  });
+}
+
+function stack(svg, rows, o) {
+  const W = 1000, labelW = o.labelW || 150, right = 70, top = 10, barH = 30, gap = o.gap || 18;
+  const plotW = W - labelW - right;
+  const H = top + rows.length * (barH + gap) + 30;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const x = (v) => labelW + v / o.max * plotW;
+  const ticks = o.ticks || 5;
+  const bottom = top + rows.length * (barH + gap) - gap + 6;
+  for (let k = 0; k <= ticks; k++) {
+    const v = o.max * k / ticks;
+    el('line', { x1: x(v), x2: x(v), y1: top - 4, y2: bottom, stroke: '#eaeef2' }, svg);
+    el('text', { x: x(v), y: bottom + 16, 'text-anchor': 'middle', class: 'ax' }, svg, `${fmt(v, 0)}${o.unit}`);
+  }
+  rows.forEach((row, i) => {
+    const yy = top + i * (barH + gap);
+    el('text', { x: labelW - 8, y: yy + barH / 2, 'text-anchor': 'end', 'dominant-baseline': 'middle' }, svg, row.name);
+    let acc = 0;
+    row.parts.forEach((p) => {
+      if (p.v <= 0) return;
+      const r = el('rect', { x: x(acc), y: yy, width: Math.max(1, x(acc + p.v) - x(acc)), height: barH, fill: p.color, stroke: '#fff', 'stroke-width': 1 }, svg);
+      tip(r, `${p.name}：${fmt(p.v, o.digits ?? 2)}${o.unit}`);
+      fitLabel(svg, `${fmt(p.v, o.digits ?? 1)}`, x(acc), x(acc + p.v), yy + barH / 2, p.white ? 'inw' : 'in');
+      (p.inner || []).forEach((q) => {
+        const ir = el('rect', { x: x(acc + (q.at || 0)), y: yy + 6, width: Math.max(2, x(q.v) - x(0)), height: barH - 12, fill: q.color }, svg);
+        tip(ir, `${q.name}：${fmt(q.v)}${o.unit}`);
+      });
+      acc += p.v;
+    });
+    el('text', { x: x(acc) + 6, y: yy + barH / 2, 'dominant-baseline': 'middle', class: 'ax' }, svg, row.total || `${fmt(acc, o.digits ?? 1)}${o.unit}`);
+  });
+}
+
+const chain = [
+  { name: '准入 → 最后一个 worker 收到加载任务', why: '任务随下一步元数据下发；worker 正在算前一步时要排在后面', m: 3.92, p50: 3.38, p90: 6.60, color: C.wait },
+  { name: 'worker 接收线程排队 + 读取', why: '其中真正读取 0.34 s（最慢 worker 均值）', m: 1.30, p50: 0.88, p90: 3.05, color: C.wait, inner: [{ name: 'DRAM 读取（最慢 worker 均值）', v: 0.34, color: C.read }] },
+  { name: '读完 → 最后一个 worker 上报', why: '只在下一个模型步末尾的 get_finished 汇报', m: 2.20, p50: 2.03, p90: 4.22, color: C.wait },
+  { name: '上报 → 调度器得知', why: '等 8 个 worker 汇总，再等主线程处理那一步输出', m: 1.86, p50: 2.09, p90: 3.60, color: C.wait },
+  { name: '得知 → 放回可调度队列', why: '等下一次 schedule() 的等待循环访问到它', m: 5.51, p50: 0.86, p90: 17.84, color: C.ready },
+  { name: '放回 → 首次被调度计算', why: '等 token 预算与块', m: 3.33, p50: 0.00, p90: 11.61, color: C.admit }
+];
+const tbody = document.getElementById('tab-chain');
+chain.forEach((c) => {
+  const tr = document.createElement('tr');
+  [c.name, c.why, `${fmt(c.m)} s`, `${fmt(c.p50)} s`, `${fmt(c.p90)} s`].forEach((v, k) => {
+    const td = document.createElement('td');
+    td.textContent = v;
+    if (k < 2) td.className = 'l';
+    tr.appendChild(td);
+  });
+  tbody.appendChild(tr);
+});
+{
+  const svg = document.getElementById('fig-chain');
+  const W = 1000, labelW = 20, right = 20, barY = 40, barH = 34;
+  const total = chain.reduce((s, c) => s + c.m, 0);
+  const plotW = W - labelW - right;
+  const x = (v) => labelW + v / total * plotW;
+  svg.setAttribute('viewBox', `0 0 ${W} 170`);
+  let acc = 0;
+  chain.forEach((c, k) => {
+    const r = el('rect', { x: x(acc), y: barY, width: x(acc + c.m) - x(acc), height: barH, fill: c.color, stroke: '#fff', 'stroke-width': 1.5 }, svg);
+    tip(r, `${c.name}：均值 ${fmt(c.m)} s（${c.why}）`);
+    fitLabel(svg, `${k + 1}  ${fmt(c.m)} s`, x(acc), x(acc + c.m), barY + barH / 2, 'in');
+    (c.inner || []).forEach((q) => {
+      const ir = el('rect', { x: x(acc + c.m - q.v), y: barY + 7, width: x(q.v) - x(0), height: barH - 14, fill: q.color }, svg);
+      tip(ir, `${q.name}：${fmt(q.v)} s`);
+    });
+    acc += c.m;
+  });
+  const learned = chain.slice(0, 4).reduce((s, c) => s + c.m, 0);
+  [[0, learned, `准入 → 调度器得知 ${fmt(learned)} s`], [learned, total, `得知 → 开始计算 ${fmt(total - learned)} s`]].forEach(([a, b, t]) => {
+    el('path', { d: `M${x(a) + 2},${barY + barH + 14} V${barY + barH + 20} H${x(b) - 2} V${barY + barH + 14}`, fill: 'none', stroke: '#57606a' }, svg);
+    el('text', { x: (x(a) + x(b)) / 2, y: barY + barH + 36, 'text-anchor': 'middle' }, svg, t);
+  });
+  el('text', { x: labelW, y: 22 }, svg, `从准入到首次被调度计算，合计均值 ${fmt(total)} s；其中真正的 DRAM 读取 0.34 s`);
+  el('text', { x: x(chain[0].m + chain[1].m - 0.34 / 2), y: barY + barH + 56, 'text-anchor': 'middle', class: 'ax' }, svg, '↑ 深蓝：DRAM 读取');
+}
+
+legend('lg-window', [[C.compute, 'P 计算步'], [C.queued, '排队未准入'], [C.wait, '控制面等待'], [C.read, 'DRAM 读取（8 个 worker 最早开始→最晚结束）'], [C.ready, '加载完等调度'], [C.computeLight, '计算到交接']]);
+{
+  const origin = 28;
+  const rel = (t) => t - origin;
+  const steps = [[22.97, 28.26, 8192], [23.97, 32.6, 792], [38.53, 43.9, 8192], [39.17, 47.63, 8192], [44.77, 51.55, 5818], [54.05, 58.06, 1170], [56.35, 62.73, 8192], [58.74, 67.38, 7856], [71.81, 78.14, 8192], [73.15, 81.74, 8192], [79.15, 86.52, 8192], [82.29, 91.14, 7860]];
+  const reqs = [
+    { name: '请求 a', ext: 131072, arrive: 22.97, admit: 31.38, rs: 34.0, re: 35.91, rep: 38.11, learned: 38.44, first: 38.53, fin: 48.5 },
+    { name: '请求 b', ext: 116992, arrive: 33.6, admit: 34.17, rs: 34.97, re: 36.62, rep: 38.11, learned: 38.44, first: 44.77, fin: 53.21 },
+    { name: '请求 c', ext: 131584, arrive: 38.53, admit: 45.81, rs: 47.78, re: 50.09, rep: 50.77, learned: 54.05, first: 54.05, fin: 58.53 },
+    { name: '请求 d', ext: 208896, arrive: 64.99, admit: 65.87, rs: 66.61, re: 67.77, rep: 69.99, learned: 71.81, first: 71.81, fin: 87.72 }
+  ];
+  const lanes = ['P 计算槽 1', 'P 计算槽 2', ...reqs.map((r) => `${r.name}（${Math.round(r.ext / 1000)}K）`)];
+  const items = [];
+  const slotEnd = [-Infinity, -Infinity];
+  steps.forEach(([a, b, n]) => {
+    const slot = slotEnd[0] <= a ? 0 : 1;
+    slotEnd[slot] = b;
+    items.push({ lane: slot, a: rel(a), b: rel(b), color: C.compute, tip: `P 计算步 ${n} token：${fmt(rel(a), 1)}–${fmt(rel(b), 1)} s` });
+  });
+  const iv = (r, a, b) => `${fmt(rel(a), 1)}–${fmt(rel(b), 1)} s（${fmt(b - a, 1)} s）`;
+  reqs.forEach((r, k) => {
+    const lane = k + 2;
+    items.push({ lane, a: rel(r.arrive), b: rel(r.admit), color: C.queued, tip: `排队未准入 ${iv(r, r.arrive, r.admit)}` });
+    items.push({ lane, a: rel(r.admit), b: rel(r.rs), color: C.wait, tip: `准入 → worker 开始读 ${iv(r, r.admit, r.rs)}` });
+    items.push({ lane, a: rel(r.rs), b: rel(r.re), color: C.read, tip: `DRAM 读取 ${r.ext} token ${iv(r, r.rs, r.re)}` });
+    items.push({ lane, a: rel(r.re), b: rel(r.learned), color: C.wait, tip: `读完 → 调度器得知 ${iv(r, r.re, r.learned)}，其中读完 → 上报 ${fmt(r.rep - r.re, 1)} s` });
+    if (r.first - r.learned >= 0.2) items.push({ lane, a: rel(r.learned), b: rel(r.first), color: C.ready, tip: `加载完等调度 ${iv(r, r.learned, r.first)}` });
+    items.push({ lane, a: rel(r.first), b: rel(r.fin), color: C.computeLight, tip: `计算到交接 ${iv(r, r.first, r.fin)}` });
+  });
+  const merged = [];
+  steps.map(([a, b]) => [Math.max(0, rel(a)), Math.min(64, rel(b))]).sort((p, q) => p[0] - q[0]).forEach(([a, b]) => {
+    const last = merged[merged.length - 1];
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b); else merged.push([a, b]);
+  });
+  const bands = [];
+  merged.forEach((m, i) => {
+    const n = merged[i + 1];
+    if (n && n[0] - m[1] >= 1) bands.push({ a: m[1], b: n[0], lanes: [0, 1], label: `无计算 ${fmt(n[0] - m[1], 1)} s`, tip: `P 没有在途计算步：${fmt(m[1], 1)}–${fmt(n[0], 1)} s` });
+  });
+  timeline(document.getElementById('fig-window'), { t0: 0, t1: 64, lanes, items, bands, ticks: 8, labelW: 130 });
+}
+
+legend('lg-zoom', [[C.sched, '主线程 schedule()'], [C.update, '主线程 update_from_output()'], [C.blocked, '主线程等批次结果'], [C.compute, 'P 计算步'], [C.wait, 'worker 收到任务并读取'], ['#ffd34d', '◆ worker 上报读完']]);
+{
+  const eng = [
+    [36.99, 38.56, C.sched, 'schedule #1913（空步，准入 d 等 4 个加载）', '#1913'],
+    [38.56, 39.38, C.blocked, '等 #1912 的输出', ''],
+    [39.38, 40.66, C.update, 'update_from_output #1912（最后一个计算步）', '#1912'],
+    [40.68, 41.36, C.sched, 'schedule #1914（空步）', '#1914'],
+    [41.41, 42.01, C.update, 'update_from_output #1913（还没有完成通知）', '#1913'],
+    [42.01, 43.21, C.sched, 'schedule #1915（空步）', '#1915'],
+    [43.21, 43.47, C.blocked, '等 #1914 的输出', ''],
+    [43.47, 43.81, C.update, 'update_from_output #1914（得知 4 个加载完成）', '#1914'],
+    [43.81, 44.30, C.sched, 'schedule #1916（8192 token）', '#1916']
+  ];
+  const items = eng.map(([a, b, color, t, label]) => ({ lane: 0, a, b, color, tip: `${t}：${fmt(a)}–${fmt(b)} s`, label, white: color === C.update }));
+  items.push({ lane: 1, a: 30.74, b: 39.38, color: C.compute, tip: 'P 计算步 #1912（7856 token），输出 39.38 s', label: '#1912' });
+  items.push({ lane: 1, a: 43.81, b: 44.5, color: C.compute, tip: 'P 计算步 #1916（8192 token）从 43.81 s 开始', label: '' });
+  items.push({ lane: 2, a: 39.11, b: 39.77, color: C.wait, tip: 'A 机（第 0 级）4 个 worker：39.11 收到任务，39.71–39.77 读完' });
+  items.push({ lane: 3, a: 38.61, b: 39.21, color: C.wait, tip: 'B 机（第 1 级）4 个 worker：38.61 收到任务，39.18–39.21 读完' });
+  const points = [
+    { lane: 2, t: 41.5, color: '#ffd34d', tip: 'A 机 worker 执行 #1914 时上报读完：41.49–41.51 s' },
+    { lane: 3, t: 41.99, color: '#ffd34d', tip: 'B 机 worker 执行 #1914 时上报读完：41.99 s' }
+  ];
+  const marks = [
+    { t: 37.87, label: '准入 d 37.87' },
+    { t: 39.77, label: '全部读完 39.77', dy: 14 },
+    { t: 43.81, label: '调度器得知 43.81', dy: 0 }
+  ];
+  timeline(document.getElementById('fig-zoom'), {
+    t0: 36.5, t1: 44.5, lanes: ['引擎主线程', 'P 计算步', 'A 机 worker（第 0 级）', 'B 机 worker（第 1 级）'],
+    items, points, marks, ticks: 8, tickDigits: 1, labelW: 170, top: 34
+  });
+}
+
+legend('lg-ttft', [[C.wait, '加载中（准入→得知）'], [C.ready, '加载完未放行'], ['#d4a6c8', '加载完分配块失败'], [C.queued, '未准入：被运行中的请求占满预算'], ['#b8bec5', '未准入：预算被前面的等待请求用完'], [C.admit, '未准入：分配失败'], [C.compute, 'P 计算（首个分块→交接）'], [C.dside, 'D 侧（交接→首 token）'], [C.other, '其他 / 未归类']]);
+{
+  const parts = [
+    { name: '加载中（准入→调度器得知）', v: 9.86, color: C.wait },
+    { name: '加载完、未放回可调度队列', v: 4.57, color: C.ready, white: true },
+    { name: '加载完、分配块失败', v: 2.36, color: '#d4a6c8' },
+    { name: '未准入：运行中的请求占满 token 预算', v: 8.72, color: C.queued },
+    { name: '未准入：预算被前面的等待请求用完', v: 4.05, color: '#b8bec5' },
+    { name: '未准入：分配失败（含准入循环中断）', v: 2.28, color: C.admit, white: true },
+    { name: '其他排队状态', v: 0.89, color: C.other },
+    { name: 'P 计算（首个分块→交接）', v: 9.62, color: C.compute },
+    { name: 'D 侧（交接→首 token）', v: 5.87, color: C.dside, white: true },
+    { name: '未归类', v: 49.95 - 9.86 - 4.57 - 2.36 - 8.72 - 4.05 - 2.28 - 0.89 - 9.62 - 5.87, color: C.other }
+  ];
+  stack(document.getElementById('fig-ttft'), [
+    { name: 'e2 每请求 TTFT', parts, total: '49.9 s' },
+    { name: '模式 2（a2）', parts: [{ name: '模式 2 TTFT 均值', v: 11.6, color: '#59a14f', white: true }], total: '11.6 s' }
+  ], { max: 50, unit: ' s', ticks: 5, labelW: 140, digits: 1 });
+}
+
+legend('lg-engine', [[C.apply, '同步 apply_peer_fetch_installs_now'], [C.update, 'update_from_output()'], [C.sched, 'schedule()'], [C.blocked, '等批次结果'], [C.misc, '其他（循环外、flush、导出提交）']]);
+{
+  const row = (name, apply, update, sched, blocked, misc) => ({
+    name,
+    parts: [
+      { name: '同步 apply_peer_fetch_installs_now', v: apply, color: C.apply, white: true },
+      { name: 'update_from_output()', v: update, color: C.update, white: true },
+      { name: 'schedule()', v: sched, color: C.sched },
+      { name: '等批次结果', v: blocked, color: C.blocked },
+      { name: '其他', v: misc, color: C.misc }
+    ],
+    total: `${fmt(apply + update + sched + blocked + misc, 1)}%`
+  });
+  stack(document.getElementById('fig-engine'), [
+    row('b2', 38.6, 22.2, 17.8, 20.0, 1.4),
+    row('e1', 0, 26.5, 22.9, 47.7, 2.9),
+    row('e2', 0, 26.5, 21.7, 48.2, 3.6),
+    row('e2 流水线没满时', 0, 26.5, 7.1, 11.8, 3.6)
+  ], { max: 100, unit: '%', ticks: 5, labelW: 150, digits: 1 });
+}
+
+{
+  const svg = document.getElementById('fig-uo');
+  const rows = [['0 个交接', 214, 0.54, 0.51, 0.80], ['1 个', 124, 0.97, 0.95, 1.44], ['2 个', 58, 1.39, 1.43, 1.93], ['3 个及以上', 69, 2.18, 2.17, 2.97]];
+  const W = 480, labelW = 90, right = 60, top = 10, barH = 24, gap = 16, max = 3;
+  const plotW = W - labelW - right;
+  const H = top + rows.length * (barH + gap) + 34;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const x = (v) => labelW + v / max * plotW;
+  const bottom = top + rows.length * (barH + gap) - gap + 6;
+  for (let k = 0; k <= 3; k++) {
+    el('line', { x1: x(k), x2: x(k), y1: top - 4, y2: bottom, stroke: '#eaeef2' }, svg);
+    el('text', { x: x(k), y: bottom + 16, 'text-anchor': 'middle', class: 'ax' }, svg, `${k} s`);
+  }
+  rows.forEach(([name, n, mean, p50, p90], i) => {
+    const yy = top + i * (barH + gap);
+    el('text', { x: labelW - 8, y: yy + barH / 2, 'text-anchor': 'end', 'dominant-baseline': 'middle' }, svg, name);
+    const r = el('rect', { x: x(0), y: yy, width: x(mean) - x(0), height: barH, fill: C.update, rx: 2 }, svg);
+    tip(r, `${name}：n=${n}，均值 ${fmt(mean)} s，p50 ${fmt(p50)} s，p90 ${fmt(p90)} s`);
+    el('line', { x1: x(p50), x2: x(p90), y1: yy + barH / 2, y2: yy + barH / 2, stroke: '#1f2328', 'stroke-width': 1.5 }, svg);
+    el('line', { x1: x(p90), x2: x(p90), y1: yy + 6, y2: yy + barH - 6, stroke: '#1f2328', 'stroke-width': 1.5 }, svg);
+    el('text', { x: x(Math.max(mean, p90)) + 6, y: yy + barH / 2, 'dominant-baseline': 'middle', class: 'ax' }, svg, `${fmt(mean)} s`);
+  });
+}
+
+legend('lg-queue', [[C.wait, '正在从 DRAM 加载'], [C.queued, '新请求，还没被调度循环轮到'], [C.ready, '加载完、未放回可调度队列'], ['#d4a6c8', '已加载但分配块失败'], [C.other, '其他']]);
+{
+  const row = (name, loading, fresh, ready, allocFail, other) => ({
+    name,
+    parts: [
+      { name: '正在从 DRAM 加载', v: loading, color: C.wait },
+      { name: '新请求，还没被调度循环轮到', v: fresh, color: C.queued },
+      { name: '加载完、未放回可调度队列', v: ready, color: C.ready, white: true },
+      { name: '已加载但分配块失败', v: allocFail, color: '#d4a6c8' },
+      { name: '其他', v: other, color: C.other }
+    ],
+    total: `${fmt(loading + fresh + ready + allocFail + other)} 个`
+  });
+  stack(document.getElementById('fig-queue'), [
+    row('整个窗口', 2.68, 4.03, 1.26, 0.64, 0.37),
+    row('P 没有计算步时', 5.27, 0.27, 0, 0.23, 0.17)
+  ], { max: 10, unit: ' 个', ticks: 5, labelW: 130, digits: 2 });
+}
+})();
+</script>
+</body></html>

@@ -1,0 +1,16 @@
+.sec p, .sec li { font-size: 13.5px; }
+.sec h3 { font-size: 15px; margin: 18px 0 6px; }
+table.plain, .sec table { border-collapse: collapse; width: 100%; font-size: 12.5px; background: #fff; margin: 8px 0 4px; }
+.sec table th, .sec table td { border: 1px solid #e4e7ec; padding: 4px 7px; text-align: right; white-space: nowrap; }
+.sec table th { background: #f1f3f6; font-weight: 600; }
+.sec table td:first-child, .sec table th:first-child { text-align: left; }
+.small { font-size: 12px; color: #6b7280; }
+.box { background: #fff; border: 1px solid #e4e7ec; border-radius: 10px; padding: 12px 16px; margin: 10px 0; }
+.box.red { background: #fff5f5; border-color: #f3c7c7; }
+.box.blue { background: #f3f7ff; border-color: #c9d8f5; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: pre; overflow-x: auto;
+        background: #1f2532; color: #e6e9ef; border-radius: 8px; padding: 10px 12px; }
+.tag2 { display: inline-block; border-radius: 4px; padding: 0 6px; color: #fff; font-size: 12px; margin-right: 4px; }
+.scroll { overflow-x: auto; }
+nav.toc { background: #fff; border: 1px solid #e4e7ec; border-radius: 10px; padding: 10px 16px; font-size: 13px; margin-bottom: 14px; }
+nav.toc a { color: #2b5aa8; text-decoration: none; margin-right: 14px; }

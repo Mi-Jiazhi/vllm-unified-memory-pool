@@ -1,0 +1,1748 @@
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -3,6 +3,7 @@
+ """Block pool for KV cache blocks with optional prefix-cache quota."""
+ 
+ import os
++from collections import Counter
+ from collections.abc import Iterable, Mapping, Sequence
+ from typing import Any
+ 
+@@ -36,8 +37,14 @@
+ _POOL_TRACE = os.environ.get("UNIFIED_KV_POOL_TRACE") == "1"
+ 
+ 
+-def _held_only_by(block: KVCacheBlock, readers: Mapping[int, int] | None) -> bool:
+-    return block.ref_cnt == (readers.get(id(block), 0) if readers else 0)
++def _held_only_by(
++    block: KVCacheBlock,
++    readers: Mapping[int, int] | None,
++    pending: Mapping[int, int] | None = None,
++) -> bool:
++    return block.ref_cnt == (readers.get(id(block), 0) if readers else 0) + (
++        pending.get(id(block), 0) if pending else 0
++    )
+ 
+ 
+ class BlockHashToBlockMap:
+@@ -74,24 +81,30 @@
+         *,
+         require_free: bool = False,
+         readers: Mapping[int, int] | None = None,
++        pending: Mapping[int, int] | None = None,
+     ) -> KVCacheBlock | None:
+         """Get the first eligible block with the given block hash key.
+ 
+         With ``require_free``, a block is eligible only if nothing but the
+-        references counted in ``readers`` (by block object) holds it.
++        references counted in ``readers`` and ``pending`` (by block object)
++        holds it.
+         """
+         blocks = self._cache.get(key)
+         if blocks is not None:
+             if isinstance(blocks, KVCacheBlock):
+                 return (
+                     blocks
+-                    if not require_free or _held_only_by(blocks, readers)
++                    if not require_free or _held_only_by(blocks, readers, pending)
+                     else None
+                 )
+             if isinstance(blocks, dict):
+                 if require_free:
+                     return next(
+-                        (b for b in blocks.values() if _held_only_by(b, readers)),
++                        (
++                            b
++                            for b in blocks.values()
++                            if _held_only_by(b, readers, pending)
++                        ),
+                         None,
+                     )
+                 return next(iter(blocks.values()))
+@@ -242,6 +255,13 @@
+         # With require_free_cache_hits, a block nothing else holds has no
+         # writer either, so it may still serve a hit.
+         self.reader_pins: Mapping[int, int] | None = None
++        # While set, free_blocks() calls are queued here instead of applied
++        # (see capture_frees); shared with the namespaces.
++        self.free_sink: list[tuple[BlockPool, list[KVCacheBlock]]] | None = None
++        # References that queued free_blocks() calls will drop, by block
++        # object: their holders are done with the block, so like reader_pins
++        # they neither block a hit nor make a block unstable.
++        self.pending_free_refs: Counter[int] = Counter()
+         self.hash_block_size = hash_block_size
+         self._prefix_cache_ratio = prefix_cache_ratio
+         # Blocks whose bytes back live prefix-cache entries, counted once per
+@@ -264,6 +284,13 @@
+         # Cache for block lookup
+         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap()
+         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
++        # Block id -> {group suffix (a key's last 4 bytes): the block's
++        # recorded key (primary or extra) with that suffix, or a set of them
++        # when there are several}. The union keeps the common single-key case
++        # free of per-entry containers.
++        self.key_groups_by_block: dict[
++            int, dict[bytes, BlockHashWithGroupId | set[BlockHashWithGroupId]]
++        ] = {}
+ 
+         # To represent a placeholder block with block_id=0.
+         # The ref_cnt of null_block is not maintained, needs special care to
+@@ -319,6 +346,8 @@
+             require_free_cache_hits=self.require_free_cache_hits,
+         )
+         namespace._quota_root = self
++        namespace.pending_free_refs = self.pending_free_refs
++        namespace.free_sink = self.free_sink
+         self.namespace_pools[namespace_id] = namespace
+         self._namespace_owner_by_block_object.update(
+             (id(block), namespace) for block in namespace.blocks
+@@ -366,6 +395,7 @@
+                 block_hash_with_group_id,
+                 require_free=group_pool.require_free_cache_hits,
+                 readers=self.reader_pins,
++                pending=self.pending_free_refs,
+             )
+             if not block:
+                 return None
+@@ -381,7 +411,7 @@
+         ]
+         for block in cache.get_all_blocks(keys[0]):
+             if self.require_free_cache_hits and not _held_only_by(
+-                block, self.reader_pins
++                block, self.reader_pins, self.pending_free_refs
+             ):
+                 continue
+             if all(cache.contain(key, block.block_id) for key in keys[1:]):
+@@ -684,6 +714,7 @@
+         block_hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
+         if not block_hashes:
+             return []
++        self.key_groups_by_block.pop(block.block_id, None)
+ 
+         removed_hashes: list[BlockHashWithGroupId] = []
+         for block_hash in block_hashes:
+@@ -732,11 +763,95 @@
+         if block.block_hash is None:
+             block.set_block_hash(block_hash_with_group_id, num_tokens=num_tokens)
+             self.cached_block_count += 1
++            recorded = True
+         else:
+-            self.cached_block_hashes_by_block.setdefault(block.block_id, set()).add(
+-                block_hash_with_group_id
+-            )
++            extras = self.cached_block_hashes_by_block.setdefault(block.block_id, set())
++            num_extras = len(extras)
++            extras.add(block_hash_with_group_id)
++            recorded = len(extras) != num_extras
+         self.cached_block_hash_to_block.insert(block_hash_with_group_id, block)
++        if recorded:
++            suffix = block_hash_with_group_id[-4:]
++            groups = self.key_groups_by_block.get(block.block_id)
++            if groups is None:
++                self.key_groups_by_block[block.block_id] = {
++                    suffix: block_hash_with_group_id
++                }
++            elif suffix not in groups:
++                groups[suffix] = block_hash_with_group_id
++            else:
++                self._index_block_key(block.block_id, block_hash_with_group_id)
++
++    def _index_block_key(self, block_id: int, key: BlockHashWithGroupId) -> None:
++        suffix = key[-4:]
++        groups = self.key_groups_by_block.get(block_id)
++        if groups is None:
++            self.key_groups_by_block[block_id] = {suffix: key}
++            return
++        held = groups.get(suffix)
++        if held is None:
++            groups[suffix] = key
++        elif isinstance(held, set):
++            held.add(key)
++        else:
++            groups[suffix] = {held, key}
++
++    def _unindex_block_key(self, block_id: int, key: BlockHashWithGroupId) -> None:
++        groups = self.key_groups_by_block[block_id]
++        suffix = key[-4:]
++        held = groups[suffix]
++        if isinstance(held, set):
++            held.remove(key)
++            if len(held) == 1:
++                groups[suffix] = next(iter(held))
++            return
++        assert held == key
++        del groups[suffix]
++        if not groups:
++            del self.key_groups_by_block[block_id]
++
++    def _reindex_block_key(
++        self, block_id: int, old: BlockHashWithGroupId, new: BlockHashWithGroupId
++    ) -> None:
++        groups = self.key_groups_by_block[block_id]
++        suffix = old[-4:]
++        if new[-4:] == suffix and not isinstance(groups[suffix], set):
++            groups[suffix] = new
++            return
++        self._unindex_block_key(block_id, old)
++        self._index_block_key(block_id, new)
++
++    def reindex_block_keys(self, block_id: int) -> None:
++        """Rebuild ``key_groups_by_block[block_id]`` from the block's keys."""
++        groups = {
++            suffix: next(iter(keys)) if len(keys) == 1 else set(keys)
++            for suffix, keys in self.recount_block_key_groups(block_id).items()
++        }
++        if groups:
++            self.key_groups_by_block[block_id] = groups
++        else:
++            self.key_groups_by_block.pop(block_id, None)
++
++    def recount_block_key_groups(
++        self, block_id: int
++    ) -> dict[bytes, frozenset[BlockHashWithGroupId]]:
++        """The block's recorded keys by group suffix, from its keys."""
++        keys: dict[bytes, set[BlockHashWithGroupId]] = {}
++        primary = self.blocks[block_id].block_hash
++        extras = self.cached_block_hashes_by_block.get(block_id, ())
++        for key in (primary, *extras) if primary is not None else extras:
++            keys.setdefault(key[-4:], set()).add(key)
++        return {suffix: frozenset(group) for suffix, group in keys.items()}
++
++    def indexed_block_key_groups(
++        self, block_id: int
++    ) -> dict[bytes, frozenset[BlockHashWithGroupId]]:
++        """``key_groups_by_block[block_id]`` in the form of
++        :meth:`recount_block_key_groups`."""
++        return {
++            suffix: frozenset(held) if isinstance(held, set) else frozenset((held,))
++            for suffix, held in self.key_groups_by_block.get(block_id, {}).items()
++        }
+ 
+     def relocate_block_keys(
+         self,
+@@ -773,12 +888,15 @@
+         self.cached_block_hash_to_block.pop(key, block.block_id)
+         if block.block_hash != key:
+             extras = self.cached_block_hashes_by_block[block.block_id]
+-            extras.discard(key)
++            if key in extras:
++                extras.remove(key)
++                self._unindex_block_key(block.block_id, key)
+             if not extras:
+                 del self.cached_block_hashes_by_block[block.block_id]
+             return None
+         num_tokens = block.block_hash_num_tokens
+         block.reset_hash()
++        self._unindex_block_key(block.block_id, key)
+         extras = self.cached_block_hashes_by_block.get(block.block_id)
+         if extras:
+             promoted = extras.pop()
+@@ -807,27 +925,62 @@
+         Returns:
+             How many of the groups had a live key evicted.
+         """
++        if block_id not in self.key_groups_by_block:
++            return 0
++        # A key ends with its group id as 4 big-endian bytes.
++        return self.evict_block_suffix_keys(
++            block_id, {group_id.to_bytes(4, "big") for group_id in group_ids}
++        )
++
++    def evict_block_suffix_keys(
++        self, block_id: int, suffixes: set[bytes], scan: bool = False
++    ) -> int:
++        """:meth:`evict_block_groups_keys` for groups given as key suffixes.
++
++        The keys to evict come from ``key_groups_by_block``, or with ``scan``
++        from the block's own keys.
++
++        Returns:
++            How many of the groups had a live key evicted.
++        """
+         block = self.blocks[block_id]
+         primary = block.block_hash
+         extras = self.cached_block_hashes_by_block.get(block_id)
+-        if primary is None and not extras:
+-            return 0
+-        # A key ends with its group id as 4 big-endian bytes.
+-        suffixes = {group_id.to_bytes(4, "big") for group_id in group_ids}
++        groups = self.key_groups_by_block.get(block_id)
++        if scan:
++            doomed = [key for key in extras if key[-4:] in suffixes] if extras else []
++            if primary is not None and primary[-4:] in suffixes:
++                doomed.append(primary)
++            if not doomed:
++                return 0
++            if groups is not None:
++                for suffix in suffixes:
++                    groups.pop(suffix, None)
++        else:
++            if groups is None:
++                return 0
++            doomed = []
++            for suffix in suffixes:
++                held = groups.pop(suffix, None)
++                if held is None:
++                    continue
++                if isinstance(held, set):
++                    doomed.extend(held)
++                else:
++                    doomed.append(held)
++            if not doomed:
++                return 0
++        if groups is not None and not groups:
++            del self.key_groups_by_block[block_id]
+         drop_primary = primary is not None and primary[-4:] in suffixes
+-        doomed = [key for key in extras if key[-4:] in suffixes] if extras else []
+-        if not drop_primary and not doomed:
+-            return 0
+         cache = self.cached_block_hash_to_block
+-        if drop_primary:
+-            assert primary is not None
+-            doomed.append(primary)
+         live = [key for key in doomed if cache.pop(key, block_id) is not None]
+         if extras is not None:
+-            if len(doomed) - drop_primary == len(extras):
++            num_extras_doomed = len(doomed) - drop_primary
++            if num_extras_doomed == len(extras):
+                 del self.cached_block_hashes_by_block[block_id]
+                 extras = None
+-            else:
++            elif num_extras_doomed:
+                 extras.difference_update(doomed)
+         if drop_primary:
+             block.reset_hash()
+@@ -867,6 +1020,7 @@
+         """
+         cache = self.cached_block_hash_to_block._cache
+         extras_by_block = self.cached_block_hashes_by_block
++        index = self.key_groups_by_block
+         fallback: list[tuple[BlockHashWithGroupId, KVCacheBlock, KVCacheBlock]] = []
+         moved = 0
+         for key_a, a, key_b, b in swaps:
+@@ -893,6 +1047,19 @@
+                         extras_a.add(key_b)
+                         extras_b.remove(key_b)
+                         extras_b.add(key_a)
++                    suffix = key_a[-4:]
++                    groups_a = index[a.block_id]
++                    groups_b = index[b.block_id]
++                    if (
++                        key_b[-4:] == suffix
++                        and not isinstance(groups_a[suffix], set)
++                        and not isinstance(groups_b[suffix], set)
++                    ):
++                        groups_a[suffix] = key_b
++                        groups_b[suffix] = key_a
++                    else:
++                        self._reindex_block_key(a.block_id, key_a, key_b)
++                        self._reindex_block_key(b.block_id, key_b, key_a)
+                     moved += 2
+                     continue
+             if key_a is not None:
+@@ -1056,6 +1223,14 @@
+             ordered_blocks: A list of blocks to free ordered by their eviction
+                 priority.
+         """
++        if self.free_sink is not None:
++            blocks = list(ordered_blocks)
++            pending = self.pending_free_refs
++            for block in blocks:
++                if not block.is_null:
++                    pending[id(block)] += 1
++            self.free_sink.append((self, blocks))
++            return
+         local_blocks: list[KVCacheBlock] = []
+         namespaced_blocks: dict[BlockPoolNamespace, list[KVCacheBlock]] = {}
+         for block in ordered_blocks:
+@@ -1096,6 +1271,34 @@
+         self.free_block_queue.prepend_n(blocks_without_hash)
+         self.free_block_queue.append_n(blocks_with_hash)
+ 
++    def capture_frees(
++        self, sink: list[tuple["BlockPool", list[KVCacheBlock]]] | None
++    ) -> None:
++        """Queue :meth:`free_blocks` calls on this pool and its namespaces in
++        ``sink`` until called again with ``None``.
++
++        A queued call only drops references whose holders are done with the
++        blocks; :meth:`release_captured_frees` applies it later.
++        """
++        for pool in (self, *self.namespace_pools.values()):
++            pool.free_sink = sink
++
++    def release_captured_frees(
++        self, captured: Iterable[tuple["BlockPool", list[KVCacheBlock]]]
++    ) -> None:
++        """Apply queued :meth:`free_blocks` calls in the order they were made."""
++        assert self.free_sink is None
++        pending = self.pending_free_refs
++        for pool, blocks in captured:
++            for block in blocks:
++                if not block.is_null:
++                    count = pending[id(block)] - 1
++                    if count:
++                        pending[id(block)] = count
++                    else:
++                        del pending[id(block)]
++            pool.free_blocks(blocks)
++
+     def evict_blocks(self, block_ids: set[int]) -> None:
+         """evict blocks from the prefix cache by their block IDs.
+ 
+@@ -1159,6 +1362,7 @@
+         for pool in pools:
+             pool.cached_block_hash_to_block = BlockHashToBlockMap()
+             pool.cached_block_hashes_by_block.clear()
++            pool.key_groups_by_block.clear()
+             pool.cached_block_count = 0
+             for block in pool.blocks:
+                 block.reset_hash()
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -68,6 +68,54 @@
+ _ASSERT_NO_ALIAS = os.environ.get("UNIFIED_KV_ASSERT_NO_ALIAS") == "1"
+ _ALLOC_TRACE_MAX_REQS = int(os.environ.get("UNIFIED_KV_ALLOC_TRACE_MAX_REQS", "3"))
+ _alloc_traced_reqs: set[str] = set()
++# Recount every block an eviction touches against BlockPool.key_groups_by_block.
++_KEY_INDEX_CHECK = os.environ.get("UNIFIED_KV_KEY_INDEX_CHECK") == "1"
++_key_index_check_stats = {"calls": 0, "blocks": 0, "mismatched_calls": 0}
++
++
++def _check_key_index(pools: list[BlockPool], slots: list[tuple[int, int]]) -> bool:
++    """Recount the key index of each in-range slot's block; repair and log
++    any entry that drifted.
++
++    Returns:
++        True if every entry matched.
++    """
++    stats = _key_index_check_stats
++    checked: set[tuple[int, int]] = set()
++    mismatches = []
++    for group_id, block_id in slots:
++        if not 0 <= group_id < len(pools):
++            break
++        pool = pools[group_id]
++        if not 0 <= block_id < len(pool.blocks):
++            break
++        if (id(pool), block_id) in checked:
++            continue
++        checked.add((id(pool), block_id))
++        indexed = pool.indexed_block_key_groups(block_id)
++        if indexed != pool.recount_block_key_groups(block_id):
++            mismatches.append((pool, block_id, indexed))
++    stats["calls"] += 1
++    stats["blocks"] += len(checked)
++    if stats["calls"] == 1 or stats["calls"] % 500 == 0:
++        logger.info("Unified KV key index check: %s", stats)
++    if not mismatches:
++        return True
++    stats["mismatched_calls"] += 1
++    pool, block_id, indexed = mismatches[0]
++    logger.error(
++        "Unified KV key index mismatch on %d of %d blocks (first: namespace=%s "
++        "block=%d index=%s keys=%s); evicting this batch without the index",
++        len(mismatches),
++        len(checked),
++        pool.namespace_id,
++        block_id,
++        indexed,
++        pool.recount_block_key_groups(block_id),
++    )
++    for pool, block_id, _ in mismatches:
++        pool.reindex_block_keys(block_id)
++    return False
+ 
+ 
+ def _validate_prefix_cache_retention_interval(
+@@ -979,7 +1027,11 @@
+         for row in rows[1:]:
+             if any(map(operator.is_not, row[first_page:end_page], reference)):
+                 return None
+-        if any(block.is_null or block.ref_cnt != len(managers) for block in reference):
++        pending = self.block_pool.pending_free_refs
++        if any(
++            block.is_null or block.ref_cnt - pending.get(id(block), 0) != len(managers)
++            for block in reference
++        ):
+             return None
+         return reference
+ 
+@@ -1114,9 +1166,17 @@
+         pools = [manager.block_pool for manager in self.single_type_managers]
+         num_groups = len(pools)
+         num_blocks = [len(pool.blocks) for pool in pools]
++        use_index = True
++        if _KEY_INDEX_CHECK:
++            slots = list(slots)
++            use_index = _check_key_index(pools, slots)
++        # A slot whose group has no key on its block evicts nothing.
++        indexes = [pool.key_groups_by_block for pool in pools]
++        # A key ends with its group id as 4 big-endian bytes.
++        suffixes = [group_id.to_bytes(4, "big") for group_id in range(num_groups)]
+         # Bundle groups share one pool, so their slots on a block are evicted
+         # in one pass over its keys.
+-        groups_by_pool: dict[int, tuple[BlockPool, dict[int, list[int]]]] = {}
++        groups_by_pool: dict[int, tuple[BlockPool, dict[int, set[bytes]]]] = {}
+         for pool in pools:
+             groups_by_pool.setdefault(id(pool), (pool, {}))
+         groups_by_block = [groups_by_pool[id(pool)][1] for pool in pools]
+@@ -1130,17 +1190,23 @@
+                     f"block {block_id} is outside KV cache group {group_id}'s pool"
+                 )
+                 break
++            suffix = suffixes[group_id]
++            if use_index:
++                key_groups = indexes[group_id].get(block_id)
++                if key_groups is None or suffix not in key_groups:
++                    continue
+             block_groups = groups_by_block[group_id]
+-            group_ids = block_groups.get(block_id)
+-            if group_ids is None:
+-                block_groups[block_id] = [group_id]
++            block_suffixes = block_groups.get(block_id)
++            if block_suffixes is None:
++                block_groups[block_id] = {suffix}
+             else:
+-                group_ids.append(group_id)
++                block_suffixes.add(suffix)
+         evicted = 0
++        scan = not use_index
+         for pool, block_groups in groups_by_pool.values():
+-            evict = pool.evict_block_groups_keys
+-            for block_id, group_ids in block_groups.items():
+-                evicted += evict(block_id, group_ids)
++            evict = pool.evict_block_suffix_keys
++            for block_id, block_suffixes in block_groups.items():
++                evicted += evict(block_id, block_suffixes, scan)
+         if error is not None:
+             raise error
+         return evicted
+@@ -1238,6 +1304,7 @@
+                 if not block.is_null
+             )
+         export_pins = self._export_pins
++        pending = self.block_pool.pending_free_refs
+         # Nothing below changes a reference count, so stability is per block.
+         stability: dict[int, bool] = {}
+ 
+@@ -1247,7 +1314,9 @@
+             if known is None:
+                 known = stability[block_key] = not block.is_null and (
+                     block.ref_cnt
+-                    == own.get(block_key, 0) + export_pins.get(block_key, 0)
++                    == own.get(block_key, 0)
++                    + export_pins.get(block_key, 0)
++                    + pending.get(block_key, 0)
+                 )
+             return known
+ 
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -186,6 +186,9 @@
+         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
+         self.block_pool = self.coordinator.block_pool
+         self.kv_cache_config = kv_cache_config
++        # While set, restore_block_keys() calls are queued here for the
++        # scheduler to apply after dispatch.
++        self.deferred_key_restores: list[tuple[Request, tuple[int, ...]]] | None = None
+ 
+         # Watermark: minimum number of KV cache blocks to keep free when
+         # admitting waiting/preempted requests, to avoid frequent preemptions.
+@@ -598,7 +601,14 @@
+ 
+     def restore_block_keys(self, request: Request, group_ids: Sequence[int]) -> int:
+         """Re-register keys of a request's held full prompt blocks once the
+-        caller has proven every such block holds its page again."""
++        caller has proven every such block holds its page again.
++
++        Returns the number of keys registered (0 when queued in
++        ``deferred_key_restores``).
++        """
++        if self.deferred_key_restores is not None:
++            self.deferred_key_restores.append((request, tuple(group_ids)))
++            return 0
+         return self.coordinator.restore_block_keys(request, group_ids)
+ 
+     def pin_export_blocks(
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -5,8 +5,10 @@
+ import os
+ import time
+ from collections import defaultdict, deque
+-from collections.abc import Iterable
++from collections.abc import Callable, Iterable, Iterator
++from contextlib import contextmanager
+ from dataclasses import replace
++from functools import partial
+ from typing import Any
+ 
+ from vllm.compilation.cuda_graph import CUDAGraphStat
+@@ -32,6 +34,7 @@
+ from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
+ from vllm.multimodal.encoder_budget import MultiModalBudget
+ from vllm.multimodal.utils import get_mm_features_in_window
++from vllm.v1.core.block_pool import BlockPool
+ from vllm.v1.core.encoder_cache_manager import (
+     EncoderCacheManager,
+     EncoderDecoderCacheManager,
+@@ -79,6 +82,7 @@
+     drain_before_schedule_enabled,
+     get_unified_kv_config,
+     load_lookahead_steps,
++    post_dispatch_items,
+ )
+ from vllm.v1.unified_kv.decode_cache import AdmissionPlan
+ from vllm.v1.unified_kv.finalize import UnifiedKVHandoffPrefix
+@@ -341,6 +345,15 @@
+         self._load_lookahead_min_free_blocks = (
+             unified_kv_config.load_lookahead_min_free_blocks
+         )
++        self._post_dispatch_items = post_dispatch_items(unified_kv_config)
++        # Number of schedule() calls so far.
++        self._num_schedules = 0
++        # FIFO of (ready, due, work): work may run once the batch of schedule()
++        # call `ready` is dispatched and must run before call `due` starts.
++        self._post_dispatch_queue: deque[tuple[int, int, Callable[[], None]]] = deque()
++        # Promoted loaded requests whose keys are not registered yet:
++        # request id -> (request, tokens to cache).
++        self._pending_promotions: dict[str, tuple[Request, int]] = {}
+         unified_kv_policy_map = (
+             UnifiedKVPolicyMap.from_kv_cache_config(
+                 unified_kv_config,
+@@ -555,6 +568,9 @@
+         # chunked prefills, prefix caching, speculative decoding,
+         # and the "jump decoding" optimization in the future.
+ 
++        self._num_schedules += 1
++        self._run_due_post_dispatch_work()
++
+         scheduled_new_reqs: list[Request] = []
+         scheduled_resumed_reqs: list[Request] = []
+         scheduled_running_reqs: list[Request] = []
+@@ -581,15 +597,29 @@
+ 
+         self.kv_cache_manager.new_step_starts()
+         if self.unified_kv_archive_enabled and self.connector is not None:
+-            self.connector.advance_unified_kv_archives(
+-                self.kv_cache_manager,
+-                self.requests,
+-                self._inflight_prefill_reserved_blocks(),
+-            )
++            defer_restores = "restore_keys" in self._post_dispatch_items
++            restores: list[tuple[Request, tuple[int, ...]]] = []
++            if defer_restores:
++                self.kv_cache_manager.deferred_key_restores = restores
++            try:
++                self.connector.advance_unified_kv_archives(
++                    self.kv_cache_manager,
++                    self.requests,
++                    self._inflight_prefill_reserved_blocks(),
++                )
++            finally:
++                self.kv_cache_manager.deferred_key_restores = None
+             # Exporters pin in this step: a restored request keeps its blocks
+             # only until the consumer's terminal notification lands.
+-            for prefix in self.connector.take_unified_kv_finalized_prefixes():
+-                self.connector.on_unified_kv_finalized(prefix)
++            finalized = self.connector.take_unified_kv_finalized_prefixes()
++            if defer_restores:
++                if restores or finalized:
++                    self._defer_to_post_dispatch(
++                        partial(self._finish_archive_restores, restores, finalized)
++                    )
++            else:
++                for prefix in finalized:
++                    self.connector.on_unified_kv_finalized(prefix)
+ 
+         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
+         # all prefill compute unless saturated.
+@@ -2455,7 +2485,8 @@
+             self._consume_admission_worker_meta(worker_meta)
+             if self.connector is not None:
+                 self.connector.update_connector_worker_meta(worker_meta)
+-                self._apply_unified_kv_warm_releases()
++                with self._deferring_block_returns():
++                    self._apply_unified_kv_warm_releases()
+                 self._apply_unified_kv_swapped_block_evictions()
+ 
+         # Persist per-step routed experts into the scheduler-side slot
+@@ -3051,6 +3082,7 @@
+     ) -> dict[str, Any] | None:
+         assert request.is_finished()
+ 
++        self._register_promoted_keys(request.request_id)
+         self._inflight_prefills.discard(request)
+         for manager in self.kv_cache_manager.coordinator.single_type_managers:
+             cleanup = getattr(manager, "cleanup_staged_admission", None)
+@@ -3125,6 +3157,7 @@
+         """Free the request's KV blocks, deferring the return to the block
+         pool when an in-flight GPU step may still write them.
+         """
++        self._register_promoted_keys(request.request_id)
+         if not self.defer_block_free or (
+             # Last scheduled step already processed: no in-flight write remains
+             # (always the case for a normal finish), so free now.
+@@ -3291,6 +3324,7 @@
+         Otherwise, this method will only reset the KV prefix cache when there
+         is no running requests taking KV cache.
+         """
++        self.run_post_dispatch_work(dispatched=False)
+         if reset_running_requests:
+             # For logging.
+             timestamp = time.monotonic()
+@@ -3711,7 +3745,18 @@
+         else:
+             # Now that the blocks are ready, actually cache them.
+             # This will cache the blocks iff caching is enabled.
+-            self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
++            if "promote_keys" in self._post_dispatch_items:
++                # The request schedules as usual; a hit on these keys by
++                # another request waits until after dispatch.
++                self._pending_promotions[request.request_id] = (
++                    request,
++                    request.num_computed_tokens,
++                )
++                self._defer_to_post_dispatch(
++                    partial(self._register_promoted_keys, request.request_id)
++                )
++            else:
++                self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
+ 
+             # on a full prompt hit, we need to re-compute the last token
+             # in order to be able to sample the next token
+@@ -3720,6 +3765,75 @@
+ 
+         self.finished_recving_kv_req_ids.remove(request.request_id)
+ 
++    def _register_promoted_keys(self, request_id: str) -> None:
++        """Register a promoted request's loaded keys if still pending."""
++        pending = self._pending_promotions.pop(request_id, None)
++        if pending is not None:
++            self.kv_cache_manager.cache_blocks(*pending)
++
++    def _defer_to_post_dispatch(
++        self, work: Callable[[], None], next_dispatch: bool = False
++    ) -> None:
++        """Run ``work`` after the dispatch of this schedule() call's batch, or
++        with ``next_dispatch`` of the next one's, and before the schedule()
++        call after that starts."""
++        ready = self._num_schedules + next_dispatch
++        self._post_dispatch_queue.append((ready, ready + 1, work))
++
++    def run_post_dispatch_work(self, dispatched: bool = True) -> None:
++        self._run_post_dispatch_work(
++            lambda ready, due: not dispatched or ready <= self._num_schedules
++        )
++
++    def _run_due_post_dispatch_work(self) -> None:
++        self._run_post_dispatch_work(lambda ready, due: due <= self._num_schedules)
++
++    def _run_post_dispatch_work(self, runnable: Callable[[int, int], bool]) -> None:
++        """Run, in queue order, the queued work ``runnable(ready, due)``
++        accepts; keep the rest queued."""
++        queue = self._post_dispatch_queue
++        kept: deque[tuple[int, int, Callable[[], None]]] = deque()
++        while queue:
++            item = queue.popleft()
++            if runnable(item[0], item[1]):
++                item[2]()
++            else:
++                kept.append(item)
++        queue.extendleft(reversed(kept))
++
++    @contextmanager
++    def _deferring_block_returns(self) -> Iterator[None]:
++        """Queue the block returns made inside until the next dispatch; the
++        request bookkeeping still happens at once."""
++        pool = self.kv_cache_manager.block_pool
++        if "frees" not in self._post_dispatch_items or pool.free_sink is not None:
++            yield
++            return
++        captured: list[tuple[BlockPool, list[KVCacheBlock]]] = []
++        pool.capture_frees(captured)
++        try:
++            yield
++        finally:
++            pool.capture_frees(None)
++            if captured:
++                self._defer_to_post_dispatch(
++                    partial(pool.release_captured_frees, captured),
++                    next_dispatch=True,
++                )
++
++    def _finish_archive_restores(
++        self,
++        restores: list[tuple[Request, tuple[int, ...]]],
++        finalized: tuple[Any, ...],
++    ) -> None:
++        """Register the keys of committed archive restores, then pin the
++        finalized prefixes for export, as schedule() would have."""
++        assert self.connector is not None
++        for request, group_ids in restores:
++            self.kv_cache_manager.restore_block_keys(request, group_ids)
++        for prefix in finalized:
++            self.connector.on_unified_kv_finalized(prefix)
++
+     def _try_promote_blocked_waiting_request(self, request: Request) -> bool:
+         """
+         Try to promote a blocked waiting request back to schedulable states.
+@@ -3767,6 +3881,10 @@
+         if self.connector is not None:
+             self.connector.update_connector_output(kv_connector_output)
+ 
++        with self._deferring_block_returns():
++            self._apply_kv_xfer_finished(kv_connector_output)
++
++    def _apply_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):
+         # KV Connector:: update recv and send status from last step.
+         for req_id in kv_connector_output.finished_recving or ():
+             logger.debug("Finished recving KV transfer for request %s", req_id)
+--- a/vllm/v1/core/sched/interface.py
++++ b/vllm/v1/core/sched/interface.py
+@@ -203,6 +203,12 @@
+         batch's output before scheduling another batch."""
+         return False
+ 
++    def run_post_dispatch_work(self, dispatched: bool = True) -> None:
++        """Run bookkeeping deferred off the critical path. The engine calls
++        this after dispatching a batch (``dispatched``) and before blocking
++        on an output; without a dispatch, all deferred work runs."""
++        return None
++
+     @property
+     @abstractmethod
+     def pause_state(self) -> PauseState:
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -585,6 +585,7 @@
+         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+         future = self.model_executor.execute_model(scheduler_output, non_block=True)
+         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
++        self.scheduler.run_post_dispatch_work()
+         with (
+             self.log_error_detail(scheduler_output),
+             self.log_iteration_details(scheduler_output),
+@@ -691,9 +692,11 @@
+ 
+         model_executed = False
+         deferred_scheduler_output = None
++        dispatched = False
+         if self.scheduler.has_requests() and not (
+             batch_queue and self.scheduler.should_drain_before_schedule()
+         ):
++            dispatched = True
+             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+             with self.log_error_detail(scheduler_output):
+                 exec_future = self.model_executor.execute_model(
+@@ -728,6 +731,7 @@
+                 ):
+                     # Don't block on next worker response unless the queue is full
+                     # or there are no more requests to schedule.
++                    self.scheduler.run_post_dispatch_work()
+                     return None, model_executed
+ 
+         elif not batch_queue:
+@@ -736,6 +740,8 @@
+             # is non-empty.
+             return None, False
+ 
++        # Bookkeeping deferred by the scheduler overlaps the in-flight batches.
++        self.scheduler.run_post_dispatch_work(dispatched)
+         # Block until the next result is available.
+         future, scheduler_output, exec_model_fut = batch_queue.pop()
+         with (
+--- a/vllm/v1/unified_kv/config.py
++++ b/vllm/v1/unified_kv/config.py
+@@ -42,6 +42,10 @@
+ _DEFAULT_PEER_FETCH_COPY_MODE = 9
+ _STORE_GENERATED = {"auto", "0", "1"}
+ _EARLY_PEER_FETCH_INSTALLS = {"0", "shadow", "1"}
++# UNIFIED_KV_POST_DISPATCH items: keys of promoted loaded requests, archive
++# key restores with their finalize pins, and block releases of finished
++# transfers / warm releases.
++POST_DISPATCH_ITEMS = frozenset({"promote_keys", "restore_keys", "frees"})
+ STORE_EXPORT_TAIL_INTERVAL = 4096
+ # The detect kernel stages one request-layer directory in shared memory.
+ _TOKEN_BUFFER_MAX_SLOTS = 1024
+@@ -211,6 +215,12 @@
+     return raw
+ 
+ 
++def _parse_set(env: Mapping[str, str], name: str) -> frozenset[str]:
++    return frozenset(
++        item.strip().lower() for item in _get(env, name, "").split(",") if item.strip()
++    )
++
++
+ def _parse_float(env: Mapping[str, str], name: str, default: float) -> float:
+     raw = _get(env, name, str(default))
+     try:
+@@ -442,6 +452,9 @@
+     store_lookup_async: bool = False
+     store_lookup_prefetch: bool = False
+     store_lookup_refresh_s: float = 10.0
++    # Producer bookkeeping moved after the next batch's dispatch (see
++    # POST_DISPATCH_ITEMS); each item is opt-in.
++    post_dispatch: frozenset[str] = frozenset()
+ 
+     @property
+     def archive_transport_enabled(self) -> bool:
+@@ -596,6 +609,12 @@
+                 "UNIFIED_KV_EARLY_PEER_FETCH_INSTALL must be 0, shadow or 1, got "
+                 f"{self.early_peer_fetch_install!r}."
+             )
++        if not self.post_dispatch <= POST_DISPATCH_ITEMS:
++            raise ValueError(
++                "UNIFIED_KV_POST_DISPATCH items must be among "
++                f"{', '.join(sorted(POST_DISPATCH_ITEMS))}, got "
++                f"{', '.join(sorted(self.post_dispatch - POST_DISPATCH_ITEMS))}."
++            )
+         if (
+             not math.isfinite(self.apc_restore_timeout_s)
+             or self.apc_restore_timeout_s <= 0
+@@ -1141,6 +1160,16 @@
+     return config.drain_before_schedule and config.role == "producer"
+ 
+ 
++def post_dispatch_items(config: UnifiedKVConfig) -> frozenset[str]:
++    """UNIFIED_KV_POST_DISPATCH items in effect (producer only)."""
++    if config.role != "producer" or not config.post_dispatch:
++        return frozenset()
++    logger.info_once(
++        "Unified KV post-dispatch work: %s.", ",".join(sorted(config.post_dispatch))
++    )
++    return config.post_dispatch
++
++
+ def load_lookahead_steps(config: UnifiedKVConfig) -> int:
+     """UNIFIED_KV_LOAD_LOOKAHEAD_STEPS in effect: 0 off, producer only."""
+     return config.load_lookahead_steps if config.role == "producer" else 0
+@@ -1472,4 +1501,5 @@
+         store_lookup_refresh_s=_parse_float(
+             env, "UNIFIED_KV_STORE_LOOKUP_REFRESH_S", 10.0
+         ),
++        post_dispatch=_parse_set(env, "UNIFIED_KV_POST_DISPATCH"),
+     )
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/archive_scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/archive_scheduler.py
+@@ -916,6 +916,8 @@
+         original_refs = Counter(
+             id(block) for row in rows for block in row if not block.is_null
+         )
++        # References queued for release belong to holders done with the block.
++        pending = self._manager.block_pool.pending_free_refs
+         for rank_plan in txn.plans.values():
+             self._required_pages(rank_plan, groups)
+             for page in rank_plan.pages:
+@@ -928,7 +930,10 @@
+                     raise ValueError("producer_source_not_held")
+                 if page.source == "producer":
+                     block = held_by_group[group.group_id][page.block_id]
+-                    if block.ref_cnt != original_refs[id(block)]:
++                    if (
++                        block.ref_cnt - pending.get(id(block), 0)
++                        != original_refs[id(block)]
++                    ):
+                         raise ValueError("producer_source_shared")
+         synthetic = Request(
+             request_id=f"ukv-archive:{txn.archive_id}:{uuid.uuid4().hex}",
+--- a/tests/v1/core/test_prefix_key_equivalence.py
++++ b/tests/v1/core/test_prefix_key_equivalence.py
+@@ -8,12 +8,14 @@
+ compared: promoting an extra key pops an arbitrary set member either way.
+ """
+ 
++import copy
+ import random
+ from collections import Counter
+ from types import SimpleNamespace
+ 
+ import pytest
+ 
++from vllm.v1.core import kv_cache_coordinator
+ from vllm.v1.core.block_pool import BlockPool
+ from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
+ from vllm.v1.core.kv_cache_utils import (
+@@ -558,7 +560,7 @@
+         for (size, _), pool, row, co_row in zip(PIN_GROUPS, pools, rows, co_rows)
+     ]
+     coordinator = SimpleNamespace(
+-        single_type_managers=managers, _export_pins=export_pins
++        single_type_managers=managers, _export_pins=export_pins, block_pool=root
+     )
+     return rng, coordinator, request, co_owner, pools
+ 
+@@ -719,3 +721,354 @@
+                 assert SlidingWindowManager.reachable_block_mask(
+                     **args
+                 ) == _swa_reachable_mask_reference(**args)
++
++
++# (block size, namespace or None for the root pool) per group; groups 0-5
++# share each page's block in the root pool.
++IDX_GROUPS = [(64, None)] * 6 + [(16, None), (32, 7), (16, 8)]
++IDX_BUNDLE = tuple(range(6))
++IDX_BLOCKS = 72
++
++
++class _IndexMetrics(_Metrics):
++    def on_block_allocated(self, block, namespace_id) -> None:
++        pass
++
++    def on_block_accessed(self, block, namespace_id) -> None:
++        pass
++
++    def reset(self) -> None:
++        pass
++
++
++def _keys_on(pool, block):
++    keys = set(pool.cached_block_hashes_by_block.get(block.block_id, ()))
++    if block.block_hash is not None:
++        keys.add(block.block_hash)
++    return keys
++
++
++def _unique_pools(pools):
++    return list({id(p): p for p in pools.values()}.values())
++
++
++def _assert_key_index(pools) -> None:
++    for pool in _unique_pools(pools):
++        for groups in pool.key_groups_by_block.values():
++            assert groups
++            for suffix, held in groups.items():
++                # One key is held bare, several in a set.
++                if isinstance(held, set):
++                    assert len(held) >= 2
++                    assert all(key[-4:] == suffix for key in held)
++                else:
++                    assert held[-4:] == suffix
++        for block in pool.blocks:
++            assert pool.indexed_block_key_groups(
++                block.block_id
++            ) == pool.recount_block_key_groups(block.block_id), (
++                pool.namespace_id,
++                block.block_id,
++            )
++
++
++def _index_coordinator(pools):
++    return SimpleNamespace(
++        single_type_managers=[
++            SimpleNamespace(block_pool=pools[g]) for g in range(len(IDX_GROUPS))
++        ]
++    )
++
++
++class _IndexSim:
++    """Random walk over every entry point that changes a block's keys."""
++
++    def __init__(self, seed: int, quota: float) -> None:
++        self.rng = random.Random(seed)
++        self.root = BlockPool(
++            IDX_BLOCKS,
++            enable_caching=True,
++            hash_block_size=16,
++            metrics_collector=_IndexMetrics(),
++            prefix_cache_ratio=quota,
++        )
++        self.pools = {
++            g: self.root
++            if ns is None
++            else self.root.get_or_create_namespace(ns, enable_caching=True)
++            for g, (_, ns) in enumerate(IDX_GROUPS)
++        }
++        # (request, row per group, blocks to free per pool)
++        self.requests: list = []
++        self.num_requests = 0
++        self.counts: Counter = Counter()
++
++    def _pick_block(self, pool):
++        return self.rng.choice(pool.blocks[1:])
++
++    def _pick_key(self, pool, block, p_known: float = 0.85):
++        keys = sorted(_keys_on(pool, block))
++        if keys and self.rng.random() < p_known:
++            return self.rng.choice(keys)
++        return make_block_hash_with_group_id(
++            _hash(self.rng, 24), self.rng.randrange(len(IDX_GROUPS))
++        )
++
++    def new_request(self) -> None:
++        rng = self.rng
++        pages = rng.randint(1, 4)
++        root, ns7, ns8 = self.pools[0], self.pools[7], self.pools[8]
++        if (
++            root.get_num_free_blocks() < 5 * pages
++            or ns7.get_num_free_blocks() < 2 * pages
++            or ns8.get_num_free_blocks() < 4 * pages
++        ):
++            if self.requests:
++                self.free_request(0)
++            return
++        # Hashes from a small space repeat, so a key can sit on several blocks.
++        request = SimpleNamespace(
++            request_id=f"r{self.num_requests}",
++            block_hashes=[_hash(rng, 24) for _ in range(4 * pages)],
++            num_prompt_tokens=64 * pages,
++        )
++        self.num_requests += 1
++        bundle = root.get_new_blocks(pages)
++        fine = root.get_new_blocks(4 * pages)
++        rows = [list(bundle) for _ in IDX_BUNDLE]
++        rows += [fine, ns7.get_new_blocks(2 * pages), ns8.get_new_blocks(4 * pages)]
++        owned = [(root, bundle), (root, fine), (ns7, rows[7]), (ns8, rows[8])]
++        self.requests.append((request, rows, owned))
++
++    def free_request(self, index: int | None = None) -> None:
++        if not self.requests:
++            return
++        if index is None:
++            index = self.rng.randrange(len(self.requests))
++        _, _, owned = self.requests.pop(index)
++        for pool, blocks in owned:
++            pool.free_blocks(blocks[::-1])
++
++    def full(self) -> None:
++        if not self.requests:
++            return
++        rng = self.rng
++        request, rows, _ = rng.choice(self.requests)
++        group_id = rng.randrange(len(IDX_GROUPS))
++        size = IDX_GROUPS[group_id][0]
++        row = rows[group_id]
++        hashes = _coarse(request.block_hashes, size // 16)
++        start = rng.randrange(len(row) + 1)
++        end = rng.randint(start, len(row))
++        suffix = group_id.to_bytes(4, "big")
++        mask = []
++        for page in range(start, end):
++            primary = row[page].block_hash
++            # cache_full_blocks asserts that a same-group primary key it
++            # replaces is a shorter (partial) entry.
++            replaceable = (
++                primary is None
++                or primary == hashes[page] + suffix
++                or primary[-4:] != suffix
++                or (
++                    row[page].block_hash_num_tokens is not None
++                    and row[page].block_hash_num_tokens < (page + 1) * size
++                )
++            )
++            mask.append(replaceable and rng.random() < 0.9)
++        self.pools[group_id].cache_full_blocks(
++            request,
++            row,
++            start,
++            end,
++            size,
++            group_id,
++            None if all(mask) and rng.random() < 0.5 else mask,
++        )
++
++    def partial(self) -> None:
++        if not self.requests:
++            return
++        rng = self.rng
++        request, rows, _ = rng.choice(self.requests)
++        group_id = rng.choice([*IDX_BUNDLE, 7])
++        size = IDX_GROUPS[group_id][0]
++        page = rng.randrange(len(rows[group_id]))
++        self.pools[group_id].cache_partial_block(
++            request,
++            rows[group_id][page],
++            page * size + 16 * rng.randint(1, size // 16 - 1),
++            group_id,
++            size,
++        )
++
++    def _random_slots(self) -> list[tuple[int, int]]:
++        rng = self.rng
++        slots = []
++        for _ in range(rng.randint(1, 30)):
++            block_id = rng.randrange(IDX_BLOCKS)
++            if rng.random() < 0.4:
++                slots.extend((g, block_id) for g in IDX_BUNDLE)
++            else:
++                slots.append((rng.randrange(len(IDX_GROUPS)), block_id))
++        slots += rng.sample(slots, len(slots) // 5)
++        rng.shuffle(slots)
++        return slots
++
++    def evict_slots(self) -> None:
++        slots = self._random_slots()
++        ref_pools = copy.deepcopy(self.pools)
++        expected = _evict_block_keys_reference(_index_coordinator(ref_pools), slots)
++        actual = KVCacheCoordinator.evict_block_keys(
++            _index_coordinator(self.pools), slots
++        )
++        assert actual == expected
++        assert _snapshot(self.pools) == _snapshot(ref_pools)
++        assert sorted(self.root.metrics_collector.evicted) == sorted(
++            ref_pools[0].metrics_collector.evicted
++        )
++        self.counts["evicted"] += actual
++
++    def evict_groups(self) -> None:
++        rng = self.rng
++        pool = rng.choice(_unique_pools(self.pools))
++        block_id = self._pick_block(pool).block_id
++        group_ids = rng.sample(range(len(IDX_GROUPS)), rng.randint(1, 4))
++        ref_pools = copy.deepcopy(self.pools)
++        ref_pool = ref_pools[next(g for g, p in self.pools.items() if p is pool)]
++        expected = sum(_evict_slot_reference(ref_pool, block_id, g) for g in group_ids)
++        assert pool.evict_block_groups_keys(block_id, group_ids) == expected
++        assert _snapshot(self.pools) == _snapshot(ref_pools)
++
++    def relocate(self) -> None:
++        pool = self.rng.choice(_unique_pools(self.pools))
++        moves = []
++        for _ in range(self.rng.randint(1, 6)):
++            src, dst = self._pick_block(pool), self._pick_block(pool)
++            moves.append((self._pick_key(pool, src), src, dst))
++        self.counts["relocated"] += pool.relocate_block_keys(moves)
++
++    def swap(self) -> None:
++        pool = self.rng.choice(_unique_pools(self.pools))
++        swaps = []
++        for _ in range(self.rng.randint(1, 6)):
++            # Production pairs are distinct pages of a private bundle.
++            a, b = self.rng.sample(pool.blocks[1:], 2)
++            key_a = self._pick_key(pool, a) if self.rng.random() < 0.9 else None
++            key_b = self._pick_key(pool, b) if self.rng.random() < 0.9 else None
++            swaps.append((key_a, a, key_b, b))
++        self.counts["swapped"] += pool.swap_block_keys(swaps)
++
++    def uncache_duplicate(self) -> None:
++        pool = self.rng.choice(_unique_pools(self.pools))
++        self.counts["uncached"] += pool.uncache_if_duplicate(self._pick_block(pool))
++
++    def evict_blocks(self) -> None:
++        self.root.evict_blocks(
++            set(self.rng.sample(range(1, IDX_BLOCKS), self.rng.randint(1, 8)))
++        )
++
++    def evict_all(self) -> None:
++        self.root.evict_all_cached_blocks()
++
++    def reset(self) -> None:
++        if self.rng.random() < 0.5:
++            while self.requests:
++                self.free_request()
++        if self.root.reset_prefix_cache():
++            assert all(not p.key_groups_by_block for p in _unique_pools(self.pools))
++            self.counts["reset"] += 1
++
++    def step(self) -> str:
++        ops = [
++            (self.new_request, 10),
++            (self.free_request, 4),
++            (self.full, 22),
++            (self.partial, 8),
++            (self.evict_slots, 14),
++            (self.evict_groups, 6),
++            (self.relocate, 8),
++            (self.swap, 10),
++            (self.uncache_duplicate, 6),
++            (self.evict_blocks, 3),
++            (self.evict_all, 0.5),
++            (self.reset, 0.5),
++        ]
++        op = self.rng.choices([o for o, _ in ops], weights=[w for _, w in ops])[0]
++        op()
++        return op.__name__
++
++
++@pytest.mark.parametrize("check", [False, True])
++@pytest.mark.parametrize("quota", [0.0, 0.4])
++@pytest.mark.parametrize("seed", range(6))
++def test_key_index_matches_block_keys_after_every_mutation(
++    seed, quota, check, monkeypatch
++):
++    monkeypatch.setattr(kv_cache_coordinator, "_KEY_INDEX_CHECK", check)
++    mismatched = kv_cache_coordinator._key_index_check_stats["mismatched_calls"]
++    sim = _IndexSim(seed, quota)
++    ops: Counter = Counter()
++    for _ in range(500):
++        ops[sim.step()] += 1
++        _assert_key_index(sim.pools)
++        _snapshot(sim.pools)
++    stats = kv_cache_coordinator._key_index_check_stats
++    assert stats["mismatched_calls"] == mismatched
++    # The walk reaches every entry point and leaves keys to evict.
++    assert all(sim.counts[k] for k in ("evicted", "relocated", "swapped"))
++    assert len(ops) >= 10
++
++
++@pytest.mark.parametrize("group_b", [1, 2])
++@pytest.mark.parametrize("primary", [False, True])
++def test_swap_fast_path_moves_indexed_keys(primary, group_b):
++    pool = BlockPool(8, enable_caching=True, hash_block_size=16)
++    a, b = pool.get_new_blocks(2)
++    key_a = make_block_hash_with_group_id(BlockHash(b"a" * 32), 1)
++    key_b = make_block_hash_with_group_id(BlockHash(b"b" * 32), group_b)
++    # Same-group partial and full keys on one block share an index entry.
++    twin = make_block_hash_with_group_id(BlockHash(b"t" * 32), 1)
++    if not primary:
++        pool._insert_block_hash(
++            make_block_hash_with_group_id(BlockHash(b"p" * 32), 3), a, 16
++        )
++        pool._insert_block_hash(
++            make_block_hash_with_group_id(BlockHash(b"q" * 32), 3), b, 16
++        )
++    pool._insert_block_hash(key_a, a, num_tokens=16)
++    pool._insert_block_hash(key_b, b, num_tokens=16)
++    pool._insert_block_hash(twin, b, num_tokens=8)
++
++    assert pool.swap_block_keys([(key_a, a, key_b, b)]) == 2
++
++    assert key_b in _keys_on(pool, a) and key_a in _keys_on(pool, b)
++    assert (a.block_hash == key_b) is primary
++    _assert_key_index({0: pool})
++
++
++def test_key_index_check_repairs_drift_and_evicts_without_the_index(monkeypatch):
++    monkeypatch.setattr(kv_cache_coordinator, "_KEY_INDEX_CHECK", True)
++    errors = []
++    monkeypatch.setattr(
++        kv_cache_coordinator.logger,
++        "error",
++        lambda msg, *args: errors.append(msg % args),
++    )
++    ref_coord, ref_pools, ref_metrics = _build(5)
++    new_coord, new_pools, new_metrics = _build(5)
++    root = new_pools[0]
++    block = next(b for b in root.blocks[1:] if len(_keys_on(root, b)) >= 2)
++    group_id = get_group_id(block.block_hash)
++    # Drift that would make the index skip a slot whose key must go.
++    del root.key_groups_by_block[block.block_id]
++    slots = [(group_id, block.block_id), (0, 1), (16, 2)]
++
++    expected = _evict_block_keys_reference(ref_coord, slots)
++    actual = KVCacheCoordinator.evict_block_keys(new_coord, slots)
++
++    assert actual == expected
++    assert _snapshot(new_pools) == _snapshot(ref_pools)
++    assert sorted(new_metrics.evicted) == sorted(ref_metrics.evicted)
++    assert len(errors) == 1 and "mismatch on 1 of" in errors[0]
++    _assert_key_index(new_pools)
+diff --git a/tests/v1/unified_kv/test_archive_scheduler.py b/tests/v1/unified_kv/test_archive_scheduler.py
+index 92f8a4f511..9d6f6f8b9f 100644
+--- a/tests/v1/unified_kv/test_archive_scheduler.py
++++ b/tests/v1/unified_kv/test_archive_scheduler.py
+@@ -89,6 +89,7 @@ class MockAllocator:
+                 hash_block_size=4,
+                 prefix_cache_quota_evictions=0,
+                 _cached_block_count_total=lambda: 0,
++                pending_free_refs={},
+             ),
+             scheduler_block_size=4,
+             single_type_managers=[
+@@ -101,6 +102,7 @@ class MockAllocator:
+             ],
+             find_longest_cache_hit=lambda hashes, tokens: (([], []), 0),
+         )
++        self.block_pool = self.coordinator.block_pool
+         self.rows = {}
+         self.allocations = []
+         self.cached = []
+--- /dev/null
++++ b/tests/v1/kv_connector/unit/test_post_dispatch.py
+@@ -0,0 +1,394 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""UNIFIED_KV_POST_DISPATCH: bookkeeping moved after the next dispatch.
++
++Each item must leave the same end state as running it in place; only when it
++happens changes.
++"""
++
++import copy
++import dataclasses
++from collections import Counter, deque
++from contextlib import nullcontext
++from types import SimpleNamespace
++
++import pytest
++
++from vllm.v1.core.block_pool import BlockPool
++from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
++from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
++from vllm.v1.engine.core import EngineCore
++from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
++from vllm.v1.request import RequestStatus
++from vllm.v1.unified_kv.config import (
++    POST_DISPATCH_ITEMS,
++    get_unified_kv_config,
++    post_dispatch_items,
++)
++
++from .utils import (
++    create_model_runner_output,
++    create_request,
++    create_scheduler,
++    create_vllm_config,
++)
++
++pytestmark = pytest.mark.cpu_test
++
++BLOCK = 16
++
++
++def _loaded_request(request_id, num_tokens, **kwargs):
++    request = create_request(
++        request_id=request_id, num_tokens=num_tokens, do_remote_prefill=True, **kwargs
++    )
++    # Remote block ids are per KV cache group.
++    request.kv_transfer_params["remote_block_ids"] = [
++        list(range(num_tokens // BLOCK + 1))
++    ]
++    return request
++
++
++def _scheduler(items=(), require_free=False):
++    scheduler = create_scheduler(create_vllm_config(block_size=BLOCK))
++    scheduler._post_dispatch_items = frozenset(items)
++    scheduler.kv_cache_manager.block_pool.require_free_cache_hits = require_free
++    return scheduler
++
++
++def _step(scheduler, **kv_output):
++    """schedule() -> dispatch -> post-dispatch work -> update_from_output()."""
++    scheduler_output = scheduler.schedule()
++    scheduler.run_post_dispatch_work()
++    scheduled = [scheduler.requests[r] for r in scheduler_output.num_scheduled_tokens]
++    if scheduled:
++        model_output = create_model_runner_output(scheduled, **kv_output)
++    else:
++        model_output = copy.deepcopy(EMPTY_MODEL_RUNNER_OUTPUT)
++        if kv_output:
++            model_output.kv_connector_output = KVConnectorOutput(**kv_output)
++    scheduler.update_from_output(scheduler_output, model_output)
++    return scheduler_output
++
++
++def _state(scheduler):
++    pool = scheduler.kv_cache_manager.block_pool
++    blocks = tuple(
++        (
++            block.block_id,
++            block.ref_cnt,
++            frozenset(
++                {
++                    *((block.block_hash,) if block.block_hash is not None else ()),
++                    *pool.cached_block_hashes_by_block.get(block.block_id, ()),
++                }
++            ),
++        )
++        for block in pool.blocks
++    )
++    free = frozenset(b.block_id for b in pool.free_block_queue.get_all_free_blocks())
++    requests = {
++        rid: (r.status, r.num_computed_tokens) for rid, r in scheduler.requests.items()
++    }
++    rows = [
++        {rid: [b.block_id for b in row] for rid, row in m.req_to_blocks.items()}
++        for m in scheduler.kv_cache_manager.coordinator.single_type_managers
++    ]
++    block_ids = {id(b): b.block_id for b in pool.blocks}
++    pending = {block_ids[k]: v for k, v in pool.pending_free_refs.items()}
++    return blocks, free, requests, rows, pending
++
++
++def test_post_dispatch_items_parse_and_validate():
++    base = {"UNIFIED_KV_CONSERVE_POOL": "0"}
++    assert get_unified_kv_config(base).post_dispatch == frozenset()
++    env = {**base, "UNIFIED_KV_POST_DISPATCH": " promote_keys, frees ,restore_keys"}
++    config = get_unified_kv_config(env)
++    assert config.post_dispatch == POST_DISPATCH_ITEMS
++    # Producer only.
++    assert post_dispatch_items(config) == frozenset()
++    producer = dataclasses.replace(config, role="producer")
++    assert post_dispatch_items(producer) == POST_DISPATCH_ITEMS
++    with pytest.raises(ValueError, match="UNIFIED_KV_POST_DISPATCH"):
++        get_unified_kv_config({**base, "UNIFIED_KV_POST_DISPATCH": "frees,evict"})
++
++
++def test_queue_runs_ready_work_after_dispatch_and_due_work_before_schedule():
++    scheduler = _scheduler()
++    ran = []
++    entry = scheduler.kv_cache_manager.new_step_starts
++
++    def new_step_starts():
++        ran.append("schedule")
++        entry()
++
++    scheduler.kv_cache_manager.new_step_starts = new_step_starts
++    scheduler.schedule()
++    scheduler._defer_to_post_dispatch(lambda: ran.append("this"))
++    scheduler._defer_to_post_dispatch(lambda: ran.append("next"), next_dispatch=True)
++    scheduler.run_post_dispatch_work()
++    assert ran == ["schedule", "this"]
++
++    # Never past its deadline: undone work runs as schedule() starts.
++    scheduler._defer_to_post_dispatch(lambda: ran.append("late"))
++    scheduler.schedule()
++    assert ran == ["schedule", "this", "late", "schedule"]
++    scheduler.run_post_dispatch_work()
++    assert ran[-1] == "next"
++
++    # Without a dispatch everything runs.
++    scheduler._defer_to_post_dispatch(lambda: ran.append("idle"), next_dispatch=True)
++    scheduler.run_post_dispatch_work(dispatched=False)
++    assert ran[-1] == "idle" and not scheduler._post_dispatch_queue
++
++
++@pytest.mark.parametrize("queue_fills", [False, True])
++def test_engine_runs_post_dispatch_work_between_dispatch_and_wait(queue_fills):
++    calls = []
++
++    class Future:
++        def result(self):
++            calls.append("wait")
++            return SimpleNamespace()
++
++    scheduler = SimpleNamespace(
++        has_requests=lambda: True,
++        should_drain_before_schedule=lambda: False,
++        schedule=lambda throttle: calls.append("schedule")
++        or SimpleNamespace(
++            total_num_scheduled_tokens=1, pending_structured_output_tokens=False
++        ),
++        get_grammar_bitmask=lambda output: None,
++        run_post_dispatch_work=lambda dispatched=True: calls.append(
++            ("post_dispatch", dispatched)
++        ),
++        update_from_output=lambda output, model_output: calls.append("update") or {},
++    )
++    executor = SimpleNamespace(
++        execute_model=lambda output, non_block: calls.append("execute") or Future(),
++        sample_tokens=lambda grammar, non_block: calls.append("sample") or Future(),
++    )
++    engine = SimpleNamespace(
++        batch_queue=deque(),
++        batch_queue_size=1 if queue_fills else 2,
++        scheduler=scheduler,
++        model_executor=executor,
++        is_ec_consumer=True,
++        is_pooling_model=False,
++        log_error_detail=lambda output: nullcontext(),
++        log_iteration_details=lambda output: nullcontext(),
++        _should_throttle_prefills=lambda: False,
++        _process_aborts_queue=lambda: None,
++        _flush_pending_peer_fetch_installs=lambda: None,
++    )
++
++    EngineCore.step_with_batch_queue(engine)
++
++    dispatch = ["schedule", "execute", "sample", ("post_dispatch", True)]
++    assert calls == (dispatch + ["wait", "update"] if queue_fills else dispatch)
++
++
++def test_promote_keys_registers_after_dispatch_and_before_a_free():
++    for abort in (False, True):
++        states = []
++        for items in ((), ("promote_keys",)):
++            scheduler = _scheduler(items)
++            request = _loaded_request(1, 3 * BLOCK + 8)
++            scheduler.add_request(request)
++            _step(scheduler)
++            _step(scheduler, finished_recving={request.request_id})
++            # Promote without scheduling it in the same step.
++            assert scheduler._try_promote_blocked_waiting_request(request)
++            pool = scheduler.kv_cache_manager.block_pool
++            keyed = len(pool.cached_block_hash_to_block)
++            assert keyed == (0 if items else 3)
++            if abort:
++                scheduler.finish_requests(
++                    request.request_id, RequestStatus.FINISHED_ABORTED
++                )
++            scheduler.run_post_dispatch_work()
++            assert len(pool.cached_block_hash_to_block) == 3
++            states.append(_state(scheduler))
++        assert states[0] == states[1]
++
++
++@pytest.mark.parametrize("items", [(), ("promote_keys",)])
++def test_promote_keys_lifecycle_end_state(items):
++    deferred = []
++
++    def run(items):
++        scheduler = _scheduler(items)
++        register = scheduler._register_promoted_keys
++
++        def counted(request_id):
++            deferred.append(request_id in scheduler._pending_promotions)
++            register(request_id)
++
++        scheduler._register_promoted_keys = counted
++        loaded = [
++            _loaded_request(i, n, common_prefix_len=2 * BLOCK)
++            for i, n in ((1, 3 * BLOCK + 8), (2, 4 * BLOCK))
++        ]
++        local = create_request(request_id=3, num_tokens=2 * BLOCK + 3)
++        for request in (*loaded, local):
++            scheduler.add_request(request)
++        trace = []
++        _step(scheduler)
++        _step(scheduler, finished_recving={r.request_id for r in loaded})
++        # Promoted and scheduled in one step; a request arriving behind them
++        # looks the prefix up.
++        follower = create_request(
++            request_id=4, num_tokens=3 * BLOCK, common_prefix_len=2 * BLOCK
++        )
++        scheduler.add_request(follower)
++        for _ in range(4):
++            output = _step(scheduler)
++            trace.append(
++                (
++                    sorted(output.num_scheduled_tokens.items()),
++                    sorted(
++                        (r.req_id, r.num_computed_tokens)
++                        for r in output.scheduled_new_reqs
++                    ),
++                )
++            )
++            scheduler.run_post_dispatch_work(dispatched=False)
++            trace.append(_state(scheduler))
++        return trace
++
++    trace = run(items)
++    # Both loaded requests had their registration queued; scheduled in the
++    # same step, their own allocation registered the keys first.
++    assert deferred == ([True, True] if items else [])
++    assert trace == run(())
++
++
++def test_frees_return_blocks_after_the_next_dispatch_with_the_same_end_state():
++    def run(items):
++        scheduler = _scheduler(items, require_free=True)
++        pool = scheduler.kv_cache_manager.block_pool
++        first = create_request(
++            request_id=1,
++            num_tokens=3 * BLOCK + 8,
++            max_tokens=1,
++            do_remote_decode=True,
++            common_prefix_len=3 * BLOCK,
++        )
++        scheduler.add_request(first)
++        _step(scheduler)
++        free_before = pool.get_num_free_blocks()
++        _step(scheduler, finished_sending={first.request_id})
++        # The request is gone at once; with the item on its blocks still are.
++        assert first.request_id not in scheduler.requests
++        held = pool.get_num_free_blocks() == free_before
++        assert held == bool(items)
++        assert bool(pool.pending_free_refs) == bool(items)
++        # The next step's prefix hit still sees those blocks as free.
++        second = create_request(
++            request_id=2,
++            num_tokens=3 * BLOCK + 8,
++            max_tokens=1,
++            do_remote_decode=True,
++            common_prefix_len=3 * BLOCK,
++        )
++        scheduler.add_request(second)
++        output = _step(scheduler)
++        assert not pool.pending_free_refs
++        hit = output.scheduled_new_reqs[0].num_computed_tokens
++        _step(scheduler, finished_sending={second.request_id})
++        _step(scheduler)
++        scheduler.run_post_dispatch_work(dispatched=False)
++        return _state(scheduler), hit
++
++    off, on = run(()), run(("frees",))
++    assert on == off
++    assert off[1] == 3 * BLOCK
++
++
++def test_restore_keys_register_then_pin_after_dispatch():
++    def run(items):
++        scheduler = _scheduler(items)
++        manager = scheduler.kv_cache_manager
++        pool = manager.block_pool
++        request = create_request(request_id=1, num_tokens=3 * BLOCK + 8, max_tokens=4)
++        scheduler.add_request(request)
++        _step(scheduler)
++        blocks = manager.coordinator.single_type_managers[0].req_to_blocks[
++            request.request_id
++        ]
++        for block in blocks:
++            pool._remove_cached_block_hashes(block)
++        log = []
++        connector = scheduler.connector
++        scheduler.unified_kv_archive_enabled = True
++        connector.advance_unified_kv_archives = lambda kvm, requests, reserved: (
++            log.append(("restored", kvm.restore_block_keys(request, [0])))
++        )
++        connector.take_unified_kv_finalized_prefixes = lambda: ("prefix",)
++        connector.on_unified_kv_finalized = lambda prefix: log.append(
++            ("pinned", prefix, len(pool.cached_block_hash_to_block))
++        )
++        scheduler.schedule()
++        during_schedule = list(log)
++        scheduler.run_post_dispatch_work()
++        return during_schedule, log, _state(scheduler)
++
++    (sched_off, log_off, state_off), (sched_on, log_on, state_on) = (
++        run(()),
++        run(("restore_keys",)),
++    )
++    assert sched_off == log_off == [("restored", 3), ("pinned", "prefix", 3)]
++    # Queued: nothing during schedule(), then the same order after dispatch.
++    assert sched_on == [("restored", 0)]
++    assert log_on == [("restored", 0), ("pinned", "prefix", 3)]
++    assert state_on == state_off
++
++
++def test_captured_frees_hold_blocks_only_for_done_holders():
++    pool = BlockPool(8, enable_caching=True, hash_block_size=BLOCK)
++    pool.require_free_cache_hits = True
++    namespace = pool.get_or_create_namespace(1, enable_caching=True)
++    block, other = pool.get_new_blocks(2)
++    ns_block = namespace.get_new_blocks(1)[0]
++    page = BlockHash(b"p" * 32)
++    pool._insert_block_hash(make_block_hash_with_group_id(page, 0), block, BLOCK)
++    namespace._insert_block_hash(
++        make_block_hash_with_group_id(page, 1), ns_block, BLOCK
++    )
++    assert pool.get_cached_block(page, [0, 1]) is None
++
++    captured: list = []
++    pool.capture_frees(captured)
++    pool.free_blocks([block])
++    namespace.free_blocks([ns_block])
++    pool.capture_frees(None)
++
++    assert (block.ref_cnt, ns_block.ref_cnt) == (1, 1)
++    assert pool.pending_free_refs == Counter({id(block): 1, id(ns_block): 1})
++    # As if already free: a hit may take them, and an export of another
++    # request with that prefix finds them stable.
++    assert pool.get_cached_block(page, [0, 1]) == [block, ns_block]
++    coordinator = SimpleNamespace(
++        single_type_managers=[
++            SimpleNamespace(
++                block_pool=pool, block_size=BLOCK, req_to_blocks={"r": [other]}
++            ),
++            SimpleNamespace(block_pool=namespace, block_size=BLOCK, req_to_blocks={}),
++        ],
++        _export_pins=Counter(),
++        block_pool=pool,
++    )
++    request = SimpleNamespace(request_id="r", block_hashes=[page])
++    ids, pins, relocated = KVCacheCoordinator.pin_export_blocks(
++        coordinator, request, BLOCK, [[True], [True]]
++    )
++    assert ids == ([block.block_id], [ns_block.block_id]) and relocated == 2
++    pool.touch([block])
++
++    pool.release_captured_frees(captured)
++    assert not pool.pending_free_refs
++    assert (block.ref_cnt, ns_block.ref_cnt) == (2, 1)
++    free_ids = {b.block_id for b in pool.free_block_queue.get_all_free_blocks()}
++    assert block.block_id not in free_ids and other.block_id not in free_ids
++    KVCacheCoordinator.release_export_blocks(coordinator, pins)
++    assert (block.ref_cnt, ns_block.ref_cnt) == (1, 0)

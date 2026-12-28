@@ -1,0 +1,179 @@
+--- a/vllm/v1/worker/gpu/pp_utils.py	2026-11-07 03:46:52.426282061 +0800
++++ b/vllm/v1/worker/gpu/pp_utils.py	2026-11-07 03:48:10.829903513 +0800
+@@ -29,6 +29,7 @@
+     # Snapshot of slot generation counters at receive time, used to
+     # detect requests aborted since then.
+     gen_at_receive_np: np.ndarray  # [num_reqs]
++    draft_tokens: torch.Tensor | None = None  # [num_reqs, num_speculative_steps]
+ 
+ 
+ def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
+@@ -64,6 +65,7 @@
+         self.is_last_rank = get_pp_group().is_last_rank
+         self.last_rank = get_pp_group().last_rank
+         self.max_sample_len = num_speculative_steps + 1
++        self.num_speculative_steps = num_speculative_steps
+         self.device = device
+         self.main_stream = torch.cuda.current_stream(device)
+         self.broadcast_stream = torch.cuda.Stream(device)
+@@ -89,7 +91,9 @@
+     def on_req_idx_freed(self, req_idx: int) -> None:
+         self.req_idx_gen_np[req_idx] += 1
+ 
+-    def get_prev_sampled_outputs(self) -> dict[str, torch.Tensor] | None:
++    def get_prev_sampled_outputs(
++        self, draft_tokens_to_update: torch.Tensor | None = None
++    ) -> dict[str, torch.Tensor] | None:
+         """Consume the entry from pp_size steps ago and wait for its recv event,
+         then filter out entries whose request was freed since `receive`.
+         """
+@@ -115,6 +119,18 @@
+             idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+ 
+         self.main_stream.wait_event(slot.event)
++        if slot.draft_tokens is not None and draft_tokens_to_update is not None:
++            draft_tokens = slot.draft_tokens
++            draft_idx_mapping = slot.idx_mapping
++            if exclude_mask.any():
++                keep = ~exclude_mask
++                keep_t = torch.as_tensor(keep, device=self.device)
++                draft_tokens = draft_tokens[keep_t]
++                draft_idx_mapping = async_copy_to_gpu(
++                    slot.idx_mapping_np[keep], device=self.device
++                )
++            draft_tokens_to_update[draft_idx_mapping] = draft_tokens
++
+         return dict(
+             sampled_tokens=slot.sampled_tokens,
+             num_sampled=slot.num_sampled,
+@@ -122,6 +138,23 @@
+             idx_mapping=idx_mapping,
+         )
+ 
++    def broadcast_drafts(
++        self, draft_tokens: torch.Tensor, input_batch: InputBatch
++    ) -> None:
++        """Broadcast draft proposals so non-last ranks can embed real token ids."""
++        assert self.is_last_rank
++        if compute_need_sampled_mask(input_batch) is None:
++            return
++        with torch.cuda.stream(self.broadcast_stream):
++            self.broadcast_stream.wait_stream(self.main_stream)
++            send = draft_tokens[input_batch.idx_mapping].contiguous()
++            # Must record the idx_mapping tensor since it was allocated
++            # on the main stream.
++            input_batch.idx_mapping.record_stream(self.broadcast_stream)
++            torch.distributed.broadcast(
++                send, src=self.last_rank, group=self.broadcast_group
++            )
++
+     def receive(self, input_batch: InputBatch) -> bool:
+         """Returns True iff sampled tokens need to be gathered from *all*
+         requests in the batch."""
+@@ -148,12 +181,25 @@
+             torch.distributed.broadcast(
+                 combined, src=self.last_rank, group=self.broadcast_group
+             )
++            draft_tokens = None
++            if self.num_speculative_steps > 0:
++                draft_tokens = torch.empty(
++                    num_reqs,
++                    self.num_speculative_steps,
++                    dtype=torch.int64,
++                    device=self.device,
++                )
++                torch.distributed.broadcast(
++                    draft_tokens, src=self.last_rank, group=self.broadcast_group
++                )
+             event = self.broadcast_stream.record_event()
+             num_sampled, num_rejected = combined.unbind(dim=0)
+             # Must record_stream since these were allocated on broadcast stream but
+             # later used on the main stream.
+             sampled_tokens.record_stream(self.main_stream)
+             combined.record_stream(self.main_stream)
++            if draft_tokens is not None:
++                draft_tokens.record_stream(self.main_stream)
+         self.queue[-1] = PendingRecv(
+             event,
+             sampled_tokens,
+@@ -163,6 +209,7 @@
+             input_batch.idx_mapping_np,
+             need_sampled_mask,
+             gen_at_receive_np,
++            draft_tokens,
+         )
+         return bool(need_sampled_mask.all())
+ 
+@@ -181,8 +228,12 @@
+         assert sampled_token_ids.dtype == torch.int64
+         with torch.cuda.stream(self.broadcast_stream):
+             self.broadcast_stream.wait_stream(self.main_stream)
++            send_tokens = torch.nn.functional.pad(
++                sampled_token_ids,
++                (0, self.max_sample_len - sampled_token_ids.shape[-1]),
++            )
+             torch.distributed.broadcast(
+-                sampled_token_ids.contiguous(),
++                send_tokens.contiguous(),
+                 src=self.last_rank,
+                 group=self.broadcast_group,
+             )
+--- a/vllm/v1/worker/gpu/model_runner.py	2026-11-07 03:46:52.426282061 +0800
++++ b/vllm/v1/worker/gpu/model_runner.py	2026-11-07 03:48:13.968888358 +0800
+@@ -759,7 +759,9 @@
+         # For non-last PP ranks, update decode requests with sampler output from
+         # the prior step in which they were scheduled (pp_size steps ago).
+         if self.pp_handler is not None:
+-            outputs = self.pp_handler.get_prev_sampled_outputs()
++            outputs = self.pp_handler.get_prev_sampled_outputs(
++                self.req_states.draft_tokens
++            )
+             if outputs is not None:
+                 self.postprocess_sampled(**outputs)
+ 
+@@ -1486,6 +1488,10 @@
+                 input_batch,
+                 self.req_states.draft_tokens[input_batch.idx_mapping],
+             )
++            if self.pp_handler is not None:
++                self.pp_handler.broadcast_drafts(
++                    self.req_states.draft_tokens, input_batch
++                )
+ 
+         # Post-step KV connector related operations.
+         kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
+--- a/vllm/config/speculative.py	2026-11-07 03:56:07.040610787 +0800
++++ b/vllm/config/speculative.py	2026-11-07 03:56:17.611560021 +0800
+@@ -1050,7 +1050,7 @@
+         This is mostly a copy of the target parallel config, except the tp_size.
+         """
+         draft_parallel_config = ParallelConfig(
+-            pipeline_parallel_size=target_parallel_config.pipeline_parallel_size,
++            pipeline_parallel_size=1,
+             tensor_parallel_size=speculative_draft_tensor_parallel_size,
+             distributed_executor_backend=target_parallel_config.distributed_executor_backend,
+             max_parallel_loading_workers=target_parallel_config.max_parallel_loading_workers,
+--- a/vllm/models/deepseek_v4/nvidia/mtp.py	2026-11-07 03:56:07.038610796 +0800
++++ b/vllm/models/deepseek_v4/nvidia/mtp.py	2026-11-07 03:56:21.476541461 +0800
+@@ -20,6 +20,7 @@
+ 
+ from vllm.config import VllmConfig
+ from vllm.distributed import (
++    get_pp_group,
+     get_tensor_model_parallel_rank,
+     get_tensor_model_parallel_world_size,
+ )
+@@ -370,6 +371,13 @@
+ 
+             spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
+             if spec_layer is None:
++                # The checkpoint has no MTP copy of the input embedding. Without
++                # PP the drafter shares the target's; under PP the last stage
++                # has none to share, so the drafter loads its own.
++                if name == "embed.weight" and get_pp_group().world_size > 1:
++                    param = params_dict["model.embed_tokens.weight"]
++                    param.weight_loader(param, loaded_weight)
++                    loaded_params.add("model.embed_tokens.weight")
+                 continue
+ 
+             name = _remap_weight_name(name)
