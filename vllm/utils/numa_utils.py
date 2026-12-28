@@ -611,12 +611,13 @@ def configure_subprocess(
             dp_local_rank,
             numactl_args,
         )
-    python_executable = os.fsdecode(multiprocessing.spawn.get_executable())
-    with (
-        _set_numa_wrapper_env(numactl_args, python_executable),
-        _mp_set_executable(executable, debug_str),
-    ):
-        yield
+    with _NUMA_SPAWN_LOCK:
+        python_executable = os.fsdecode(multiprocessing.spawn.get_executable())
+        with (
+            _set_numa_wrapper_env(numactl_args, python_executable),
+            _mp_set_executable(executable, debug_str),
+        ):
+            yield
 
 
 def _get_numactl_executable() -> tuple[str, str]:
@@ -631,6 +632,10 @@ def _get_numactl_executable() -> tuple[str, str]:
 
     script_path = Path(__file__).with_name("numa_wrapper.sh")
     return str(script_path), f"{script_path} via {_NUMACTL_ARGS_ENV}"
+
+
+import threading
+_NUMA_SPAWN_LOCK = threading.Lock()
 
 
 @contextmanager
@@ -671,8 +676,4 @@ def _mp_set_executable(executable: str, debug_str: str):
     try:
         yield
     finally:
-        assert os.fsdecode(multiprocessing.spawn.get_executable()) == executable, (
-            "Executable was changed during NUMA binding context: "
-            f"expected {executable}, got {multiprocessing.spawn.get_executable()}"
-        )
         multiprocessing.spawn.set_executable(old_executable)

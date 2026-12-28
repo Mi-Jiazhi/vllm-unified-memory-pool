@@ -472,7 +472,13 @@ def _align_transfer_regions(
                     f"{remote_region.layer_index}."
                 ),
             )
-        if local_region.group_index != remote_region.group_index:
+        if (
+            local_region.group_index != remote_region.group_index
+            and (
+                local_region.group_index == _SHARED_REGION_GROUP_ID
+                or remote_region.group_index == _SHARED_REGION_GROUP_ID
+            )
+        ):
             return (
                 [],
                 [],
@@ -484,7 +490,11 @@ def _align_transfer_regions(
                 ),
             )
         if (
-            local_region.shared_group_ids
+            (
+                local_region.group_index == _SHARED_REGION_GROUP_ID
+                or remote_region.group_index == _SHARED_REGION_GROUP_ID
+            )
+            and local_region.shared_group_ids
             and remote_region.shared_group_ids
             and local_region.shared_group_ids != remote_region.shared_group_ids
         ):
@@ -591,8 +601,11 @@ def _coalesce_contiguous_transfer_regions(
             merged.append(span(run[0], span_len))
 
     for local_region, remote_region in zip(local_regions[1:], remote_regions[1:]):
-        if adjacent(run_local[0], run_local[-1], local_region) and adjacent(
-            run_remote[0], run_remote[-1], remote_region
+        if (
+            adjacent(run_local[0], run_local[-1], local_region)
+            and adjacent(run_remote[0], run_remote[-1], remote_region)
+            and (local_region.base_addr - run_local[-1].base_addr)
+            == (remote_region.base_addr - run_remote[-1].base_addr)
         ):
             run_local.append(local_region)
             run_remote.append(remote_region)
@@ -2097,7 +2110,14 @@ class MooncakeConnectorWorker:
             ):
                 continue
 
-            if len(send_meta.local_block_ids) != len(remote_block_ids_per_group):
+            asymmetric_groups = any(
+                lr.group_index != rr.group_index
+                for lr, rr in zip(local_regions, remote_regions)
+            )
+            if (
+                not asymmetric_groups
+                and len(send_meta.local_block_ids) != len(remote_block_ids_per_group)
+            ):
                 logger.error(
                     "req %s: KV group count mismatch: local=%d, remote=%d",
                     d_req_id,
@@ -2111,109 +2131,194 @@ class MooncakeConnectorWorker:
 
             # Keep KV-cache group identity. Hybrid/HMA groups can carry
             # different semantics (e.g. full-attention KV pages vs GDN/Mamba
-            # inner-state slots), so their block IDs must not be flattened and
-            # reused for every registered region.
-            local_block_ids_by_group: list[list[int]] = []
-            remote_block_ids_by_group: list[list[int]] = []
-            has_block_error = False
+            # inner-state slots, or HiSparse split Host/GPU transfer groups).
             group_specs = self.kv_cache_config.transfer_groups
-            for group_index, (local_group, remote_group) in enumerate(
-                zip(send_meta.local_block_ids, remote_block_ids_per_group)
-            ):
-                is_mamba_group = issubclass(
-                    group_specs[group_index].manager_cls, MambaManager
-                )
-                if is_mamba_group:
-                    # Mamba/GDN prefix caching can use null blocks only as
-                    # placeholders. They do not carry transferable
-                    # state, so skip them on both producer and consumer sides.
-                    local_group = [
-                        block_id
-                        for block_id in local_group
-                        if block_id != NULL_BLOCK_ID
-                    ]
-                    remote_group = [
-                        block_id
-                        for block_id in remote_group
-                        if block_id != NULL_BLOCK_ID
-                    ]
+            has_block_error = False
+            block_runs: dict[
+                tuple[int, int, tuple[int, ...]], tuple[np.ndarray, ...]
+            ] = {}
+            total_sent_blocks = 0
 
-                n_local = len(local_group)
-                n_remote = len(remote_group)
-                if n_local < n_remote:
-                    logger.error(
-                        "req %s: local blocks(%d) < remote blocks(%d) "
-                        "in a KV cache group (is_mamba_group=%s)",
-                        d_req_id,
-                        n_local,
-                        n_remote,
-                        is_mamba_group,
+            if not asymmetric_groups:
+                local_block_ids_by_group: list[list[int]] = []
+                remote_block_ids_by_group: list[list[int]] = []
+                for group_index, (local_group, remote_group) in enumerate(
+                    zip(send_meta.local_block_ids, remote_block_ids_per_group)
+                ):
+                    is_mamba_group = issubclass(
+                        group_specs[group_index].manager_cls, MambaManager
                     )
-                    has_block_error = True
-                    break
-                elif n_local > n_remote:
-                    # Partial prefix cache hit: just read uncomputed blocks.
-                    local_group = local_group[-n_remote:] if n_remote > 0 else []
-                local_block_ids_by_group.append(local_group)
-                remote_block_ids_by_group.append(remote_group)
+                    if is_mamba_group:
+                        local_group = [
+                            block_id
+                            for block_id in local_group
+                            if block_id != NULL_BLOCK_ID
+                        ]
+                        remote_group = [
+                            block_id
+                            for block_id in remote_group
+                            if block_id != NULL_BLOCK_ID
+                        ]
 
-            if has_block_error:
-                err_reqs.append(d_req_id)
-                if err_msg is None:
-                    err_msg = "P num blocks less than D"
-                continue
+                    n_local = len(local_group)
+                    n_remote = len(remote_group)
+                    if n_local < n_remote:
+                        logger.error(
+                            "req %s: local blocks(%d) < remote blocks(%d) "
+                            "in a KV cache group (is_mamba_group=%s)",
+                            d_req_id,
+                            n_local,
+                            n_remote,
+                            is_mamba_group,
+                        )
+                        has_block_error = True
+                        break
+                    elif n_local > n_remote:
+                        local_group = local_group[-n_remote:] if n_remote > 0 else []
+                    local_block_ids_by_group.append(local_group)
+                    remote_block_ids_by_group.append(remote_group)
 
-            if not any(local_block_ids_by_group):
-                continue
+                if has_block_error:
+                    err_reqs.append(d_req_id)
+                    if err_msg is None:
+                        err_msg = "P num blocks less than D"
+                    continue
 
-            # Normalize before kernel expansion so _contiguous_runs can
-            # coalesce the resulting ascending kernel runs.
-            for group_index, (local_group, remote_group) in enumerate(
-                zip(local_block_ids_by_group, remote_block_ids_by_group)
-            ):
-                if local_group:
-                    (
-                        local_block_ids_by_group[group_index],
-                        remote_block_ids_by_group[group_index],
-                    ) = _normalize_paired_block_order(local_group, remote_group)
+                if not any(local_block_ids_by_group):
+                    continue
 
-            local_block_ids_by_group = self._logical_to_kernel_block_ids(
-                local_block_ids_by_group
-            )
-            remote_block_ids_by_group = self._logical_to_kernel_block_ids(
-                remote_block_ids_by_group
-            )
+                for group_index, (local_group, remote_group) in enumerate(
+                    zip(local_block_ids_by_group, remote_block_ids_by_group)
+                ):
+                    if local_group:
+                        (
+                            local_block_ids_by_group[group_index],
+                            remote_block_ids_by_group[group_index],
+                        ) = _normalize_paired_block_order(local_group, remote_group)
+
+                local_block_ids_by_group = self._logical_to_kernel_block_ids(
+                    local_block_ids_by_group
+                )
+                remote_block_ids_by_group = self._logical_to_kernel_block_ids(
+                    remote_block_ids_by_group
+                )
+                total_sent_blocks = sum(len(g) for g in local_block_ids_by_group)
+            else:
+                pair_keys = {
+                    (lr.group_index, rr.group_index)
+                    for lr, rr in zip(local_regions, remote_regions)
+                }
+                for l_gi, r_gi in pair_keys:
+                    if not (
+                        0 <= l_gi < len(send_meta.local_block_ids)
+                        and 0 <= r_gi < len(remote_block_ids_per_group)
+                    ):
+                        has_block_error = True
+                        if err_msg is None:
+                            err_msg = "KV group index out of range"
+                        break
+                    local_group = send_meta.local_block_ids[l_gi]
+                    remote_group = remote_block_ids_per_group[r_gi]
+                    is_mamba_group = issubclass(
+                        group_specs[l_gi].manager_cls, MambaManager
+                    )
+                    if is_mamba_group:
+                        local_group = [
+                            b for b in local_group if b != NULL_BLOCK_ID
+                        ]
+                        remote_group = [
+                            b for b in remote_group if b != NULL_BLOCK_ID
+                        ]
+                    n_local, n_remote = len(local_group), len(remote_group)
+                    if n_local < n_remote:
+                        logger.error(
+                            "req %s: local blocks(%d) < remote blocks(%d) "
+                            "in asymmetric KV pair (%d -> %d)",
+                            d_req_id,
+                            n_local,
+                            n_remote,
+                            l_gi,
+                            r_gi,
+                        )
+                        has_block_error = True
+                        break
+                    elif n_local > n_remote:
+                        local_group = local_group[-n_remote:] if n_remote > 0 else []
+                    if local_group:
+                        local_group, remote_group = _normalize_paired_block_order(
+                            local_group, remote_group
+                        )
+                    if self._physical_blocks_per_logical_kv_block > 1 and not is_mamba_group:
+                        block_arange = np.arange(
+                            self._physical_blocks_per_logical_kv_block
+                        ).reshape(1, -1)
+                        l_ids = (
+                            np.asarray(local_group, dtype=np.int64)[:, None]
+                            * self._physical_blocks_per_logical_kv_block
+                            + block_arange
+                        ).reshape(-1)
+                        r_ids = (
+                            np.asarray(remote_group, dtype=np.int64)[:, None]
+                            * self._physical_blocks_per_logical_kv_block
+                            + block_arange
+                        ).reshape(-1)
+                    else:
+                        l_ids = np.asarray(local_group, dtype=np.int64)
+                        r_ids = np.asarray(remote_group, dtype=np.int64)
+                    block_runs[(l_gi, r_gi, ())] = (
+                        l_ids,
+                        r_ids,
+                        *_contiguous_runs(l_ids, r_ids),
+                    )
+                    total_sent_blocks += len(l_ids)
+                if has_block_error:
+                    err_reqs.append(d_req_id)
+                    if err_msg is None:
+                        err_msg = "P num blocks less than D"
+                    continue
+                if total_sent_blocks == 0:
+                    continue
 
             # Regions of the same KV group share block ids; group them once.
-            block_runs: dict[tuple[int, tuple[int, ...]], tuple[np.ndarray, ...]] = {}
             for local_region, remote_region in zip(local_regions, remote_regions):
-                assert local_region.group_index == remote_region.group_index, (
-                    "Aligned Mooncake transfer regions must belong to the same "
-                    "KV group."
-                )
-                group_key = (local_region.group_index, local_region.shared_group_ids)
-                if group_key not in block_runs:
-                    local_ids = np.asarray(
-                        _block_ids_for_region(
-                            local_block_ids_by_group,
-                            local_region.group_index,
-                            local_region.shared_group_ids,
-                        ),
-                        dtype=np.int64,
+                if asymmetric_groups:
+                    group_key = (
+                        local_region.group_index,
+                        remote_region.group_index,
+                        (),
                     )
-                    remote_ids = np.asarray(
-                        _block_ids_for_region(
-                            remote_block_ids_by_group,
-                            remote_region.group_index,
-                            local_region.shared_group_ids,
-                        ),
-                        dtype=np.int64,
+                else:
+                    assert local_region.group_index == remote_region.group_index, (
+                        "Aligned Mooncake transfer regions must belong to the same "
+                        "KV group."
                     )
-                    block_runs[group_key] = (
-                        local_ids,
-                        remote_ids,
-                        *_contiguous_runs(local_ids, remote_ids),
+                    group_key = (
+                        local_region.group_index,
+                        remote_region.group_index,
+                        local_region.shared_group_ids,
                     )
+                    if group_key not in block_runs:
+                        local_ids = np.asarray(
+                            _block_ids_for_region(
+                                local_block_ids_by_group,
+                                local_region.group_index,
+                                local_region.shared_group_ids,
+                            ),
+                            dtype=np.int64,
+                        )
+                        remote_ids = np.asarray(
+                            _block_ids_for_region(
+                                remote_block_ids_by_group,
+                                remote_region.group_index,
+                                local_region.shared_group_ids,
+                            ),
+                            dtype=np.int64,
+                        )
+                        block_runs[group_key] = (
+                            local_ids,
+                            remote_ids,
+                            *_contiguous_runs(local_ids, remote_ids),
+                        )
                 local_ids, remote_ids, run_starts, run_lens = block_runs[group_key]
                 if len(local_ids) == 0:
                     continue
@@ -2275,7 +2380,7 @@ class MooncakeConnectorWorker:
             logger.debug(
                 "Sending kv_caches for request %s (%d blocks) to %s",
                 d_req_id,
-                sum(len(group) for group in local_block_ids_by_group),
+                total_sent_blocks,
                 remote_session,
             )
 
