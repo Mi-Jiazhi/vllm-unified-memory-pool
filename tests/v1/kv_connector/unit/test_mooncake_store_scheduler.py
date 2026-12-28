@@ -3,6 +3,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
     LoadSpec,
     ReqMeta,
@@ -215,6 +217,7 @@ def test_pending_load_does_not_co_queue_save():
         scheduler,
         num_tokens=48,
         block_hashes=[b"h0", b"h1", b"h2"],
+        kv_transfer_params=None,
     )
     scheduler.load_specs["req-0"] = LoadSpec(
         vllm_cached_tokens=0,
@@ -237,6 +240,71 @@ def test_pending_load_does_not_co_queue_save():
     # waiting for a finished_sending that will never come.
     tracker = scheduler._request_trackers["req-0"]
     assert tracker.num_saved_tokens == 0
+
+
+def test_declined_pending_load_queues_nothing():
+    # Another connector won the request (MultiConnector passed us no blocks
+    # and no external tokens). Queuing a save of our hit would leave a
+    # zero-job stored request that reports the request done sending at its
+    # finish, which frees the blocks the winning connector still holds.
+    scheduler = _make_bare_scheduler()
+    scheduler._save_on_finalize = True
+    scheduler._pending_handoff_exports = []
+    scheduler._pending_exports = []
+    scheduler._handoff_exports = {}
+    scheduler._checkpoint_stats = {}
+    _make_pending_load_unfinished_request(
+        scheduler,
+        num_tokens=48,
+        block_hashes=[b"h0", b"h1", b"h2"],
+        block_ids=(),
+    )
+    scheduler.load_specs["req-0"] = LoadSpec(
+        vllm_cached_tokens=0,
+        kvpool_cached_tokens=32,
+        can_load=False,
+    )
+
+    meta = scheduler.build_connector_meta(_make_pending_load_scheduler_output())
+
+    assert meta.requests == []
+    assert "req-0" not in scheduler._request_trackers
+    assert "req-0" not in scheduler.load_specs
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "remote_decode", "expected_hit"),
+    [
+        (65, True, 48),  # a hit of 64 would leave the last token alone
+        (65, False, 64),  # only a producer handoff needs the top-k
+        (66, True, 64),
+        (64, True, 48),
+    ],
+)
+def test_producer_hit_never_leaves_one_token(num_tokens, remote_decode, expected_hit):
+    """The cap must bound the lookup itself: the store holds window-group
+    blocks only near export points, so only a looked-up hit is loadable."""
+    lookups = []
+    scheduler = _make_bare_scheduler()
+    scheduler.load_async = True
+    scheduler.lookup_prefetch = True
+    scheduler.client = SimpleNamespace(
+        prefetch=lambda request_id, token_len, block_hashes: lookups.append(token_len),
+        lookup=lambda request_id, token_len, block_hashes, **kwargs: (
+            lookups.append(token_len) or token_len
+        ),
+    )
+    request = SimpleNamespace(
+        request_id="req-0",
+        num_tokens=num_tokens,
+        block_hashes=[],
+        kv_transfer_params={"do_remote_decode": remote_decode},
+    )
+
+    scheduler.on_new_request(request)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (expected_hit, True)
+    assert lookups == [expected_hit, expected_hit]
+    assert scheduler.load_specs["req-0"].kvpool_cached_tokens == expected_hit
 
 
 def _make_resumed_unfinished_request(
@@ -501,6 +569,7 @@ def test_full_external_hit_keeps_kvpool_cached_tokens_block_aligned():
         request_id="req-0",
         num_tokens=48,
         block_hashes=[b"h0", b"h1", b"h2"],
+        kv_transfer_params=None,
     )
 
     need_to_allocate, load_async = scheduler.get_num_new_matched_tokens(
@@ -530,6 +599,7 @@ def test_full_external_hit_with_full_local_hit_skips_load():
         request_id="req-0",
         num_tokens=48,
         block_hashes=[b"h0", b"h1", b"h2"],
+        kv_transfer_params=None,
     )
 
     need_to_allocate, load_async = scheduler.get_num_new_matched_tokens(

@@ -48,6 +48,10 @@ from vllm.v1.unified_kv.early_install import (
     permute_rows,
 )
 from vllm.v1.unified_kv.handoff import get_unified_kv_request_handoff
+from vllm.v1.unified_kv.import_handoff import (
+    imported_warm_pages,
+    is_unified_kv_import,
+)
 from vllm.v1.unified_kv.static_transfer import (
     StaticWarmTransferSpec,
     build_static_warm_group_transfer_plan,
@@ -762,7 +766,21 @@ class NixlBaseConnectorScheduler:
         geometry = _producer_layer_geometry(self)
         partial_layers = geometry.partial_layers
         candidates = self._unified_kv_warm_candidates.pop(request.request_id, {})
-        warm_pages_by_layer = _finalize_producer_warm_pages(self, request, candidates)
+        if is_unified_kv_import(request.kv_transfer_params):
+            # Validated at admission (Scheduler._reject_invalid_unified_kv_import).
+            warm_pages_by_layer = imported_warm_pages(
+                request.kv_transfer_params, geometry, request.num_prompt_tokens
+            )
+            logger.info(
+                "UKV import handoff: request=%s prompt=%d warm_pages=%d",
+                request.request_id,
+                request.num_prompt_tokens,
+                sum(pages.size for pages in warm_pages_by_layer.values()),
+            )
+        else:
+            warm_pages_by_layer = _finalize_producer_warm_pages(
+                self, request, candidates
+            )
         handoff = build_unified_kv_request_handoff(
             request_id=request.request_id,
             candidates={},

@@ -87,6 +87,10 @@ from vllm.v1.unified_kv.config import (
 from vllm.v1.unified_kv.decode_cache import AdmissionPlan
 from vllm.v1.unified_kv.finalize import UnifiedKVHandoffPrefix
 from vllm.v1.unified_kv.handoff import get_unified_kv_request_handoff
+from vllm.v1.unified_kv.import_handoff import (
+    imported_warm_pages,
+    is_unified_kv_import,
+)
 from vllm.v1.unified_kv.policy import UnifiedKVPolicyMap
 from vllm.v1.unified_kv.replacement import (
     ReplacementTransaction,
@@ -346,6 +350,14 @@ class Scheduler(SchedulerInterface):
             unified_kv_config.load_lookahead_min_free_blocks
         )
         self._post_dispatch_items = post_dispatch_items(unified_kv_config)
+        # A producer's handoff needs the warm top-k of its last prompt token,
+        # which the sparse indexer records for prefill rows only.
+        self._avoid_one_token_final_chunk = (
+            unified_kv_config.role == "producer"
+            and unified_kv_config.uses_partial_warm_policy
+        )
+        # Built on the first imported request (see import_handoff.py).
+        self._import_geometry = None
         # Number of schedule() calls so far.
         self._num_schedules = 0
         # FIFO of (ready, due, work): work may run once the batch of schedule()
@@ -536,8 +548,36 @@ class Scheduler(SchedulerInterface):
             self.unified_kv_require_handoff
             and params is not None
             and params.get("do_remote_decode")
+            and not is_unified_kv_import(params)
             and self._has_unified_kv_partial_policy()
         )
+
+    def _reject_invalid_unified_kv_import(
+        self, request: Request, request_error_ids: list[str]
+    ) -> bool:
+        """Fail an imported request whose source handoff does not fit here."""
+        if self._import_geometry is None:
+            from vllm.v1.unified_kv.c4a_permutation import (
+                build_producer_layer_geometry,
+            )
+
+            self._import_geometry = build_producer_layer_geometry(
+                get_unified_kv_config(), self.kv_cache_config
+            )
+        try:
+            imported_warm_pages(
+                request.kv_transfer_params,
+                self._import_geometry,
+                request.num_prompt_tokens,
+            )
+        except ValueError as exc:
+            request_id = request.request_id
+            logger.error("Unified KV import of %r rejected: %s", request_id, exc)
+            self._pending_request_errors[request_id] = request
+            request_error_ids.append(request_id)
+            self.finish_requests(request_id, RequestStatus.FINISHED_ERROR)
+            return True
+        return False
 
     def _finish_missing_unified_kv_handoff(
         self,
@@ -627,6 +667,11 @@ class Scheduler(SchedulerInterface):
             throttle_prefills and not self.prefill_capacity_bound
         ) and any(not r.is_prefill_chunk for r in self.running)
 
+        # Running prefill chunks would spend the whole budget and keep imported
+        # requests, which compute one token once their KV lands, behind them.
+        import_reserve = min(self._num_imports_ready_to_compute(), token_budget)
+        token_budget -= import_reserve
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -677,6 +722,9 @@ class Scheduler(SchedulerInterface):
                 - request.num_computed_tokens
                 - self.num_sampled_tokens_per_step,
             )
+            num_new_tokens = self._cap_before_one_token_final_chunk(
+                request, request.num_computed_tokens, num_new_tokens
+            )
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
@@ -713,6 +761,7 @@ class Scheduler(SchedulerInterface):
                 # 3. The encoder cache is exhausted.
                 # 4. Insufficient budget for a block-aligned chunk in hybrid
                 #    models with mamba cache mode \"align\".
+                # 5. The chunk would leave a producer one prompt token.
                 # NOTE(woosuk): Here, by doing `continue` instead of `break`,
                 # we do not strictly follow the FCFS scheduling policy and
                 # allow the lower-priority requests to be scheduled.
@@ -839,6 +888,8 @@ class Scheduler(SchedulerInterface):
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
+        token_budget += import_reserve
+
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
             step_skipped_waiting = create_request_queue(self.policy)
@@ -848,13 +899,10 @@ class Scheduler(SchedulerInterface):
 
             while self.waiting or self.skipped_waiting:
                 prefetch_only = token_budget <= 0
-                if prefetch_only:
-                    if lookahead_tokens is None:
-                        lookahead_tokens = self._load_lookahead_tokens(
-                            num_scheduled_tokens, step_skipped_waiting
-                        )
-                    if lookahead_tokens <= 0:
-                        break
+                if prefetch_only and lookahead_tokens is None:
+                    lookahead_tokens = self._load_lookahead_tokens(
+                        num_scheduled_tokens, step_skipped_waiting
+                    )
                 if len(self.running) == self.max_num_running_reqs:
                     break
 
@@ -863,6 +911,16 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+
+                if (
+                    prefetch_only
+                    and lookahead_tokens is not None
+                    and lookahead_tokens <= 0
+                    and not is_unified_kv_import(request.kv_transfer_params)
+                ):
+                    # An import computes one token after its transfer, so the
+                    # compute window pacing other loads does not hold it back.
+                    break
 
                 handoff = get_unified_kv_request_handoff(
                     request.kv_transfer_params,
@@ -919,8 +977,20 @@ class Scheduler(SchedulerInterface):
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
+                    if is_unified_kv_import(request.kv_transfer_params):
+                        if self._reject_invalid_unified_kv_import(
+                            request, request_error_ids
+                        ):
+                            continue
+                        # The source producer's blocks cover the whole prompt;
+                        # a partial local hit would pull only its tail, a path
+                        # the packed layout has never exercised.
+                        new_computed_blocks = (
+                            self.kv_cache_manager.empty_kv_cache_blocks
+                        )
+                        num_new_local_computed_tokens = 0
                     # Get locally-cached tokens.
-                    if (
+                    elif (
                         self.connector is not None
                         and self.has_mamba_layers
                         and isinstance(
@@ -1084,6 +1154,11 @@ class Scheduler(SchedulerInterface):
 
                     num_new_tokens = min(num_new_tokens, token_budget)
                     assert num_new_tokens > 0
+                    num_new_tokens = self._cap_before_one_token_final_chunk(
+                        request, num_computed_tokens, num_new_tokens
+                    )
+                    if num_new_tokens == 0:
+                        break
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
@@ -3251,6 +3326,18 @@ class Scheduler(SchedulerInterface):
             and request.request_id not in self.finished_recving_kv_req_ids
         )
 
+    def _num_imports_ready_to_compute(self) -> int:
+        """Imported requests whose KV has landed, each owing one token."""
+        count = 0
+        for request in self.skipped_waiting:
+            if not is_unified_kv_import(request.kv_transfer_params):
+                continue
+            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                count += request.request_id in self.finished_recving_kv_req_ids
+            elif request.num_computed_tokens > 0:
+                count += 1
+        return count
+
     def _load_lookahead_tokens(
         self,
         num_scheduled_tokens: dict[str, int],
@@ -3475,6 +3562,24 @@ class Scheduler(SchedulerInterface):
     def get_kv_connector(self) -> KVConnectorBase_V1 | None:
         return self.connector
 
+    def _cap_before_one_token_final_chunk(
+        self, request: Request, num_computed_tokens: int, num_new_tokens: int
+    ) -> int:
+        """Shorten a producer prefill chunk that would leave one prompt token.
+
+        The sparse indexer takes a one-token chunk for a decode row and records
+        no warm top-k for it, which the handoff and C4A permutation need.
+        """
+        if (
+            not self._avoid_one_token_final_chunk
+            or num_computed_tokens + num_new_tokens != request.num_prompt_tokens - 1
+        ):
+            return num_new_tokens
+        params = request.kv_transfer_params
+        if not (params and params.get("do_remote_decode")):
+            return num_new_tokens
+        return num_new_tokens - 1
+
     @staticmethod
     def _runs_final_producer_chunk(request: Request, num_new_tokens: int) -> bool:
         """Whether this step is the producer request's last forward here."""
@@ -3482,8 +3587,13 @@ class Scheduler(SchedulerInterface):
         if not start < request.num_prompt_tokens <= start + num_new_tokens:
             return False
         params = request.kv_transfer_params
-        return bool(params and params.get("do_remote_decode")) and (
-            request.max_tokens == 1
+        # An imported request's last step recomputes one token, which yields no
+        # warm top-k to permute or install early by; its handoff reuses the
+        # source producer's warm pages instead.
+        return (
+            bool(params and params.get("do_remote_decode"))
+            and request.max_tokens == 1
+            and not is_unified_kv_import(params)
         )
 
     def _queue_unified_kv_early_installs(
@@ -3734,7 +3844,8 @@ class Scheduler(SchedulerInterface):
         """
         assert self.connector is not None
 
-        if request.request_id in self.failed_recving_kv_req_ids:
+        load_failed = request.request_id in self.failed_recving_kv_req_ids
+        if load_failed:
             # Request had KV load failures; num_computed_tokens was already
             # updated in _update_requests_with_invalid_blocks
             if request.num_computed_tokens:
@@ -3767,6 +3878,14 @@ class Scheduler(SchedulerInterface):
             if request.num_computed_tokens == request.num_tokens:
                 request.num_computed_tokens = request.num_tokens - 1
 
+        if is_unified_kv_import(request.kv_transfer_params):
+            logger.info(
+                "UKV import loaded: request=%s prompt=%d computed=%d failed=%s",
+                request.request_id,
+                request.num_prompt_tokens,
+                request.num_computed_tokens,
+                load_failed,
+            )
         self.finished_recving_kv_req_ids.remove(request.request_id)
 
     def _register_promoted_keys(self, request_id: str) -> None:
@@ -3898,6 +4017,11 @@ class Scheduler(SchedulerInterface):
                 self.finished_recving_kv_req_ids.add(req_id)
             else:
                 assert RequestStatus.is_finished(req.status)
+                logger.info(
+                    "KV recv of finished request %s (%s) completed; freeing it",
+                    req_id,
+                    req.status,
+                )
                 self._free_blocks(self.requests[req_id])
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
@@ -3912,6 +4036,8 @@ class Scheduler(SchedulerInterface):
                     self.requests[req_id].status,
                 )
             assert req_id in self.requests
+            if is_unified_kv_import(self.requests[req_id].kv_transfer_params):
+                logger.info("UKV import released: request=%s", req_id)
             self._free_blocks(self.requests[req_id])
 
     def _apply_unified_kv_swapped_block_evictions(self) -> None:

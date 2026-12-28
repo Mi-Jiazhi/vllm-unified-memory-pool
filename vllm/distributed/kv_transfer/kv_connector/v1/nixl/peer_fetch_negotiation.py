@@ -74,6 +74,21 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _PAGE_HASH = os.environ.get("UNIFIED_KV_PAGE_HASH") == "1"
+# UNIFIED_KV_OWNER_TRACE=1 logs page-table installs and every owner-binding
+# decision, each (request, outcome) once.
+_OWNER_TRACE = os.environ.get("UNIFIED_KV_OWNER_TRACE") == "1"
+_owner_traced: set[tuple[int, str]] = set()
+
+
+def _trace_owner(prefill_request_id: int, outcome: str, detail: str = "") -> None:
+    key = (int(prefill_request_id), outcome)
+    if key in _owner_traced:
+        return
+    _owner_traced.add(key)
+    logger.info(
+        "UKV owner trace: request=%d %s %s", prefill_request_id, outcome, detail
+    )
+
 
 # How long a consumer waits for READY/REJECT before resending UKV_GPU_REGISTER.
 # The producer's answer can take seconds (handshake-back plus copy-engine
@@ -368,6 +383,11 @@ class PeerFetchNegotiator:
                 for request_id, generation in to_bind
             ],
         }
+        if _OWNER_TRACE:
+            for request_id, generation in to_bind:
+                _trace_owner(
+                    request_id, "bind_sent", f"gen={generation} to={engine_id}"
+                )
         self._send(agent_name, UKV_GPU_OWNER_BIND, payload)
         self._owner_bind_sent.update(request_id for request_id, _ in to_bind)
         return False
@@ -561,6 +581,8 @@ class PeerFetchNegotiator:
             request_id = int(item["prefill_request_id"])
             self._owner_bind_sent.add(request_id)
             self._owner_bound.add(request_id)
+            if _OWNER_TRACE:
+                _trace_owner(request_id, "bound")
 
     def _handle_owner_reject(self, notif: bytes) -> None:
         payload = _decode(UKV_GPU_OWNER_REJECT, notif)
@@ -775,6 +797,9 @@ class PeerFetchNegotiator:
         consumer_rank = _consumer_worker_rank(payload, consumer_tp_size)
         agent_name = self._consumer_agent(payload)
         if agent_name is None:
+            if _OWNER_TRACE:
+                for item in payload.get("bindings") or ():
+                    _trace_owner(item["prefill_request_id"], "no_consumer_agent")
             return
         export_gate = peek_handoff_export_gate()
         with self._hosts_lock:
@@ -851,12 +876,18 @@ class PeerFetchNegotiator:
                     # kernel cannot resolve (UKV_FAULT_UNKNOWN_REQUEST_ID
                     # after its retry budget); leaving the id unbound makes
                     # the consumer stay on the host path and retry next step.
+                    if _OWNER_TRACE:
+                        _trace_owner(request_id, "skip_no_rows")
                     continue
                 if export_gate is not None and not export_gate.may_bind(request_id):
                     # A handoff export is still reading this request's pages
                     # on this rank, and the binding is what lets writebacks
                     # rewrite them. The consumer retries next step.
+                    if _OWNER_TRACE:
+                        _trace_owner(request_id, "skip_export_gate")
                     continue
+                if _OWNER_TRACE:
+                    _trace_owner(request_id, "accepted", f"gen={generation}")
                 self._request_owners[request_id] = (
                     consumer_engine_id,
                     consumer_rank,
@@ -1455,6 +1486,11 @@ class PeerFetchNegotiator:
         """
         if not (installs or removals or export_holds or export_hold_cancels):
             return
+        if _OWNER_TRACE:
+            for prefill_request_id in installs:
+                _trace_owner(prefill_request_id, "installed")
+            for prefill_request_id in removals:
+                _trace_owner(prefill_request_id, "removed")
         # Forget first: a request retired and held again under a new id in
         # one update keeps its engine request id, which keys the gate too.
         forgotten = (*export_hold_cancels, *removals)
@@ -1647,6 +1683,11 @@ class PeerFetchNegotiator:
         """Forget the consumer-side binding after terminal request cleanup."""
         self._owner_bind_sent.discard(int(prefill_request_id))
         self._owner_bound.discard(int(prefill_request_id))
+
+    def serves_consumer(self, engine_id: str) -> bool:
+        """Whether this worker hosts a copy engine for consumer ``engine_id``."""
+        with self._hosts_lock:
+            return engine_id in self._hosts
 
     def _consumer_agent(self, payload: dict[str, Any]) -> str | None:
         engine_id = str(payload.get("consumer_engine_id", ""))

@@ -224,7 +224,13 @@ class MooncakeStoreScheduler:
 
     def _lookup_tokens(self, request: Request) -> int:
         # Look up against the full prefill range, not just the prompt.
-        return request.num_tokens // self._block_size * self._block_size
+        num_tokens = request.num_tokens
+        if (request.kv_transfer_params or {}).get("do_remote_decode"):
+            # A producer hands off the warm top-k of its last prompt token,
+            # which the sparse indexer records for prefill rows only: that
+            # token must not be computed alone.
+            num_tokens -= 2
+        return num_tokens // self._block_size * self._block_size
 
     def on_new_request(self, request: Request) -> None:
         if not self.lookup_prefetch:
@@ -844,7 +850,10 @@ class MooncakeStoreScheduler:
         ) in self._unfinished_requests.items():
             if request_id not in request_ids and request_id not in cached_reqs.req_ids:
                 load_spec = self.load_specs.pop(request_id, None)
-                if not load_spec:
+                if not load_spec or not load_spec.can_load:
+                    # A declined hit (another connector loads the request) has
+                    # nothing to load and no blocks of ours to save; a save
+                    # here would report the request done sending at its finish.
                     continue
                 num_tokens_to_compute = load_spec.kvpool_cached_tokens
                 request_tracker = RequestTracker(

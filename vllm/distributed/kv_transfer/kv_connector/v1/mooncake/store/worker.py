@@ -78,6 +78,8 @@ from .metrics import MooncakeStoreConnectorStats
 
 logger = init_logger(__name__)
 
+_SAVE_TRACE = os.environ.get("UNIFIED_KV_OWNER_TRACE") == "1"
+
 # Test only (gate smoke): stall every handoff export this long after it
 # claimed the gate and before it reads a page.
 _INJECT_HANDOFF_PUT_DELAY_S = (
@@ -1676,6 +1678,15 @@ class MooncakeStoreWorker:
                 assert self.kv_send_thread is not None
                 if request.is_export:
                     self._export_ids.add(request.req_id)
+                if _SAVE_TRACE:
+                    logger.info(
+                        "Mooncake save trace: req=%s export=%s handoff_of=%s "
+                        "tokens=%d",
+                        request.req_id,
+                        request.is_export,
+                        request.handoff_of,
+                        request.token_len_chunk,
+                    )
                 self.kv_send_thread.add_stored_request(request.req_id)
                 if request.handoff_of is not None:
                     self.kv_send_thread.add_priority_request(request)

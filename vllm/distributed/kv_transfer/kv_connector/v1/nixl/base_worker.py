@@ -3488,10 +3488,15 @@ class NixlBaseConnectorWorker:
             if meta.remote is not None
         }
         archive = getattr(self, "_archive", None)
+        negotiator = getattr(self, "_peer_fetch_negotiator", None)
         for eid, last_active in list(self._engine_last_active.items()):
             if eid in active_demand_engines:
                 continue
             if archive is not None and archive.holds_engine(eid):
+                continue
+            if negotiator is not None and negotiator.serves_consumer(eid):
+                # A consumer of ours never shows up as a read; its agent is
+                # where owner bindings and terminal replies go.
                 continue
             if now - last_active > self._engine_ttl:
                 self._cleanup_remote_engine(eid)

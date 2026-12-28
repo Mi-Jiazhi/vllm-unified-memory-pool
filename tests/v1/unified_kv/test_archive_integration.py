@@ -640,6 +640,7 @@ def test_handoff_keeps_partial_prompt_tail_warm_within_budget(
         request_id="request",
         num_prompt_tokens=prompt_tokens,
         request_generation=0,
+        kv_transfer_params=None,
     )
     handoff = NixlBaseConnectorScheduler._build_unified_kv_producer_handoff(
         scheduler, request, ([1, 2, 3],)

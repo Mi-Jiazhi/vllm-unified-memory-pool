@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _READ_TRACE = os.environ.get("UNIFIED_KV_READ_TRACE") == "1"
+_OWNER_TRACE = os.environ.get("UNIFIED_KV_OWNER_TRACE") == "1"
 _PAGE_HASH = os.environ.get("UNIFIED_KV_PAGE_HASH") == "1"
 _PAGE_HASH_ALL = os.environ.get("UNIFIED_KV_PAGE_HASH_ALL") == "1"
 # Descriptors per posted piece of a static warm READ (0 = one post). Posting
@@ -1193,8 +1194,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         assert self.transfer_topo is not None
         notified_req_ids: set[str] = set()
         negotiator = self._peer_fetch_negotiator
-        for notifs in self.nixl_wrapper.get_new_notifs().values():
+        for sender, notifs in self.nixl_wrapper.get_new_notifs().items():
             for notif in notifs:
+                if _OWNER_TRACE and not notif.startswith((b"HB:", b"UKV_")):
+                    logger.info("UKV notif trace: from=%s msg=%r", sender, notif[:120])
                 # §9 messages carry msgpack, so they must be claimed before the
                 # request-id decoding below.
                 archive = getattr(self, "_archive", None)

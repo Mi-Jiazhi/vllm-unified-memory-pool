@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+import os
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -46,6 +47,8 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+_FINISHED_TRACE = os.environ.get("UNIFIED_KV_OWNER_TRACE") == "1"
 
 
 @dataclass
@@ -337,6 +340,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             sending, recving = c.get_finished(finished_req_ids)
             if not recving and not sending:
                 continue
+            if _FINISHED_TRACE and sending:
+                logger.info(
+                    "MultiConnector finished trace: %s sending=%s",
+                    type(c).__name__,
+                    sorted(sending),
+                )
             # Aggregate finished recving request ids.
             finished_recving.update(recving or ())
             # Aggregate finished sending request ids - only include

@@ -9,6 +9,7 @@ import textwrap
 import time
 import uuid
 from collections import defaultdict
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -2142,6 +2143,25 @@ def test_engine_ttl_eviction(default_vllm_config, dist_init):
         assert mock_rem.call_count == 2
         mock_rem.assert_any_call("agent_0")
         mock_rem.assert_any_call("agent_1")
+
+
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_engine_ttl_keeps_peer_fetch_consumer(default_vllm_config, dist_init):
+    """A producer that also pulls (a Unified KV import) never reads from its
+    consumer, yet must keep the consumer's agent to answer owner bindings."""
+    worker, engine_id = _setup_worker_with_remote_engine(engine_ttl=10.0)
+    worker._peer_fetch_negotiator = SimpleNamespace(
+        serves_consumer=lambda eid: eid == engine_id
+    )
+    worker._engine_last_active[engine_id] = time.perf_counter() - 20.0
+
+    worker._evict_stale_engines()
+
+    assert engine_id in worker._remote_agents
+    assert engine_id in worker._engine_last_active
 
 
 @patch(
