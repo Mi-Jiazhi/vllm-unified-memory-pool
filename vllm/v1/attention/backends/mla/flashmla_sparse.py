@@ -585,13 +585,13 @@ class FlashMLASparseMetadataBuilder(AttentionMetadataBuilder[FlashMLASparseMetad
         global _unified_kv_step_shared
         cm = common_attn_metadata
         num_tokens = cm.num_actual_tokens
-        fp8_use_mixed_batch = self.num_heads < MIN_HEADS_FOR_BF16_PREFILL
         fp8_extra_metadata: (
             FlashMLASparseMetadata.FP8SeparatePrefillDecode
             | FlashMLASparseMetadata.FP8KernelMetadata
             | None
         ) = None
-        num_decodes = num_decode_tokens = 0
+        num_decodes = num_prefills = num_decode_tokens = 0
+        fp8_use_mixed_batch = False
         shared = self._shared_decode_metadata(cm) if self.unified_kv_split else None
         if shared is not None:
             req_id_per_token, fp8_extra_metadata, num_decodes, num_decode_tokens = (
@@ -606,30 +606,38 @@ class FlashMLASparseMetadataBuilder(AttentionMetadataBuilder[FlashMLASparseMetad
             )
             req_id_per_token = self.req_id_per_token_buffer[:num_tokens]
 
-            if self.use_fp8_kv_cache:
-                if fp8_use_mixed_batch:
-                    fp8_extra_metadata = self._build_fp8_mixed_decode_prefill(cm)
-                else:
-                    fp8_extra_metadata = self._build_fp8_separate_prefill_decode(cm)
-            if self.unified_kv_split:
+            if self.use_fp8_kv_cache or self.unified_kv_split:
                 num_decodes, num_prefills, num_decode_tokens, _ = (
                     split_decodes_and_prefills(
                         cm, decode_threshold=self.reorder_batch_threshold or 1
                     )
                 )
-                if num_prefills == 0:
-                    # Every partial-residency layer is its own KV cache group
-                    # with this spec; a decode batch's metadata differs between
-                    # them only in the block table and slot mapping.
-                    _unified_kv_step_shared = (
-                        self._step_shared_key(cm),
-                        (
-                            req_id_per_token,
-                            fp8_extra_metadata,
-                            num_decodes,
-                            num_decode_tokens,
-                        ),
-                    )
+            # Mixed-batch FP8 folds all tokens into (b=1, s_q=T), causing SM90
+            # FlashMLA's Split-KV (num_sm_parts = floor(num_sms / s_q)) to
+            # collapse on pure decode batches. Use separate decode batching
+            # whenever the batch has only decodes.
+            fp8_use_mixed_batch = (
+                self.num_heads < MIN_HEADS_FOR_BF16_PREFILL
+                and (num_prefills > 0 or num_decodes == 0)
+            )
+            if self.use_fp8_kv_cache:
+                if fp8_use_mixed_batch:
+                    fp8_extra_metadata = self._build_fp8_mixed_decode_prefill(cm)
+                else:
+                    fp8_extra_metadata = self._build_fp8_separate_prefill_decode(cm)
+            if self.unified_kv_split and num_prefills == 0:
+                # Every partial-residency layer is its own KV cache group
+                # with this spec; a decode batch's metadata differs between
+                # them only in the block table and slot mapping.
+                _unified_kv_step_shared = (
+                    self._step_shared_key(cm),
+                    (
+                        req_id_per_token,
+                        fp8_extra_metadata,
+                        num_decodes,
+                        num_decode_tokens,
+                    ),
+                )
 
         unified_kv = None
         if self.unified_kv_split:

@@ -707,10 +707,14 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # a provider.
         self._remote_staging_provider = None
         self._staging_provider_resolved = False
-        # Only CSA (compress_ratio == 4) layers run the Unified KV
-        # detect/fetch/admission path and must break out of the decode
-        # cudagraph; HCA (128) and ratio-0 layers record into the graph.
-        self._ukv_split_layer = self.compress_ratio == 4
+        # Only CSA (compress_ratio == 4) layers when Unified KV split attention
+        # is enabled run the detect/fetch/admission path and must break out of
+        # the decode cudagraph; HCA (128), ratio-0, and non-UKV layers record
+        # into the full decode graph.
+        self._ukv_split_layer = (
+            self.compress_ratio == 4
+            and get_unified_kv_config().split_attention_enabled
+        )
         # Directory ordinal of this layer in the token buffer.
         self._token_buffer_layer = (
             register_token_buffer_layer(self.prefix) if self._ukv_split_layer else -1

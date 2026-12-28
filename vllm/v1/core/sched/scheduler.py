@@ -4141,13 +4141,15 @@ class Scheduler(SchedulerInterface):
             )
             if self._c4a_permute_enabled:
                 managers = self.kv_cache_manager.coordinator.single_type_managers
+                pending = self.kv_cache_manager.block_pool.pending_free_refs
                 C4A_PERMUTATION_STATS.released_blocks += len(
                     {
                         block.block_id
                         for group_id, blocks in released_pages.items()
                         if managers[group_id].bundle_allocator is not None
                         for block in blocks
-                        if block.ref_cnt == 0
+                        if not block.is_null
+                        and block.ref_cnt - pending.get(id(block), 0) == 0
                     }
                 )
             released_recycled = (
