@@ -388,6 +388,19 @@ class Scheduler(SchedulerInterface):
             unified_kv_config.load_lookahead_min_free_blocks
         )
         self._post_dispatch_items = post_dispatch_items(unified_kv_config)
+        # A producer's handoff needs the warm top-k of its last prompt token,
+        # which the sparse indexer records for prefill rows only: a chunk of at
+        # most `reorder_batch_threshold` tokens is batched as a decode row.
+        self._min_producer_final_chunk = 0
+        if (
+            unified_kv_config.role == "producer"
+            and unified_kv_config.uses_partial_warm_policy
+        ):
+            decode_query_len = 1
+            if speculative_config is not None and self.num_spec_tokens:
+                drafts_per_query = 2 if speculative_config.parallel_drafting else 1
+                decode_query_len += drafts_per_query * self.num_spec_tokens
+            self._min_producer_final_chunk = decode_query_len + 1
         # Number of schedule() calls so far.
         self._num_schedules = 0
         # FIFO of (ready, due, work): work may run once the batch of schedule()
@@ -795,6 +808,9 @@ class Scheduler(SchedulerInterface):
                 - request.num_computed_tokens
                 - self.num_sampled_tokens_per_step,
             )
+            num_new_tokens = self._cap_before_short_final_chunk(
+                request, request.num_computed_tokens, num_new_tokens
+            )
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
@@ -831,6 +847,7 @@ class Scheduler(SchedulerInterface):
                 # 3. The encoder cache is exhausted.
                 # 4. Insufficient budget for a block-aligned chunk in hybrid
                 #    models with mamba cache mode \"align\".
+                # 5. The chunk would leave a producer a too-short final chunk.
                 # NOTE(woosuk): Here, by doing `continue` instead of `break`,
                 # we do not strictly follow the FCFS scheduling policy and
                 # allow the lower-priority requests to be scheduled.
@@ -1269,6 +1286,11 @@ class Scheduler(SchedulerInterface):
 
                     num_new_tokens = min(num_new_tokens, token_budget)
                     assert num_new_tokens > 0
+                    num_new_tokens = self._cap_before_short_final_chunk(
+                        request, num_computed_tokens, num_new_tokens
+                    )
+                    if num_new_tokens == 0:
+                        break
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
@@ -3829,6 +3851,23 @@ class Scheduler(SchedulerInterface):
 
     def get_kv_connector(self) -> KVConnectorBase_V1 | None:
         return self.connector
+
+    def _cap_before_short_final_chunk(
+        self, request: Request, num_computed_tokens: int, num_new_tokens: int
+    ) -> int:
+        """Shorten a producer prefill chunk that would leave a decode-sized rest.
+
+        The sparse indexer batches a chunk of at most `reorder_batch_threshold`
+        tokens as a decode row and records no warm top-k for it, which the
+        handoff and C4A permutation need, so the final chunk is kept longer.
+        """
+        rest = request.num_prompt_tokens - num_computed_tokens - num_new_tokens
+        if not 0 < rest < self._min_producer_final_chunk:
+            return num_new_tokens
+        params = request.kv_transfer_params
+        if not (params and params.get("do_remote_decode")):
+            return num_new_tokens
+        return max(0, num_new_tokens - (self._min_producer_final_chunk - rest))
 
     @staticmethod
     def _runs_final_producer_chunk(request: Request, num_new_tokens: int) -> bool:
