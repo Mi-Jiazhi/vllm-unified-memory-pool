@@ -169,6 +169,23 @@ class KVCacheEvictionEvent:
     block_id: int | None = None
 
 
+LEASH_STAT_NAMES = (
+    "headroom_tokens",
+    "unadmitted_tokens",
+    "token_budget",
+    "capacity_blocks",
+    "local_budget_blocks",
+    "lend_budget_blocks",
+    "workspace_blocks",
+    "reserved_blocks",
+    "lent_blocks",
+    "reserved_requests",
+    "lent_requests",
+    "admit_blocked_total",
+    "lend_gated_total",
+)
+
+
 @dataclass
 class SchedulerStats:
     """Stats associated with the scheduler."""
@@ -198,6 +215,9 @@ class SchedulerStats:
     cudagraph_stats: CUDAGraphStat | None = None
 
     perf_stats: PerfStats | None = None
+
+    # LEASH ledger state of a lending producer (vllm/v1/core/sched/leash.py).
+    leash: dict[str, float] | None = None
 
 
 @dataclass

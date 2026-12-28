@@ -21,6 +21,7 @@ from vllm.v1.engine import FinishReason
 from vllm.v1.metrics.perf import PerfMetricsLogging, PerfMetricsProm
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
 from vllm.v1.metrics.stats import (
+    LEASH_STAT_NAMES,
     CachingMetrics,
     IterationStats,
     MultiModalCacheStats,
@@ -530,6 +531,18 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         self.gauge_kv_cache_usage = create_metric_per_engine(
             gauge_kv_cache_usage, per_engine_labelvalues
         )
+
+        self.gauge_leash: dict[str, dict[int, Gauge]] = {}
+        for name in ("enabled", *LEASH_STAT_NAMES):
+            gauge = self._gauge_cls(
+                name=f"vllm:leash_{name}",
+                documentation=f"LEASH lending-producer ledger: {name}.",
+                multiprocess_mode="mostrecent",
+                labelnames=labelnames,
+            )
+            self.gauge_leash[name] = create_metric_per_engine(
+                gauge, per_engine_labelvalues
+            )
 
         if envs.VLLM_COMPUTE_NANS_IN_LOGITS:
             counter_corrupted_requests = self._counter_cls(
@@ -1084,6 +1097,10 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 scheduler_stats.num_skipped_waiting_reqs
             )
             self.gauge_kv_cache_usage[engine_idx].set(scheduler_stats.kv_cache_usage)
+            if scheduler_stats.leash is not None:
+                self.gauge_leash["enabled"][engine_idx].set(1)
+                for name, value in scheduler_stats.leash.items():
+                    self.gauge_leash[name][engine_idx].set(value)
 
             self.counter_prefix_cache_queries[engine_idx].inc(
                 scheduler_stats.prefix_cache_stats.queries

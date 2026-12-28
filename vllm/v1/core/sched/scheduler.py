@@ -48,6 +48,11 @@ from vllm.v1.core.kv_cache_manager import (
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.leash import (
+    LeashLedger,
+    leash_eager_reclaim,
+    leash_lend_frac,
+)
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -346,6 +351,12 @@ class Scheduler(SchedulerInterface):
             unified_kv_config.load_lookahead_min_free_blocks
         )
         self._post_dispatch_items = post_dispatch_items(unified_kv_config)
+        # A producer's handoff needs the warm top-k of its last prompt token,
+        # which the sparse indexer records for prefill rows only.
+        self._avoid_one_token_final_chunk = (
+            unified_kv_config.role == "producer"
+            and unified_kv_config.uses_partial_warm_policy
+        )
         # Number of schedule() calls so far.
         self._num_schedules = 0
         # FIFO of (ready, due, work): work may run once the batch of schedule()
@@ -390,6 +401,19 @@ class Scheduler(SchedulerInterface):
             if self.connector is not None
             else "0"
         )
+
+        lend_frac = leash_lend_frac()
+        self._leash = (
+            LeashLedger(
+                self.kv_cache_manager.coordinator,
+                lend_frac,
+                self.max_num_scheduled_tokens,
+                self.parallel_config.pipeline_parallel_size,
+            )
+            if lend_frac > 0 and unified_kv_config.role == "producer"
+            else None
+        )
+        self._leash_eager_reclaim = leash_eager_reclaim(self._leash is not None)
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
@@ -580,6 +604,8 @@ class Scheduler(SchedulerInterface):
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
+        if self._leash is not None:
+            token_budget = min(token_budget, self._leash.token_budget)
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
             token_budget = 0
@@ -677,6 +703,13 @@ class Scheduler(SchedulerInterface):
                 - request.num_computed_tokens
                 - self.num_sampled_tokens_per_step,
             )
+            num_new_tokens = self._cap_before_one_token_final_chunk(
+                request, request.num_computed_tokens, num_new_tokens
+            )
+            if num_new_tokens > 0 and self._leash_holds_final_chunk(
+                request, request.num_computed_tokens, num_new_tokens
+            ):
+                num_new_tokens = 0
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
@@ -713,6 +746,8 @@ class Scheduler(SchedulerInterface):
                 # 3. The encoder cache is exhausted.
                 # 4. Insufficient budget for a block-aligned chunk in hybrid
                 #    models with mamba cache mode \"align\".
+                # 5. The chunk would leave a producer one prompt token.
+                # 6. The LEASH lend budget holds back the handoff chunk.
                 # NOTE(woosuk): Here, by doing `continue` instead of `break`,
                 # we do not strictly follow the FCFS scheduling policy and
                 # allow the lower-priority requests to be scheduled.
@@ -845,6 +880,9 @@ class Scheduler(SchedulerInterface):
             # Once the budget is spent, only async loads are admitted, up to
             # these tokens (UNIFIED_KV_LOAD_LOOKAHEAD_STEPS).
             lookahead_tokens: int | None = None
+            # Once a new request misses the LEASH local budget, only requests
+            # already holding a reservation (loaded or resumed) go on.
+            leash_blocked = False
 
             while self.waiting or self.skipped_waiting:
                 prefetch_only = token_budget <= 0
@@ -886,6 +924,15 @@ class Scheduler(SchedulerInterface):
                             "%s is still in WAITING_FOR_REMOTE_KVS state.",
                             request_id,
                         )
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
+
+                if (
+                    leash_blocked
+                    and self._leash is not None
+                    and not self._leash.has_reservation(request)
+                ):
                     request_queue.pop_request()
                     step_skipped_waiting.prepend_request(request)
                     continue
@@ -1084,6 +1131,23 @@ class Scheduler(SchedulerInterface):
 
                     num_new_tokens = min(num_new_tokens, token_budget)
                     assert num_new_tokens > 0
+                    num_new_tokens = self._cap_before_one_token_final_chunk(
+                        request, num_computed_tokens, num_new_tokens
+                    )
+                    if num_new_tokens == 0:
+                        break
+                    if self._leash_holds_final_chunk(
+                        request, num_computed_tokens, num_new_tokens
+                    ):
+                        # Compute all but the handoff chunk; it waits in
+                        # the running queue for the lend budget.
+                        num_new_tokens = (
+                            request.num_prompt_tokens - num_computed_tokens - 2
+                        )
+                        if num_new_tokens <= 0:
+                            request_queue.pop_request()
+                            step_skipped_waiting.prepend_request(request)
+                            continue
 
                     # Schedule encoder inputs.
                     if request.has_encoder_inputs:
@@ -1136,6 +1200,18 @@ class Scheduler(SchedulerInterface):
                         request.get_num_encoder_embeds(i)
                         for i in encoder_inputs_to_schedule
                     )
+
+                if (
+                    self._leash is not None
+                    and not self._leash.has_reservation(request)
+                    and not self._leash.can_admit(request)
+                ):
+                    if request.has_encoder_inputs:
+                        self.encoder_cache_manager.free(request)
+                    leash_blocked = True
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
 
                 reserved_blocks: int | dict[int | None, int] = 0
                 if load_kv_async:
@@ -1213,6 +1289,8 @@ class Scheduler(SchedulerInterface):
                         )
 
                 request = request_queue.pop_request()
+                if self._leash is not None:
+                    self._leash.reserve(request)
                 if load_kv_async:
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
@@ -2543,6 +2621,8 @@ class Scheduler(SchedulerInterface):
             ):
                 self._record_unified_kv_admission_rejection("stale_generation")
                 continue
+            if self._leash_eager_reclaim:
+                self._leash_reclaim_window(request)
 
             req_index = model_runner_output.req_id_to_index[req_id]
             generated_token_ids = (
@@ -3136,6 +3216,10 @@ class Scheduler(SchedulerInterface):
             self.finished_req_ids_dict[request.client_index].add(request_id)
 
         delay_free_blocks |= connector_delay_free_blocks
+        if self._leash is not None:
+            self._leash.release(request_id)
+            if connector_delay_free_blocks:
+                self._leash.add_lent(request_id)
         if not delay_free_blocks:
             self._free_blocks(request)
 
@@ -3148,6 +3232,8 @@ class Scheduler(SchedulerInterface):
             if cleanup is not None:
                 cleanup(request.request_id, request.request_generation)
         self._free_request_blocks(request)
+        if self._leash is not None:
+            self._leash.drop_lent(request.request_id)
         del self.requests[request.request_id]
 
     @property
@@ -3162,6 +3248,8 @@ class Scheduler(SchedulerInterface):
         pool when an in-flight GPU step may still write them.
         """
         self._register_promoted_keys(request.request_id)
+        if self._leash is not None:
+            self._leash.release(request.request_id)
         if not self.defer_block_free or (
             # Last scheduled step already processed: no in-flight write remains
             # (always the case for a normal finish), so free now.
@@ -3435,6 +3523,7 @@ class Scheduler(SchedulerInterface):
             kv_connector_stats=connector_stats_payload,
             cudagraph_stats=cudagraph_stats,
             perf_stats=perf_stats,
+            leash=self._leash_stats(),
         )
 
     def make_spec_decoding_stats(
@@ -3474,6 +3563,65 @@ class Scheduler(SchedulerInterface):
 
     def get_kv_connector(self) -> KVConnectorBase_V1 | None:
         return self.connector
+
+    def _cap_before_one_token_final_chunk(
+        self, request: Request, num_computed_tokens: int, num_new_tokens: int
+    ) -> int:
+        """Shorten a producer prefill chunk that would leave one prompt token.
+
+        The sparse indexer takes a one-token chunk for a decode row and records
+        no warm top-k for it, which the handoff and C4A permutation need.
+        """
+        if (
+            not self._avoid_one_token_final_chunk
+            or num_computed_tokens + num_new_tokens != request.num_prompt_tokens - 1
+        ):
+            return num_new_tokens
+        params = request.kv_transfer_params
+        if not (params and params.get("do_remote_decode")):
+            return num_new_tokens
+        return num_new_tokens - 1
+
+    def _leash_holds_final_chunk(
+        self, request: Request, num_computed_tokens: int, num_new_tokens: int
+    ) -> bool:
+        """Whether the lend budget holds back the chunk that hands off request."""
+        if (
+            self._leash is None
+            or num_computed_tokens + num_new_tokens < request.num_prompt_tokens
+        ):
+            return False
+        params = request.kv_transfer_params
+        if not (params and params.get("do_remote_decode")):
+            return False
+        return not self._leash.lend_fits(request)
+
+    def _leash_reclaim_window(self, request: Request) -> None:
+        """Free a prefilling request's out-of-window blocks once its chunk is back.
+
+        Otherwise they stay until the request is next scheduled, which leaves
+        the window workspace unbounded by the number of running requests.
+        """
+        if (
+            request.status == RequestStatus.RUNNING
+            and request.num_computed_tokens < request.num_prompt_tokens
+        ):
+            self.kv_cache_manager.remove_skipped_blocks(
+                request_id=request.request_id,
+                total_computed_tokens=request.num_computed_tokens,
+                num_prompt_tokens=request.num_prompt_tokens,
+            )
+
+    def _leash_stats(self) -> dict[str, float] | None:
+        if self._leash is None:
+            return None
+        unadmitted = sum(
+            request.num_tokens
+            for queue in (self.waiting, self.skipped_waiting)
+            for request in queue
+            if not self._leash.has_reservation(request)
+        )
+        return self._leash.stats(unadmitted)
 
     @staticmethod
     def _runs_final_producer_chunk(request: Request, num_new_tokens: int) -> bool:
