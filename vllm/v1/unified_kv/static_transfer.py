@@ -8,8 +8,10 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import TYPE_CHECKING, Protocol
 
+import numpy as np
 import torch
 
 from vllm.v1.unified_kv.handoff import UnifiedKVRequestHandoff
@@ -31,6 +33,30 @@ class StaticWarmTransferSpec:
     storage_page_size: int
     transfer_mode: str
 
+    @classmethod
+    def _unchecked(
+        cls,
+        *,
+        request_id: str,
+        layer_name: str,
+        namespace_id: int,
+        logical_page_ids: tuple[int, ...],
+        source_block_ids: tuple[int, ...],
+        target_block_ids: tuple[int, ...],
+        storage_page_size: int,
+        transfer_mode: str,
+    ) -> StaticWarmTransferSpec:
+        obj = object.__new__(cls)
+        object.__setattr__(obj, "request_id", request_id)
+        object.__setattr__(obj, "layer_name", layer_name)
+        object.__setattr__(obj, "namespace_id", namespace_id)
+        object.__setattr__(obj, "logical_page_ids", logical_page_ids)
+        object.__setattr__(obj, "source_block_ids", source_block_ids)
+        object.__setattr__(obj, "target_block_ids", target_block_ids)
+        object.__setattr__(obj, "storage_page_size", storage_page_size)
+        object.__setattr__(obj, "transfer_mode", transfer_mode)
+        return obj
+
     def __post_init__(self) -> None:
         count = len(self.logical_page_ids)
         if len(self.source_block_ids) != count:
@@ -39,14 +65,15 @@ class StaticWarmTransferSpec:
             raise ValueError("target_block_ids must match logical_page_ids.")
         if self.storage_page_size <= 0:
             raise ValueError("storage_page_size must be positive.")
-        if any(page_id < 0 for page_id in self.logical_page_ids):
-            raise ValueError("logical_page_ids must be non-negative.")
-        if len(set(self.logical_page_ids)) != count:
-            raise ValueError("logical_page_ids must be unique.")
-        if any(block_id < 0 for block_id in self.source_block_ids):
-            raise ValueError("source_block_ids must be physical block ids.")
-        if any(block_id < 0 for block_id in self.target_block_ids):
-            raise ValueError("target_block_ids must be physical block ids.")
+        if count > 0:
+            if min(self.logical_page_ids) < 0:
+                raise ValueError("logical_page_ids must be non-negative.")
+            if len(set(self.logical_page_ids)) != count:
+                raise ValueError("logical_page_ids must be unique.")
+            if min(self.source_block_ids) < 0:
+                raise ValueError("source_block_ids must be physical block ids.")
+            if min(self.target_block_ids) < 0:
+                raise ValueError("target_block_ids must be physical block ids.")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -96,11 +123,20 @@ def _validate_layer_handoff(
         raise ValueError(f"Unified KV handoff is missing layer {layer_name!r}.")
 
     logical_page_count = handoff.logical_page_count_by_layer[layer_name]
-    logical_page_ids = tuple(handoff.warm_pages_by_layer[layer_name])
-    if tuple(sorted(set(logical_page_ids))) != logical_page_ids:
+    raw_pages = handoff.warm_pages_by_layer[layer_name]
+    logical_page_ids = raw_pages if type(raw_pages) is tuple else tuple(raw_pages)
+    if len(logical_page_ids) >= 64:
+        p_arr = np.asarray(logical_page_ids, dtype=np.int64)
+        if bool((p_arr[1:] <= p_arr[:-1]).any()):
+            raise ValueError(
+                f"Warm pages for {layer_name!r} must be unique and sorted."
+            )
+    elif len(logical_page_ids) > 1 and any(
+        a >= b for a, b in pairwise(logical_page_ids)
+    ):
         raise ValueError(f"Warm pages for {layer_name!r} must be unique and sorted.")
-    if any(
-        page_id < 0 or page_id >= logical_page_count for page_id in logical_page_ids
+    if logical_page_ids and (
+        logical_page_ids[0] < 0 or logical_page_ids[-1] >= logical_page_count
     ):
         raise ValueError(
             f"Warm pages for {layer_name!r} exceed its logical page range."
@@ -110,11 +146,14 @@ def _validate_layer_handoff(
         raise ValueError(
             f"Invalid transfer mode {transfer_mode!r} for layer {layer_name!r}."
         )
-    if transfer_mode == "full" and logical_page_ids != tuple(range(logical_page_count)):
+    if transfer_mode == "full" and len(logical_page_ids) != logical_page_count:
         raise ValueError(f"Full-transfer layer {layer_name!r} must include every page.")
+    storage_page_size = handoff.storage_page_size_by_layer[layer_name]
+    if storage_page_size <= 0:
+        raise ValueError("storage_page_size must be positive.")
     return (
         logical_page_ids,
-        handoff.storage_page_size_by_layer[layer_name],
+        storage_page_size,
         transfer_mode,
     )
 
@@ -181,20 +220,66 @@ def build_static_warm_group_transfer_plan(
         if not group.layer_names:
             raise ValueError(f"KV cache group {namespace_id} has no layers.")
         representative = group.layer_names[0]
-        logical_page_ids, _, transfer_mode = _validate_layer_handoff(
+        logical_page_ids, storage_page_size, transfer_mode = _validate_layer_handoff(
             handoff,
             representative,
         )
+        first_raw = handoff.warm_pages_by_layer[representative]
         for layer_name in group.layer_names[1:]:
+            if transfer_mode == "partial":
+                raise ValueError(
+                    "Partial Unified KV groups must contain exactly one layer; "
+                    "multi-layer full/window groups must agree on transferred pages."
+                )
+            other_raw = handoff.warm_pages_by_layer.get(layer_name)
+            if (
+                other_raw is not None
+                and handoff.transfer_mode_by_layer.get(layer_name) == transfer_mode
+                and handoff.logical_page_count_by_layer.get(layer_name)
+                == handoff.logical_page_count_by_layer[representative]
+                and handoff.storage_page_size_by_layer.get(layer_name)
+                == storage_page_size
+                and (
+                    other_raw is first_raw
+                    or (
+                        transfer_mode == "full"
+                        and len(other_raw) == len(logical_page_ids)
+                        and (
+                            not other_raw
+                            or (
+                                other_raw[0] == 0
+                                and other_raw[-1] == len(logical_page_ids) - 1
+                                and (
+                                    len(other_raw) == 1
+                                    or (
+                                        not bool(
+                                            (
+                                                (
+                                                    o_arr := np.asarray(
+                                                        other_raw, dtype=np.int64
+                                                    )
+                                                )[1:]
+                                                <= o_arr[:-1]
+                                            ).any()
+                                        )
+                                        if len(other_raw) >= 64
+                                        else all(
+                                            a < b for a, b in pairwise(other_raw)
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                    or tuple(other_raw) == logical_page_ids
+                )
+            ):
+                continue
             other_ids, _, other_mode = _validate_layer_handoff(
                 handoff,
                 layer_name,
             )
-            if (
-                transfer_mode == "partial"
-                or other_mode != transfer_mode
-                or other_ids != logical_page_ids
-            ):
+            if other_mode != transfer_mode or other_ids != logical_page_ids:
                 raise ValueError(
                     "Partial Unified KV groups must contain exactly one layer; "
                     "multi-layer full/window groups must agree on transferred pages."
@@ -212,25 +297,29 @@ def build_static_warm_group_transfer_plan(
                 f"{len(logical_page_ids)} transferred pages."
             )
 
-        selected_remote = [remote_ids[page_id] for page_id in logical_page_ids]
-        filtered_local.append(list(local_ids))
+        if transfer_mode == "full":
+            selected_remote = list(remote_ids[:logical_page_count])
+        else:
+            selected_remote = [remote_ids[page_id] for page_id in logical_page_ids]
+        local_list = list(local_ids) if type(local_ids) is not list else local_ids
+        if selected_remote and min(selected_remote) < 0:
+            raise ValueError("source_block_ids must be physical block ids.")
+        if local_list and min(local_list) < 0:
+            raise ValueError("target_block_ids must be physical block ids.")
+        filtered_local.append(list(local_list))
         filtered_remote.append(selected_remote)
         transfers.append(
-            build_static_warm_transfer_spec(
-                handoff=handoff,
+            StaticWarmTransferSpec._unchecked(
+                request_id=handoff.request_id,
                 layer_name=representative,
                 namespace_id=namespace_id,
-                source_blocks_by_logical_page=dict(enumerate(remote_ids)),
-                target_blocks_by_logical_page=dict(
-                    zip(logical_page_ids, local_ids, strict=True)
-                ),
+                logical_page_ids=logical_page_ids,
+                source_block_ids=tuple(selected_remote),
+                target_block_ids=tuple(local_list),
+                storage_page_size=storage_page_size,
+                transfer_mode=transfer_mode,
             )
         )
-
-        if transfer_mode == "full" and selected_remote != list(
-            remote_ids[:logical_page_count]
-        ):
-            raise AssertionError("Full-transfer block order changed unexpectedly.")
 
     return StaticWarmGroupTransferPlan(
         local_block_ids=tuple(filtered_local),

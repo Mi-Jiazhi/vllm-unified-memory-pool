@@ -1043,14 +1043,24 @@ class NixlBaseConnectorScheduler:
                 ):
                     representative = group.layer_names[0]
                     warm_pages = handoff.warm_pages_by_layer[representative]
-                    if any(page_id >= len(local_ids) for page_id in warm_pages):
+                    if warm_pages and (
+                        warm_pages[-1] >= len(local_ids)
+                        or max(warm_pages) >= len(local_ids)
+                    ):
                         raise ValueError(
                             f"Local block table for {representative!r} does not "
                             "cover every handoff warm page."
                         )
-                    warm_local_block_ids.append(
-                        [local_ids[page_id] for page_id in warm_pages]
-                    )
+                    if (
+                        len(warm_pages) == len(local_ids)
+                        and handoff.transfer_mode_by_layer.get(representative)
+                        == "full"
+                    ):
+                        warm_local_block_ids.append(list(local_ids))
+                    else:
+                        warm_local_block_ids.append(
+                            [local_ids[page_id] for page_id in warm_pages]
+                        )
                 plan = build_static_warm_group_transfer_plan(
                     handoff=handoff,
                     kv_cache_config=self.kv_cache_config,

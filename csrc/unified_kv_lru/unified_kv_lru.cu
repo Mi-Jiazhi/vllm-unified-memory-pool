@@ -3257,6 +3257,43 @@ py::list prepare_writeback_step(
                         ? py::object(archive_registry[rid])
                         : py::none();
   }
+  // Pre-resolve warm_pins once in O(|warm_pins|) instead of constructing O(G*n)
+  // Python 3-tuples and unboxing thousands of PyLongs per group under the GIL.
+  const bool has_warm_pins = !warm_pins.empty();
+  std::unordered_map<std::string, size_t> active_req_idx;
+  std::unordered_map<uint64_t, at::Tensor> pin_tensors;
+  std::unordered_map<uint64_t, std::vector<int64_t>> pin_vecs;
+  if (has_warm_pins) {
+    active_req_idx.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      active_req_idx.emplace(request_ids[i], i);
+    }
+    for (auto item : warm_pins) {
+      if (!py::isinstance<py::tuple>(item.first)) continue;
+      py::tuple key_tup = py::reinterpret_borrow<py::tuple>(item.first);
+      if (key_tup.size() != 3) continue;
+      const std::string rid_s = py::cast<std::string>(key_tup[0]);
+      auto it = active_req_idx.find(rid_s);
+      if (it == active_req_idx.end()) continue;
+      const size_t ord_i = it->second;
+      if (py::cast<int64_t>(key_tup[1]) != generations[ord_i]) continue;
+      const int64_t g_idx = py::cast<int64_t>(key_tup[2]);
+      if (g_idx < 0) continue;
+      const uint64_t flat_key =
+          (static_cast<uint64_t>(g_idx) << 32) | static_cast<uint64_t>(ord_i);
+      if (THPVariable_Check(item.second.ptr())) {
+        at::Tensor t = THPVariable_Unpack(item.second.ptr());
+        TORCH_CHECK(t.is_cpu() && t.dim() == 1 &&
+                        t.scalar_type() == at::kLong && t.is_contiguous(),
+                    "warm_pins tensor must be 1D contiguous CPU int64");
+        pin_tensors.emplace(flat_key, std::move(t));
+      } else {
+        pin_vecs.emplace(flat_key,
+                         py::cast<std::vector<int64_t>>(item.second));
+      }
+    }
+  }
+
   std::vector<std::shared_ptr<PreparedWritebackGroup>> groups;
   groups.reserve(inputs.size());
   {
@@ -3304,11 +3341,25 @@ py::list prepare_writeback_step(
         spec.row_lens.push_back(length);
         plan.prompt_lens.push_back(prompt_lens ? (*prompt_lens)[i]
                                                : length * page_size);
+        if (has_warm_pins) {
+          const uint64_t flat_key =
+              (static_cast<uint64_t>(group) << 32) | static_cast<uint64_t>(i);
+          auto tit = pin_tensors.find(flat_key);
+          if (tit != pin_tensors.end()) {
+            const at::Tensor& t = tit->second;
+            const int64_t* ptr = t.const_data_ptr<int64_t>();
+            spec.warm_pins[i].assign(ptr, ptr + t.numel());
+          } else {
+            auto vit = pin_vecs.find(flat_key);
+            if (vit != pin_vecs.end()) {
+              spec.warm_pins[i] = vit->second;
+            }
+          }
+        }
       }
       groups.push_back(std::move(entry));
     }
   }
-  const bool has_warm_pins = !warm_pins.empty();
   py::list result;
   for (const auto& entry : groups) {
     auto& spec = entry->spec;
@@ -3324,13 +3375,6 @@ py::list prepare_writeback_step(
       const py::str& rid = rids[i];
       rows[rid] = row;
       spans[rid] = py::make_tuple(indices[i], spec.row_lens[i]);
-      if (has_warm_pins) {
-        const auto pin_key = py::make_tuple(rid, generations[i], group_key);
-        if (warm_pins.contains(pin_key)) {
-          spec.warm_pins[i] =
-              py::cast<std::vector<int64_t>>(warm_pins[pin_key]);
-        }
-      }
     }
     result.append(py::make_tuple(entry, py::make_tuple(rows, spans, archives)));
   }

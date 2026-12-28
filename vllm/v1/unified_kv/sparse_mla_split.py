@@ -27,6 +27,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import numpy as np
 import torch
 
+from vllm.triton_utils import tl, triton
+
 from vllm.compilation.layout_graph import LayoutGraphCache, tensor_layout
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
@@ -61,7 +63,7 @@ from vllm.v1.unified_kv.split_attention import (
     assert_disjoint_cover,
     fused_merge_and_sink,
 )
-from vllm.v1.unified_kv.staging import bucketed_rows
+from vllm.v1.unified_kv.staging import WorkerStagingWorkspace, bucketed_rows
 from vllm.v1.unified_kv.staging_provider import (
     step_miss_page_bound,
     step_staging_rows_bound,
@@ -288,13 +290,14 @@ def _step_request_identity(
         cm.unified_kv_request_ids,
         cm.unified_kv_request_generations,
         cm.unified_kv_prompt_lens,
+        cm.unified_kv_computed_starts,
         cm.query_start_loc_cpu,
     )
     memo = _step_identity_memo
     if (
         memo is not None
-        and all(a is b for a, b in zip(memo[0][:4], sources))
-        and memo[0][4:] == (num_decodes, num_decode_tokens)
+        and all(a is b for a, b in zip(memo[0][:5], sources))
+        and memo[0][5:] == (num_decodes, num_decode_tokens)
     ):
         return memo[1]
     num_reqs = cm.num_reqs
@@ -309,16 +312,81 @@ def _step_request_identity(
     for req_idx, query_len in enumerate(query_lens.tolist()):
         token_request_ids.extend([request_ids[req_idx]] * query_len)
         token_request_generations.extend([request_generations[req_idx]] * query_len)
+    # Use seq_lens_cpu_upper_bound (pinned optimistic CPU lengths) whenever
+    # _seq_lens_cpu is cleared under async spec decode: calling cm.seq_lens_cpu
+    # otherwise triggers a synchronous .to("cpu") device-to-host stall (~15 ms).
+    host_seq_lens = cm._seq_lens_cpu
+    if host_seq_lens is None:
+        host_seq_lens = cm.seq_lens_cpu_upper_bound
+    if host_seq_lens is not None:
+        seq_lens_cpu = tuple(int(v) for v in host_seq_lens[:num_decodes].tolist())
+    else:
+        seq_lens_cpu = tuple(int(v) for v in cm.seq_lens_cpu[:num_decodes].tolist())
     identity = _StepRequestIdentity(
         request_ids=request_ids[:num_decodes],
         request_generations=request_generations[:num_decodes],
         prompt_lens=prompt_lens[:num_decodes],
-        seq_lens_cpu=tuple(int(v) for v in cm.seq_lens_cpu[:num_decodes].tolist()),
+        seq_lens_cpu=seq_lens_cpu,
         token_request_ids=tuple(token_request_ids[:num_decode_tokens]),
         token_request_generations=tuple(token_request_generations[:num_decode_tokens]),
     )
     _step_identity_memo = (sources + (num_decodes, num_decode_tokens), identity)
     return identity
+
+
+@triton.jit
+def _batched_slot_valid_kernel(
+    desc_ptr,
+    num_tokens,
+    BLOCK_SIZE: tl.constexpr,
+):
+    grp = tl.program_id(0)
+    col_block = tl.program_id(1)
+    base = desc_ptr + grp * 2
+    slot_ptr = tl.load(base).to(tl.pointer_type(tl.int64))
+    out_ptr = tl.load(base + 1).to(tl.pointer_type(tl.int8))
+    offs = col_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < num_tokens
+    slots = tl.load(slot_ptr + offs, mask=mask, other=-1)
+    valid = (slots >= 0).to(tl.int8)
+    tl.store(out_ptr + offs, valid, mask=mask)
+
+
+_slot_valid_desc_cache: dict[tuple[torch.device, tuple[tuple[int, int], ...]], torch.Tensor] = {}
+
+
+def _flush_is_valid(items: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
+    if len(items) <= 1 or not items[0][0].is_cuda:
+        for slot_mapping, out in items:
+            torch.ge(slot_mapping, 0, out=out)
+        return
+    num_tokens = items[0][0].shape[0]
+    if num_tokens == 0 or not all(
+        s.dim() == 1
+        and o.dim() == 1
+        and s.shape[0] == num_tokens
+        and o.shape[0] == num_tokens
+        and s.is_contiguous()
+        and o.is_contiguous()
+        for s, o in items
+    ):
+        for slot_mapping, out in items:
+            torch.ge(slot_mapping, 0, out=out)
+        return
+    dev = items[0][0].device
+    ptrs = tuple((s.data_ptr(), o.data_ptr()) for s, o in items)
+    key = (dev, ptrs)
+    desc = _slot_valid_desc_cache.get(key)
+    if desc is None:
+        if len(_slot_valid_desc_cache) >= 32:
+            _slot_valid_desc_cache.clear()
+        desc = torch.tensor(ptrs, dtype=torch.uint64, pin_memory=True).to(
+            dev, non_blocking=True
+        )
+        _slot_valid_desc_cache[key] = desc
+    block_size = 256
+    grid = (len(items), (num_tokens + block_size - 1) // block_size)
+    _batched_slot_valid_kernel[grid](desc, num_tokens, BLOCK_SIZE=block_size)
 
 
 def build_sparse_mla_unified_kv_metadata(
@@ -328,6 +396,7 @@ def build_sparse_mla_unified_kv_metadata(
     num_decode_tokens: int,
     req_id_per_token: torch.Tensor,
     is_valid_buffer: torch.Tensor,
+    defer_is_valid_fn: Callable[[Callable, Any], None] | None = None,
 ) -> SparseMLAUnifiedKVMetadata | None:
     """Collect the split-decode inputs from the common attention metadata."""
     if num_decode_tokens == 0 or cm.unified_kv_request_ids is None:
@@ -336,7 +405,12 @@ def build_sparse_mla_unified_kv_metadata(
     if identity is None:
         return None
     is_valid = is_valid_buffer[:num_decode_tokens]
-    torch.ge(cm.slot_mapping[:num_decode_tokens], 0, out=is_valid)
+    if defer_is_valid_fn is not None:
+        defer_is_valid_fn(
+            _flush_is_valid, (cm.slot_mapping[:num_decode_tokens], is_valid)
+        )
+    else:
+        torch.ge(cm.slot_mapping[:num_decode_tokens], 0, out=is_valid)
     return SparseMLAUnifiedKVMetadata(
         num_decodes=num_decodes,
         num_decode_tokens=num_decode_tokens,
@@ -465,6 +539,7 @@ def detect_split_launch(
             remote_pages=remote_pages,
             page_ids=page_ids,
             is_remote=is_remote.view(torch.bool),
+            is_remote_u8=is_remote,
         )
         views = (
             miss,
@@ -693,6 +768,8 @@ class SparseMLAUnifiedKVDecoder:
         self._triton_checks = 0
         # (ids, layout) of the persistent buffers a front detect launch bakes.
         self._front_layout: tuple[tuple, tuple] | None = None
+        # Cached layout of fused_launch persistent buffers.
+        self._fused_layout: tuple[tuple, tuple] | None = None
 
     def _staging_provider(self):
         if self._provider is None:
@@ -840,10 +917,16 @@ class SparseMLAUnifiedKVDecoder:
     ) -> tuple[tuple, dict[str, int]]:
         """``tokbuf_fill``'s positional arguments and its row-layout keywords."""
         tables = get_token_buffer().tables()
+        is_remote_u8 = miss.is_remote_u8
+        if is_remote_u8 is None:
+            is_remote_u8 = miss.is_remote.view(torch.uint8)
+        remote_2d = getattr(prepared, "remote_indices_2d", None)
+        if remote_2d is None or remote_2d.shape[0] != topk.shape[0]:
+            remote_2d = prepared.remote_indices.reshape(topk.shape[0], -1)
         args = (
             topk,
-            miss.is_remote.view(torch.uint8),
-            prepared.remote_indices.reshape(topk.shape[0], -1),
+            is_remote_u8,
+            remote_2d,
             prepared.remote_lens,
             block_table,
             ukv.token_to_req,
@@ -1247,6 +1330,9 @@ class SparseMLAUnifiedKVDecoder:
         else:
             full_pages_per_request = -1
 
+        step_row_bound = _step_row_bound(
+            arena, ukv, topk_indices.shape[1], page_block, full_pages_per_request
+        )
         reservation = None
         front = None
         grouping = None
@@ -1274,6 +1360,11 @@ class SparseMLAUnifiedKVDecoder:
                     full_pages_per_request=full_pages_per_request,
                     step_page_bound=step_page_bound,
                     staging_units=staging_units,
+                    **(
+                        {}
+                        if step_row_bound is None
+                        else {"step_row_bound": step_row_bound}
+                    ),
                     **({} if grouping is None else {"grouping": grouping}),
                 )
         except PeerFetchUnavailable as exc:
@@ -1353,9 +1444,6 @@ class SparseMLAUnifiedKVDecoder:
                 # staging partition.
                 token_buffer.join_fill()
 
-            step_row_bound = _step_row_bound(
-                arena, ukv, topk_indices.shape[1], page_block, full_pages_per_request
-            )
             prepared = provider.submit(
                 req_ids=req_id_per_token[:num_tokens],
                 is_valid=ukv.is_valid,
@@ -1837,8 +1925,16 @@ class SparseMLAUnifiedKVDecoder:
                     tensors += remote_scratch
                 before_replay = None
                 if front is not None:
-                    tensors += front.tensors + fused_launch.tensors
-                    scalars += front.scalars + fused_launch.scalars
+                    tensors += front.tensors
+                    fused_ids = tuple(map(id, fused_launch.tensors))
+                    fused_memo = self._fused_layout
+                    if fused_memo is None or fused_memo[0] != fused_ids:
+                        fused_memo = (
+                            fused_ids,
+                            tensor_layout(fused_launch.tensors, ()),
+                        )
+                        self._fused_layout = fused_memo
+                    scalars += front.scalars + fused_launch.scalars + fused_memo[1]
                     before_replay = fused_launch.before_replay
                 self._segment_graphs.run(segment, tensors, scalars, before_replay)
                 if front is not None and fused_launch.check is not None:
@@ -1890,7 +1986,7 @@ class SparseMLAUnifiedKVDecoder:
             if getattr(prepared, "consumed_event", None) is not None:
                 if async_pipeline is not None:
                     async_pipeline.signal_consumed(prepared)
-                else:
+                elif not isinstance(getattr(provider, "arena", None), WorkerStagingWorkspace):
                     prepared.consumed_event.record(_current_stream(q.get_device()))
             provider.wait_host(prepared)
             if admission_plan is not None:

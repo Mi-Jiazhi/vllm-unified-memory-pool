@@ -37,6 +37,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
     NixlConnectorMetadata,
     NixlHandshakePayload,
+    NixlPackedBundleRegion,
     NixlPackedLayerRegion,
     ReqId,
     ReqMeta,
@@ -79,6 +80,7 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.unified_kv import step_report
 from vllm.v1.worker.block_table import BlockTable
 from vllm.v1.worker.utils import select_common_block_size
 
@@ -285,6 +287,67 @@ class NixlBaseConnectorWorker:
         """
         return region_idx < len(self._region_is_mla) and self._region_is_mla[region_idx]
 
+    @staticmethod
+    def _resolve_enable_prog_thread(kv_transfer_config: Any) -> bool:
+        """Return whether to spawn NIXL's background shared progress thread."""
+        # When UNIFIED_KV_NIXL_BG_PULL_THREAD=1 (default on GLM-5.1), _NixlWarmPullThread
+        # drives transfers with an active CUDA context while NIXL's progThread keeps
+        # dedicated transfer threads synchronized. Only disable prog_thread on
+        # consumer-only workers when _NixlWarmPullThread is off (or explicitly set).
+        bg_pull_on = os.environ.get("UNIFIED_KV_NIXL_BG_PULL_THREAD", "1") == "1"
+        default_prog_thread = bg_pull_on or not (
+            kv_transfer_config.is_kv_consumer and not kv_transfer_config.is_kv_producer
+        )
+        env_prog_thread = os.environ.get("VLLM_NIXL_ENABLE_PROG_THREAD")
+        if env_prog_thread is not None:
+            return env_prog_thread.strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
+        return bool(
+            kv_transfer_config.get_from_extra_config(
+                "enable_prog_thread", default_prog_thread
+            )
+        )
+
+    @classmethod
+    def _build_nixl_agent_config(
+        cls,
+        kv_transfer_config: Any,
+        nixl_backends: list[str],
+        agent_config_cls: Any,
+    ) -> Any:
+        if agent_config_cls is None:
+            return None
+        non_ucx_backends = [b for b in nixl_backends if b != "UCX"]
+        # Configure NIXL num_threads to avoid UAR exhaustion on Mellanox NICs.
+        # Each UCX thread allocates UARs (doorbell pages) via DevX, and
+        # excessive NIXL UAR usage can exhaust NIC UAR space. This can cause
+        # components like NVSHMEM (used by DeepEP kernels) to fail during RDMA
+        # initialization with "mlx5dv_devx_alloc_uar" errors.
+        # Ref: https://network.nvidia.com/files/doc-2020/ethernet-adapters-programming-manual.pdf#page=63
+        num_threads = kv_transfer_config.get_from_extra_config("num_threads", 4)
+        enable_prog_thread = cls._resolve_enable_prog_thread(kv_transfer_config)
+        # Enable telemetry by default for NIXL 0.7.1 and above. Pass the
+        # backend list on BOTH branches: upstream nixl defaults to ["UCX"] so
+        # omitting it used to be equivalent, but downstream builds change that
+        # default (e.g. to ["Mooncake"]), which silently registers no backend
+        # and later fails register_memory with KeyError: 'UCX'.
+        if len(non_ucx_backends) > 0:
+            return agent_config_cls(
+                enable_prog_thread=enable_prog_thread,
+                backends=nixl_backends,
+                capture_telemetry=True,
+            )
+        return agent_config_cls(
+            enable_prog_thread=enable_prog_thread,
+            num_threads=num_threads,
+            backends=nixl_backends,
+            capture_telemetry=True,
+        )
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -378,34 +441,11 @@ class NixlBaseConnectorWorker:
         self._mamba_ssm_size = mamba_ssm_size
 
         # Agent.
-        non_ucx_backends = [b for b in self.nixl_backends if b != "UCX"]
-        # Configure NIXL num_threads to avoid UAR exhaustion on Mellanox NICs.
-        # Each UCX thread allocates UARs (doorbell pages) via DevX, and
-        # excessive NIXL UAR usage can exhaust NIC UAR space. This can cause
-        # components like NVSHMEM (used by DeepEP kernels) to fail during RDMA
-        # initialization with "mlx5dv_devx_alloc_uar" errors.
-        # Ref: https://network.nvidia.com/files/doc-2020/ethernet-adapters-programming-manual.pdf#page=63
-        num_threads = vllm_config.kv_transfer_config.get_from_extra_config(
-            "num_threads", 4
+        config = self._build_nixl_agent_config(
+            vllm_config.kv_transfer_config,
+            self.nixl_backends,
+            nixl_agent_config,
         )
-        if nixl_agent_config is None:
-            config = None
-        else:
-            # Enable telemetry by default for NIXL 0.7.1 and above. Pass the
-            # backend list on BOTH branches: upstream nixl defaults to
-            # ["UCX"] so omitting it used to be equivalent, but downstream
-            # builds change that default (e.g. to ["Mooncake"]), which
-            # silently registers no backend and later fails register_memory
-            # with KeyError: 'UCX'.
-            config = (
-                nixl_agent_config(backends=self.nixl_backends, capture_telemetry=True)
-                if len(non_ucx_backends) > 0
-                else nixl_agent_config(
-                    num_threads=num_threads,
-                    backends=self.nixl_backends,
-                    capture_telemetry=True,
-                )
-            )
 
         self.nixl_wrapper = nixl_wrapper_cls(str(uuid.uuid4()), config)
         # Map of engine_id -> {rank0: agent_name0, rank1: agent_name1..}.
@@ -513,6 +553,7 @@ class NixlBaseConnectorWorker:
         # descriptors above. Demand fetch must never use a producer block id to
         # index the decode-local KV pool.
         self.local_packed_layer_regions: dict[str, NixlPackedLayerRegion] = {}
+        self.local_packed_bundle_regions: dict[str, NixlPackedBundleRegion] = {}
         # Per remote engine: whether its packed block stride equals ours. Only
         # the whole-block transfer path requires it (see
         # _validate_remote_agent_handshake).
@@ -522,9 +563,15 @@ class NixlBaseConnectorWorker:
         self.remote_packed_layer_regions = defaultdict[
             EngineId, dict[int, dict[str, NixlPackedLayerRegion]]
         ](dict)
+        self.remote_packed_bundle_regions = defaultdict[
+            EngineId, dict[int, dict[str, NixlPackedBundleRegion]]
+        ](dict)
         self.remote_packed_layer_xfer_handles = defaultdict[EngineId, dict[int, int]](
             dict
         )
+        # Reentrant lock serializing nixl_wrapper calls across handshake,
+        # model thread, and the background warm-pull thread.
+        self._nixl_lock = threading.RLock()
 
         # Map of engine_id -> num_blocks. All ranks in the same deployment will
         # have the same number of blocks.
@@ -1059,12 +1106,91 @@ class NixlBaseConnectorWorker:
         return tuple(regions)
 
     @staticmethod
+    def _build_packed_bundle_regions(
+        kv_cache_groups: list[Any],
+        layer_regions: tuple[NixlPackedLayerRegion, ...],
+    ) -> tuple[NixlPackedBundleRegion, ...]:
+        """Identify contiguous multi-layer spans within Universal Block regions.
+
+        1. Group bundles (``group:{ns}``): multi-layer groups whose layers sit
+           contiguously in every block with zero padding gaps.
+        2. Stage partial-CSA bundle (``partial_csa``): all non-empty partial CSA
+           groups on this pipeline stage when they sit contiguously in Region 1
+           with zero padding gaps (enabling 1-descriptor transfer per C4A-permuted
+           warm block instead of 39 per-layer descriptors).
+        """
+        if not layer_regions:
+            return ()
+        by_layer = {r.layer_name: r for r in layer_regions}
+        next_ordinal = len(layer_regions)
+        bundles: list[NixlPackedBundleRegion] = []
+
+        def _try_make_bundle(
+            key: str, names: list[str]
+        ) -> NixlPackedBundleRegion | None:
+            nonlocal next_ordinal
+            if len(names) < 2:
+                return None
+            regs = [by_layer.get(n) for n in names]
+            if any(r is None for r in regs):
+                return None
+            ordered = sorted(
+                (r for r in regs if r is not None),
+                key=lambda r: r.layer_offset_bytes,
+            )
+            first = ordered[0]
+            cursor = first.layer_offset_bytes
+            for r in ordered:
+                if (
+                    r.frame_stride_bytes != first.frame_stride_bytes
+                    or r.num_blocks != first.num_blocks
+                    or r.payload_bytes != r.slot_bytes
+                    or r.layer_offset_bytes != cursor
+                ):
+                    return None
+                cursor += r.slot_bytes
+            bundle = NixlPackedBundleRegion(
+                bundle_key=key,
+                layer_names=tuple(r.layer_name for r in ordered),
+                bundle_ordinal=next_ordinal,
+                payload_bytes=cursor - first.layer_offset_bytes,
+                frame_stride_bytes=first.frame_stride_bytes,
+                offset_bytes=first.layer_offset_bytes,
+                num_blocks=first.num_blocks,
+            )
+            next_ordinal += 1
+            return bundle
+
+        from vllm.v1.core.kv_cache_utils import is_partial_csa_group
+
+        partial_layers: list[str] = []
+        for ns_id, group in enumerate(kv_cache_config_groups := kv_cache_groups):
+            present = [n for n in group.layer_names if n in by_layer]
+            if len(present) != len(group.layer_names):
+                continue
+            if is_partial_csa_group(group):
+                partial_layers.extend(present)
+            elif len(present) >= 2:
+                b = _try_make_bundle(f"group:{ns_id}", present)
+                if b is not None:
+                    bundles.append(b)
+        del kv_cache_config_groups
+
+        if len(partial_layers) >= 2:
+            b = _try_make_bundle("partial_csa", partial_layers)
+            if b is not None:
+                bundles.append(b)
+
+        return tuple(bundles)
+
+    @staticmethod
     def _build_packed_layer_blocks(
         base_addr: int,
         device_id: int,
         regions: tuple[NixlPackedLayerRegion, ...],
+        bundles: tuple[NixlPackedBundleRegion, ...] = (),
     ) -> list[tuple[int, int, int]]:
-        return [
+        blocks = [
             (
                 base_addr
                 + block_id * region.frame_stride_bytes
@@ -1075,6 +1201,19 @@ class NixlBaseConnectorWorker:
             for region in regions
             for block_id in range(region.num_blocks)
         ]
+        if bundles:
+            blocks.extend(
+                (
+                    base_addr
+                    + block_id * bundle.frame_stride_bytes
+                    + bundle.offset_bytes,
+                    bundle.payload_bytes,
+                    device_id,
+                )
+                for bundle in bundles
+                for block_id in range(bundle.num_blocks)
+            )
+        return blocks
 
     def _register_packed_kv_cache(
         self,
@@ -1127,14 +1266,21 @@ class NixlBaseConnectorWorker:
         self.local_packed_layer_regions = {
             region.layer_name: region for region in packed_layer_regions
         }
+        packed_bundle_regions = self._build_packed_bundle_regions(
+            self.kv_cache_config.kv_cache_groups, packed_layer_regions
+        )
+        self.local_packed_bundle_regions = {
+            bundle.bundle_key: bundle for bundle in packed_bundle_regions
+        }
 
         self.block_len_per_layer = [block_stride]
         self.num_regions = 1
         self.num_descs = self.num_blocks
         self.kv_caches_base_addr[self.engine_id][self.tp_rank] = [base_addr]
 
-        descs = self.nixl_wrapper.get_reg_descs(caches_data, self.nixl_memory_type)
-        self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
+        with self._nixl_lock:
+            descs = self.nixl_wrapper.get_reg_descs(caches_data, self.nixl_memory_type)
+            self.nixl_wrapper.register_memory(descs, backends=self.nixl_backends)
         self._registered_descs.append(descs)
 
         self.dst_num_blocks[self.engine_id] = self.num_blocks
@@ -1143,15 +1289,16 @@ class NixlBaseConnectorWorker:
             self.register_local_xfer_handler(self.block_size)
         )
         packed_layer_blocks = self._build_packed_layer_blocks(
-            base_addr, self.device_id, packed_layer_regions
+            base_addr, self.device_id, packed_layer_regions, packed_bundle_regions
         )
         if packed_layer_blocks:
-            layer_descs = self.nixl_wrapper.get_xfer_descs(
-                packed_layer_blocks, self.nixl_memory_type
-            )
-            self.local_packed_layer_xfer_handle = self.nixl_wrapper.prep_xfer_dlist(
-                "NIXL_INIT_AGENT", layer_descs
-            )
+            with self._nixl_lock:
+                layer_descs = self.nixl_wrapper.get_xfer_descs(
+                    packed_layer_blocks, self.nixl_memory_type
+                )
+                self.local_packed_layer_xfer_handle = self.nixl_wrapper.prep_xfer_dlist(
+                    "NIXL_INIT_AGENT", layer_descs
+                )
 
         agent_metadata = NixlAgentMetadata(
             engine_id=self.engine_id,
@@ -1170,6 +1317,7 @@ class NixlBaseConnectorWorker:
                 self._physical_blocks_per_logical_kv_block
             ),
             packed_layer_regions=packed_layer_regions,
+            packed_bundle_regions=packed_bundle_regions,
             archive_protocol_version=(1 if getattr(self, "_archive", None) else 0),
             apc_restore=self._serves_apc_restore(),
             pp_rank=self.pp_rank,
@@ -1756,9 +1904,10 @@ class NixlBaseConnectorWorker:
             group_spec_types=self._group_spec_types,
         )
 
-        remote_agent_name = self.nixl_wrapper.add_remote_agent(
-            nixl_agent_meta.agent_metadata
-        )
+        with self._nixl_lock:
+            remote_agent_name = self.nixl_wrapper.add_remote_agent(
+                nixl_agent_meta.agent_metadata
+            )
 
         # Create dst descs and xfer side handles. TP workers have same #blocks
         # so we only register once per engine_id.
@@ -1812,10 +1961,13 @@ class NixlBaseConnectorWorker:
                 self.src_blocks_data,
                 self.num_descs,
             ):
-                descs = self.nixl_wrapper.get_xfer_descs(
-                    handle_data, self.nixl_memory_type
-                )
-                handle = self.nixl_wrapper.prep_xfer_dlist("NIXL_INIT_AGENT", descs)
+                with self._nixl_lock:
+                    descs = self.nixl_wrapper.get_xfer_descs(
+                        handle_data, self.nixl_memory_type
+                    )
+                    handle = self.nixl_wrapper.prep_xfer_dlist(
+                        "NIXL_INIT_AGENT", descs
+                    )
                 self.src_xfer_handles_by_tp_ratio[tp_ratio].append(handle)
 
         ### Register remote agent memory regions
@@ -1873,38 +2025,52 @@ class NixlBaseConnectorWorker:
                 nixl_agent_meta.block_lens[0] if nixl_agent_meta.block_lens else None,
             )
         else:
-            descs = self.nixl_wrapper.get_xfer_descs(blocks_data, self.nixl_memory_type)
-            self.dst_xfer_side_handles[engine_id][remote_tp_rank] = (
-                self.nixl_wrapper.prep_xfer_dlist(remote_agent_name, descs)
-            )
+            with self._nixl_lock:
+                descs = self.nixl_wrapper.get_xfer_descs(
+                    blocks_data, self.nixl_memory_type
+                )
+                self.dst_xfer_side_handles[engine_id][remote_tp_rank] = (
+                    self.nixl_wrapper.prep_xfer_dlist(remote_agent_name, descs)
+                )
         if nixl_agent_meta.packed_layer_regions:
             if len(nixl_agent_meta.kv_caches_base_addr) != 1:
                 raise RuntimeError(
                     "Unified KV NIXL packed layer descriptors require exactly "
                     "one packed remote memory region."
                 )
+            remote_bundles = getattr(
+                nixl_agent_meta, "packed_bundle_regions", ()
+            )
             remote_layer_blocks = self._build_packed_layer_blocks(
                 nixl_agent_meta.kv_caches_base_addr[0],
                 nixl_agent_meta.device_id,
                 nixl_agent_meta.packed_layer_regions,
+                remote_bundles,
             )
-            remote_layer_descs = self.nixl_wrapper.get_xfer_descs(
-                remote_layer_blocks, self.nixl_memory_type
-            )
-            self.remote_packed_layer_xfer_handles[engine_id][remote_tp_rank] = (
-                self.nixl_wrapper.prep_xfer_dlist(remote_agent_name, remote_layer_descs)
-            )
+            with self._nixl_lock:
+                remote_layer_descs = self.nixl_wrapper.get_xfer_descs(
+                    remote_layer_blocks, self.nixl_memory_type
+                )
+                self.remote_packed_layer_xfer_handles[engine_id][remote_tp_rank] = (
+                    self.nixl_wrapper.prep_xfer_dlist(
+                        remote_agent_name, remote_layer_descs
+                    )
+                )
             self.remote_packed_layer_regions[engine_id][remote_tp_rank] = {
                 region.layer_name: region
                 for region in nixl_agent_meta.packed_layer_regions
+            }
+            self.remote_packed_bundle_regions[engine_id][remote_tp_rank] = {
+                bundle.bundle_key: bundle for bundle in remote_bundles
             }
 
         if block_size_ratio > 1:
             # when prefill with smaller block_size, we need to init a
             # new handler with same block_len to match
-            self.src_xfer_handles_by_block_size[nixl_agent_meta.block_size] = (
-                self.register_local_xfer_handler(nixl_agent_meta.block_size)[0]
-            )
+            with self._nixl_lock:
+                self.src_xfer_handles_by_block_size[nixl_agent_meta.block_size] = (
+                    self.register_local_xfer_handler(nixl_agent_meta.block_size)[0]
+                )
 
         return remote_agent_name
 
@@ -2494,18 +2660,28 @@ class NixlBaseConnectorWorker:
         Returns:
             set of req_ids that have all done xfers
         """
+        lock = getattr(self, "_nixl_lock", None)
         done_req_ids: set[str] = set()
         for req_id, handles in list(transfers.items()):
             in_progress = []
             for handle in handles:
                 try:
-                    xfer_state = self.nixl_wrapper.check_xfer_state(handle)
-                    if xfer_state == "DONE":
-                        # Get telemetry from NIXL
-                        res = self.nixl_wrapper.get_xfer_telemetry(handle)
-                        self.xfer_stats.record_transfer(res)
-                        self.nixl_wrapper.release_xfer_handle(handle)
-                    elif xfer_state == "PROC":
+                    if lock is not None:
+                        with lock:
+                            xfer_state = self.nixl_wrapper.check_xfer_state(handle)
+                            if xfer_state == "DONE":
+                                res = self.nixl_wrapper.get_xfer_telemetry(handle)
+                                self.xfer_stats.record_transfer(res)
+                                self.nixl_wrapper.release_xfer_handle(handle)
+                                continue
+                    else:
+                        xfer_state = self.nixl_wrapper.check_xfer_state(handle)
+                        if xfer_state == "DONE":
+                            res = self.nixl_wrapper.get_xfer_telemetry(handle)
+                            self.xfer_stats.record_transfer(res)
+                            self.nixl_wrapper.release_xfer_handle(handle)
+                            continue
+                    if xfer_state == "PROC":
                         in_progress.append(handle)
                         continue
                     else:
@@ -2548,13 +2724,19 @@ class NixlBaseConnectorWorker:
             self._invalid_block_ids.put(set(meta.local_block_ids[0]))
         self._failed_recv_reqs.put(req_id)
         if handle is not None:
-            self.nixl_wrapper.release_xfer_handle(handle)
+            lock = getattr(self, "_nixl_lock", None)
+            if lock is not None:
+                with lock:
+                    self.nixl_wrapper.release_xfer_handle(handle)
+            else:
+                self.nixl_wrapper.release_xfer_handle(handle)
         self.xfer_stats.record_failed_transfer()
 
     def _send_heartbeats(self, metadata: NixlConnectorMetadata) -> None:
         """
         Send heartbeat notifications to remote engines, extending lease on KV blocks.
         """
+        lock = getattr(self, "_nixl_lock", None)
         for engine_id, hb_info in metadata.heartbeat_by_engine.items():
             # Proactive handshake (this request may still be in waiting queue) so
             # the **next** heartbeat for this remote can go through.
@@ -2570,7 +2752,11 @@ class NixlBaseConnectorWorker:
             hb_msg = ("HB:" + ",".join(hb_info.req_ids)).encode()
             for agent_name in self._remote_agents[engine_id].values():
                 try:
-                    self.nixl_wrapper.send_notif(agent_name, notif_msg=hb_msg)
+                    if lock is not None:
+                        with lock:
+                            self.nixl_wrapper.send_notif(agent_name, notif_msg=hb_msg)
+                    else:
+                        self.nixl_wrapper.send_notif(agent_name, notif_msg=hb_msg)
                 except Exception:
                     logger.debug(
                         "Failed to send heartbeat to engine %s",
@@ -3393,7 +3579,12 @@ class NixlBaseConnectorWorker:
                     archive_events=archive_events,
                 )
             return None
-        if _POLL_NOTIFS_WHILE_BUSY:
+        # The last stage waits for the step's sampled tokens anyway, and a
+        # report thread holding the GIL would slow that critical path: there
+        # the report runs on the model thread once the drafter is queued.
+        asynchronous = step_report.active()
+        last_stage = get_pp_group().is_last_rank
+        if _POLL_NOTIFS_WHILE_BUSY and not asynchronous:
             self._poll_notifs_until_gpu_idle()
         candidates = get_unified_kv_warm_page_collector().take_all()
         releases = tuple(
@@ -3405,7 +3596,16 @@ class NixlBaseConnectorWorker:
         if config.producer_apc:
             negotiator = getattr(self, "_peer_fetch_negotiator", None)
             if negotiator is not None:
-                slots, ring_overflowed = negotiator.drain_swapped_block_rings()
+                if asynchronous:
+                    # The copy engine writes the ring; this step's forward
+                    # does not, so the read need not wait for it.
+                    ring_stream = getattr(self, "_swapped_ring_stream", None)
+                    if ring_stream is None:
+                        ring_stream = self._swapped_ring_stream = torch.cuda.Stream()
+                    with torch.cuda.stream(ring_stream):
+                        slots, ring_overflowed = negotiator.drain_swapped_block_rings()
+                else:
+                    slots, ring_overflowed = negotiator.drain_swapped_block_rings()
                 swapped_blocks, unmapped = self._swapped_slot_groups(negotiator, slots)
                 ring_overflowed = ring_overflowed or unmapped
                 if ring_overflowed:
@@ -3433,8 +3633,7 @@ class NixlBaseConnectorWorker:
                     swapped_ring_overflowed=True,
                 )
             return None
-        meta = UnifiedKVWarmPageWorkerMetadata.from_candidates(
-            candidates,
+        fields = dict(
             releases=releases,
             worker_ranks=(unified_kv_worker_rank(self),),
             expected_workers=unified_kv_world_size(self),
@@ -3442,6 +3641,34 @@ class NixlBaseConnectorWorker:
             swapped_ring_overflowed=ring_overflowed,
             archive_events=archive_events,
         )
+        if asynchronous and (candidates or c4a_permutes):
+            forward_done = torch.cuda.Event()
+            forward_done.record()
+            defer = step_report.defer_inline if last_stage else step_report.submit
+            return defer(
+                self._finish_unified_kv_worker_meta,
+                forward_done,
+                candidates,
+                c4a_permutes,
+                fields,
+            )
+        return self._finish_unified_kv_worker_meta(
+            None, candidates, c4a_permutes, fields
+        )
+
+    def _finish_unified_kv_worker_meta(
+        self,
+        forward_done: torch.cuda.Event | None,
+        candidates: dict[str, dict[str, Any]],
+        c4a_permutes: dict[str, Any] | None,
+        fields: dict[str, Any],
+    ):
+        """Read the step's candidates back and apply its C4A permutations."""
+        from vllm.v1.unified_kv.warm_metadata import UnifiedKVWarmPageWorkerMetadata
+
+        if forward_done is not None:
+            torch.cuda.current_stream().wait_event(forward_done)
+        meta = UnifiedKVWarmPageWorkerMetadata.from_candidates(candidates, **fields)
         if c4a_permutes:
             meta = replace(
                 meta,
@@ -3453,9 +3680,18 @@ class NixlBaseConnectorWorker:
 
     def record_unified_kv_warm_release(self, **kwargs: Any) -> None:
         """Retain an idempotent producer-side warm ownership acknowledgement."""
+        from vllm.v1.unified_kv import ctrl_channel
         from vllm.v1.unified_kv.warm_metadata import UnifiedKVWarmRelease
 
         release = UnifiedKVWarmRelease(**kwargs)
+        if ctrl_channel.ENABLED:
+            ctrl_channel.init_sender(self.vllm_config)
+            ctrl_channel.send_warm_release(
+                release,
+                rank=unified_kv_worker_rank(self),
+                world=unified_kv_world_size(self),
+            )
+            return
         existing = self._unified_kv_warm_releases.get(release.identity)
         if existing is not None and existing != release:
             raise RuntimeError(
@@ -3562,13 +3798,17 @@ class NixlBaseConnectorWorker:
         """
         assert engine_id in self._remote_agents
 
-        for handle in self.dst_xfer_side_handles.pop(engine_id).values():
-            self.nixl_wrapper.release_dlist_handle(handle)
-        for handle in self.remote_packed_layer_xfer_handles.pop(engine_id, {}).values():
-            self.nixl_wrapper.release_dlist_handle(handle)
-        self.remote_packed_layer_regions.pop(engine_id, None)
-        for agent_name in self._remote_agents.pop(engine_id).values():
-            self.nixl_wrapper.remove_remote_agent(agent_name)
+        with self._nixl_lock:
+            for handle in self.dst_xfer_side_handles.pop(engine_id).values():
+                self.nixl_wrapper.release_dlist_handle(handle)
+            for handle in self.remote_packed_layer_xfer_handles.pop(
+                engine_id, {}
+            ).values():
+                self.nixl_wrapper.release_dlist_handle(handle)
+            self.remote_packed_layer_regions.pop(engine_id, None)
+            self.remote_packed_bundle_regions.pop(engine_id, None)
+            for agent_name in self._remote_agents.pop(engine_id).values():
+                self.nixl_wrapper.remove_remote_agent(agent_name)
 
         del self.kv_caches_base_addr[engine_id]
         del self.dst_num_blocks[engine_id]
@@ -3593,28 +3833,31 @@ class NixlBaseConnectorWorker:
             # error happens during init, no need to shutdown
             return
         self._handshake_initiation_executor.shutdown(wait=False)
-        for handles in self._recving_transfers.values():
-            for handle in handles:
+        with self._nixl_lock:
+            for handles in self._recving_transfers.values():
+                for handle in handles:
+                    self.nixl_wrapper.release_xfer_handle(handle)
+            self._recving_transfers.clear()
+            for handle in getattr(self, "_active_demand_fetch_handles", set()):
                 self.nixl_wrapper.release_xfer_handle(handle)
-        self._recving_transfers.clear()
-        for handle in getattr(self, "_active_demand_fetch_handles", set()):
-            self.nixl_wrapper.release_xfer_handle(handle)
-        getattr(self, "_active_demand_fetch_handles", set()).clear()
-        if self.local_packed_layer_xfer_handle is not None:
-            self.nixl_wrapper.release_dlist_handle(self.local_packed_layer_xfer_handle)
-            self.local_packed_layer_xfer_handle = None
-        for handle in self._staging_local_dlist_handles:
-            self.nixl_wrapper.release_dlist_handle(handle)
-        self._staging_local_dlist_handles.clear()
-        for handle in self.src_xfer_handles_by_block_size.values():
-            self.nixl_wrapper.release_dlist_handle(handle)
-        self.src_xfer_handles_by_block_size.clear()
-        for handles in self.src_xfer_handles_by_tp_ratio.values():
-            for handle in handles:
+            getattr(self, "_active_demand_fetch_handles", set()).clear()
+            if self.local_packed_layer_xfer_handle is not None:
+                self.nixl_wrapper.release_dlist_handle(
+                    self.local_packed_layer_xfer_handle
+                )
+                self.local_packed_layer_xfer_handle = None
+            for handle in self._staging_local_dlist_handles:
                 self.nixl_wrapper.release_dlist_handle(handle)
-        self.src_xfer_handles_by_tp_ratio.clear()
-        for engine_id in list(self._remote_agents):
-            self._cleanup_remote_engine(engine_id, log_eviction=False)
-        for desc in self._registered_descs:
-            self.nixl_wrapper.deregister_memory(desc)
-        self._registered_descs.clear()
+            self._staging_local_dlist_handles.clear()
+            for handle in self.src_xfer_handles_by_block_size.values():
+                self.nixl_wrapper.release_dlist_handle(handle)
+            self.src_xfer_handles_by_block_size.clear()
+            for handles in self.src_xfer_handles_by_tp_ratio.values():
+                for handle in handles:
+                    self.nixl_wrapper.release_dlist_handle(handle)
+            self.src_xfer_handles_by_tp_ratio.clear()
+            for engine_id in list(self._remote_agents):
+                self._cleanup_remote_engine(engine_id, log_eviction=False)
+            for desc in self._registered_descs:
+                self.nixl_wrapper.deregister_memory(desc)
+            self._registered_descs.clear()

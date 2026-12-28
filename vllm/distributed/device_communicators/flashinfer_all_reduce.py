@@ -98,10 +98,18 @@ def _resolve_fi_ar_backend() -> str:
         logger.info_once(f"Using flashinfer allreduce backend: {backend}")
         return backend
 
-    if get_node_count() > 1:  # noqa: SIM108
-        # Use mnnvl backend for multi-node setup since
-        # trtllm backend does not support multi-node allreduce
-        backend = "mnnvl"
+    if get_node_count() > 1:
+        from vllm.distributed.parallel_state import (
+            _node_count,
+            get_tp_group,
+        )
+
+        # Under multi-node PP (e.g. PP=2 across 2 hosts, TP=4 intra-node),
+        # get_node_count() > 1 globally, while each TP group is single-node
+        # and can still use the single-node trtllm backend (which avoids
+        # mnnvl's CUDA graph issues).
+        tp_nodes = _node_count(get_tp_group().cpu_group)
+        backend = "mnnvl" if tp_nodes > 1 else "trtllm"
     else:
         # Currently defaulting to trtllm backend for single-node
         # setup since mnnvl has issues with cudagraph:
@@ -135,10 +143,18 @@ def get_fi_ar_workspace(
     backend = _resolve_fi_ar_backend()
 
     if get_node_count() > 1 and backend == "trtllm":
-        raise ValueError(
-            "Flashinfer allreduce is not supported for multi-node allreduce with "
-            "'trtllm' backend. Please use 'mnnvl' backend instead."
+        from vllm.distributed.parallel_state import _node_count, get_tp_group
+
+        cpu_pg = (
+            get_tp_group().cpu_group
+            if dist.get_backend(group) == dist.Backend.NCCL
+            else group
         )
+        if _node_count(cpu_pg) > 1:
+            raise ValueError(
+                "Flashinfer allreduce is not supported for multi-node allreduce with "
+                "'trtllm' backend. Please use 'mnnvl' backend instead."
+            )
 
     # Reuse the quant workspace if it was already created with the same backend
     if _fi_ar_quant_workspace is not None and _fi_ar_quant_workspace.backend == backend:
@@ -182,11 +198,19 @@ def get_fi_ar_quant_workspace(
         return _fi_ar_quant_workspace
 
     if get_node_count() > 1:
-        logger.warning_once(
-            "Flashinfer allreduce quantization fusion is not supported for "
-            "multi-node allreduce. Disabling quant fusion."
+        from vllm.distributed.parallel_state import _node_count, get_tp_group
+
+        cpu_pg = (
+            get_tp_group().cpu_group
+            if dist.get_backend(group) == dist.Backend.NCCL
+            else group
         )
-        return None
+        if _node_count(cpu_pg) > 1:
+            logger.warning_once(
+                "Flashinfer allreduce quantization fusion is not supported for "
+                "multi-node allreduce. Disabling quant fusion."
+            )
+            return None
 
     # Reuse the non-quant workspace if it was already created with trtllm
     if _fi_ar_workspace is not None and _fi_ar_workspace.backend == "trtllm":

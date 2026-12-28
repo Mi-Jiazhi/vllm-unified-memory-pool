@@ -60,7 +60,7 @@ def _max_token_num(tp_size: int, hidden_size: int, dtype: torch.dtype) -> int | 
     max_size_mb = PassConfig.default_fi_allreduce_fusion_max_size_mb().get(tp_size)
     if not max_size_mb:
         return None
-    element_size = torch.tensor([], dtype=dtype).element_size()
+    element_size = torch.tensor([], dtype=dtype, device="cpu").element_size()
     return int(max_size_mb * MiB) // (hidden_size * element_size)
 
 
@@ -93,7 +93,7 @@ def _can_use_flashinfer(hidden_states: torch.Tensor, tp_size: int) -> tuple[bool
         max_token_num=max_token_num,
         hidden_dim=hidden_size,
         dtype=hidden_states.dtype,
-        group=get_tp_group().device_group,
+        group=get_tp_group().cpu_group,
     )
     if workspace is None:
         return False, 0
@@ -112,7 +112,11 @@ def init_fused_allreduce_norm_workspace(hidden_size: int, dtype: torch.dtype) ->
     if tp_size == 1 or dtype not in _FI_SUPPORTED_DTYPES:
         return False
     probe = torch.empty((1, hidden_size), dtype=dtype, device="cuda")
-    ok = torch.tensor([int(_can_use_flashinfer(probe, tp_size)[0])])
+    ok = torch.tensor(
+        [int(_can_use_flashinfer(probe, tp_size)[0])],
+        dtype=torch.int32,
+        device="cpu",
+    )
     torch.distributed.all_reduce(
         ok, op=torch.distributed.ReduceOp.MIN, group=get_tp_group().cpu_group
     )

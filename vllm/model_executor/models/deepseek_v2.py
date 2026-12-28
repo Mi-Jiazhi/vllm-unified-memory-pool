@@ -1164,10 +1164,11 @@ def _eager_allreduce_norm_fusion(vllm_config: VllmConfig) -> bool:
     """Whether to fuse each TP all-reduce into the following RMSNorm by hand.
 
     The compiled pipeline gets this from the allreduce_rms pass. The breakable
-    CUDA graph runs the model eagerly, so no pass ever sees the graph and the
-    all-reduce and RMSNorm stay two kernels each. The partial-sum hand-off
-    needs a late MoE all-reduce (no all2all combine), a single PP stage and no
-    drafter reading the per-layer hidden states.
+    CUDA graph (or enforce_eager) runs the model eagerly, so no pass ever sees
+    the graph and the all-reduce and RMSNorm stay two kernels each. The
+    partial-sum hand-off needs a late MoE all-reduce (no all2all combine),
+    intra-stage TP within a single node, and no Eagle3 drafter reading
+    per-layer auxiliary hidden states.
     Set VLLM_EAGER_FUSED_ALLREDUCE_RMS=0 to opt out.
     """
     import os
@@ -1175,15 +1176,26 @@ def _eager_allreduce_norm_fusion(vllm_config: VllmConfig) -> bool:
     import vllm.envs as envs
 
     parallel_config = vllm_config.parallel_config
+    spec_cfg = vllm_config.speculative_config
+    # DeepSeek/GLM MTP only reads the post-final-norm hidden state (after
+    # self.norm in DeepseekV2Model.forward), never intermediate layer outputs;
+    # only Eagle3-style drafters read aux_hidden_state_layers.
+    uses_aux_hidden = (
+        spec_cfg is not None
+        and getattr(spec_cfg, "method", None) not in ("mtp", "ngram", "suffix")
+    )
+    eager_path = bool(
+        envs.VLLM_USE_BREAKABLE_CUDAGRAPH or vllm_config.model_config.enforce_eager
+    )
     if (
         os.environ.get("VLLM_EAGER_FUSED_ALLREDUCE_RMS", "1") != "1"
-        or not envs.VLLM_USE_BREAKABLE_CUDAGRAPH
+        or not eager_path
         or not current_platform.is_cuda()
         or get_tensor_model_parallel_world_size() == 1
-        or parallel_config.pipeline_parallel_size != 1
         or parallel_config.data_parallel_size != 1
+        or parallel_config.enable_expert_parallel
         or parallel_config.use_sequence_parallel_moe
-        or vllm_config.speculative_config is not None
+        or uses_aux_hidden
     ):
         return False
     hf_config = vllm_config.model_config.hf_config

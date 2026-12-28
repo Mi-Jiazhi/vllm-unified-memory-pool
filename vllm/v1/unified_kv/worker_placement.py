@@ -44,6 +44,7 @@ from vllm.v1.unified_kv.warm_pins import (
     warm_pin_groups,
     warm_pin_revision,
     warm_pin_snapshot,
+    warm_pin_tensor_snapshot,
 )
 from vllm.v1.unified_kv.worker_lru import (
     WorkerKVLRU,
@@ -882,7 +883,7 @@ def _scan_writeback_step_cohorts(no_compile_layers, attn_metadata) -> list:
             if active_prompts is not None:
                 active_prompts.append(int(prompts[ordinal]))
             active_steps.append(int(steps[ordinal]))
-        pin_revision, pins = warm_pin_snapshot()
+        pin_revision, pins = warm_pin_tensor_snapshot()
         groups = [
             (
                 c.layer_name,
@@ -984,9 +985,12 @@ _ASYNC_PREPARE = os.environ.get("UNIFIED_KV_WRITEBACK_ASYNC_PREPARE", "0") == "1
 # descriptors at the first layer that uses them instead of before the
 # forward, so the build overlaps the GPU running the layers ahead of it.
 _LAZY_PREPARE = os.environ.get("UNIFIED_KV_WRITEBACK_LAZY_PREPARE", "0") == "1"
-# Set UNIFIED_KV_WRITEBACK_ASYNC_SUBMIT=0 to run the per-layer native
-# writeback submission on the model thread (A/B and debugging).
-_ASYNC_SUBMIT = os.environ.get("UNIFIED_KV_WRITEBACK_ASYNC_SUBMIT", "1") == "1"
+# Set UNIFIED_KV_WRITEBACK_ASYNC_SUBMIT=1 to run the per-layer native
+# writeback submission on a Python helper thread. Default OFF ("0"): in C++
+# submit_prepared_writeback already releases the GIL and hands off to the C++
+# lane queue in ~35 us, whereas Python Queue.put + Event.wait costs ~130 us/layer
+# of GIL contention (+3.7 ms/stage) and creates cross-TP-rank host skew!
+_ASYNC_SUBMIT = os.environ.get("UNIFIED_KV_WRITEBACK_ASYNC_SUBMIT", "0") == "1"
 # (attn_metadata identity, thread, result slot) of the in-flight helper.
 _pending_writeback_prepare: tuple[object, threading.Thread, dict] | None = None
 

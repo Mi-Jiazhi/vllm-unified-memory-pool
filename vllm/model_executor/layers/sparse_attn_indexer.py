@@ -602,16 +602,16 @@ def sparse_attn_indexer(
         if not skip_topk_buffer_clear:
             topk_indices_buffer[:num_clear_rows].fill_(-1)
 
-    # Up to 32 rows the top-k kernels ignore max_seq_len (persistent_topk,
-    # used above that, reads it), so the decode launches depend on the layout
-    # only. A decode-only step folds the cache insert and the clear into the
-    # same graph.
+    # Up to 128 rows (<= 32 decode requests under MTP k=2..3) the decode
+    # launches depend on the tensor layouts only (persistent_topk bakes the
+    # fixed max_model_len=202752 workspace cap, not dynamic batch max_seq_len).
+    # A decode-only step folds the cache insert and the clear into the same graph.
     use_decode_graph = (
         has_decode
         and _DECODE_GRAPH
         and current_platform.is_cuda()
         and not attn_metadata_narrowed.decode.requires_padding
-        and num_decode_tokens <= 32
+        and num_decode_tokens <= 128
         and not torch.cuda.is_current_stream_capturing()
     )
     fuse_decode_step = use_decode_graph and _DECODE_STEP_GRAPH and not has_prefill
@@ -800,7 +800,7 @@ def sparse_attn_indexer(
                     topk_indices,
                     topk_workspace,
                     topk_tokens,
-                    attn_metadata_narrowed.max_seq_len,
+                    max_model_len if use_decode_graph else attn_metadata_narrowed.max_seq_len,
                 )
             elif topk_workspace is not None:
                 torch.ops._C.persistent_topk(
@@ -809,7 +809,7 @@ def sparse_attn_indexer(
                     topk_indices,
                     topk_workspace,
                     topk_tokens,
-                    attn_metadata_narrowed.max_seq_len,
+                    max_model_len if use_decode_graph else attn_metadata_narrowed.max_seq_len,
                 )
             else:
                 ops.top_k_per_row_decode(

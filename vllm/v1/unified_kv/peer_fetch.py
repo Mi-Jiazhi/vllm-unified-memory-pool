@@ -1175,9 +1175,13 @@ class PeerFetchSession:
 
     @property
     def supports_fused_publish(self) -> bool:
-        # The fused kernel maps each request's rows before the event's
-        # token stream is known, so token-addressed staging cannot use it.
-        return hasattr(self._ext, "publish_and_map") and not self.token_rows
+        if not hasattr(self._ext, "publish_and_map"):
+            return False
+        if self.token_rows:
+            from vllm.v1.unified_kv.fused_publish import TOKEN_FUSED_PUBLISH
+
+            return TOKEN_FUSED_PUBLISH and hasattr(self._ext, "fused_map_node")
+        return True
 
     def reserve_fetch_seq(self) -> int:
         """Allocate the next fetch sequence ahead of its publish."""
@@ -1201,6 +1205,8 @@ class PeerFetchSession:
         whole_pages_out: torch.Tensor | None = None,
         max_miss_pages: int = 0,
         grouping: tuple[torch.Tensor, int] | None = None,
+        staging_rows_out: torch.Tensor | None = None,
+        max_staging_rows: int = 0,
     ) -> None:
         """Steps 3-4 of a :class:`PublishReservation` marked by detect_mark.
 
@@ -1213,11 +1219,14 @@ class PeerFetchSession:
         """
         if self.row_masks != reservation.row_masks:
             raise RuntimeError("the reservation's row-mask mode is stale")
-        if self.token_rows:
-            raise RuntimeError("token-addressed staging cannot use publish_and_map")
         if self.row_masks and (row_masks_out is None or whole_pages_out is None):
             raise ValueError(
                 "a copy_mode 9 publish needs row_masks_out and whole_pages_out"
+            )
+        if self.token_rows and (staging_rows_out is None or max_staging_rows <= 0):
+            raise ValueError(
+                "a token-addressed publish_and_map needs staging_rows_out and "
+                "max_staging_rows"
             )
         acc = reservation.acc
         self._ext.publish_and_map(
@@ -1259,6 +1268,14 @@ class PeerFetchSession:
                     packed_flag_len=grouping[1],
                     packed_counts=reservation.grouping_counts,
                 )
+            ),
+            **(
+                dict(
+                    staging_rows_out=staging_rows_out,
+                    max_staging_rows=int(max_staging_rows),
+                )
+                if self.token_rows
+                else {}
             ),
         )
         reservation.published = True

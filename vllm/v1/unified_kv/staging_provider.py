@@ -61,6 +61,16 @@ from vllm.v1.unified_kv.staging_fetch import (
 
 logger = init_logger(__name__)
 _ARCHIVE_STAGING_PROVIDERS: weakref.WeakSet = weakref.WeakSet()
+_stream_memo: dict[int, tuple[int, torch.cuda.Stream]] = {}
+
+
+def _current_stream(device_index: int) -> torch.cuda.Stream:
+    raw = torch._C._cuda_getCurrentRawStream(device_index)
+    memo = _stream_memo.get(device_index)
+    if memo is None or memo[0] != raw:
+        memo = (raw, torch.cuda.current_stream(device_index))
+        _stream_memo[device_index] = memo
+    return memo[1]
 
 
 def drain_archive_remaps(*, wait: bool = False) -> None:
@@ -254,6 +264,9 @@ class PreparedStagingFetch:
     ticket: StagingFetchTicket
     namespace_id: int
     fetch_epoch: int
+    remote_indices_2d: torch.Tensor | None = field(
+        default=None, repr=False, compare=False
+    )
     page_keys: tuple[ResidencyKey, ...] = ()
     staged: bool = False
     released: bool = False
@@ -1029,6 +1042,12 @@ class UnifiedKVStagingProvider:
         self._fused_plan: tuple[torch.Tensor, ...] | None = None
         self._fused_grouping: torch.Tensor | None = None
         self._fused_checks = 0
+        self._row_mask_slices: dict[
+            tuple[torch.device, int, int, int], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        self._staging_rows_slices: dict[
+            tuple[torch.device, int, int, int], torch.Tensor
+        ] = {}
 
     def _row_mask_buffer(
         self, device: torch.device, slot_base: int, capacity: int
@@ -1049,7 +1068,13 @@ class UnifiedKVStagingProvider:
                 torch.zeros(total, dtype=torch.uint8, device=device),
             )
             self._row_mask_buffers[key] = buffers
-        return buffers[0][begin:end], buffers[1][begin:end]
+            self._row_mask_slices.clear()
+        skey = (device, begin, end, total)
+        sliced = self._row_mask_slices.get(skey)
+        if sliced is None:
+            sliced = (buffers[0][begin:end], buffers[1][begin:end])
+            self._row_mask_slices[skey] = sliced
+        return sliced
 
     def preallocate_plan_buffers(self, device: torch.device) -> None:
         """Allocate the token-addressed plan buffers ahead of the first
@@ -1066,7 +1091,13 @@ class UnifiedKVStagingProvider:
         if buffer is None or buffer.numel() < total:
             buffer = torch.zeros(total, dtype=torch.int32, device=device)
             self._staging_rows_buffers[device] = buffer
-        return buffer[begin:end]
+            self._staging_rows_slices.clear()
+        skey = (device, begin, end, total)
+        sliced = self._staging_rows_slices.get(skey)
+        if sliced is None:
+            sliced = buffer[begin:end]
+            self._staging_rows_slices[skey] = sliced
+        return sliced
 
     def _event_page_range(self, slot_base: int, capacity: int) -> tuple[int, ...]:
         """(begin, end, arena total) of the event's per-page plan entries."""
@@ -2330,6 +2361,7 @@ class UnifiedKVStagingProvider:
         step_page_bound: int | None = None,
         staging_units: int = 1,
         grouping: tuple[int, int, bool] | None = None,
+        step_row_bound: int | None = None,
     ) -> PublishReservation | None:
         """Set up this layer's fused publish ahead of its detect.
 
@@ -2367,6 +2399,7 @@ class UnifiedKVStagingProvider:
             topk_shape=(n_tokens, width),
             step_page_bound=step_page_bound,
             staging_units=staging_units,
+            step_row_bound=step_row_bound,
         )
         if preamble is None:
             return None
@@ -2400,17 +2433,36 @@ class UnifiedKVStagingProvider:
         )
 
     def _rows_are_ordinals(self, identity: _TokenIdentity) -> bool:
-        """Whether request ordinal i is token row i for every request (one
-        row each); memoized with the step's identity."""
+        """Whether batch request row i maps monotonically to request ordinal i.
+
+        Supports both 1-row-per-request decode and contiguous multi-row MTP
+        decode (where request r owns a contiguous run of rows with ordinal r),
+        since both AdmissionWorker and publish_and_map group by request ordinal.
+        Memoized with the step's identity.
+        """
         memo = UnifiedKVStagingProvider._rows_are_ordinals_memo
         if memo is None or memo[0] is not identity:
             ordinals = identity.token_request_ordinals
             n = len(identity.ordinal_to_request)
-            memo = (
-                identity,
-                ordinals.numel() >= n
-                and torch.equal(ordinals[:n], torch.arange(n, dtype=ordinals.dtype)),
-            )
+            m = ordinals.numel()
+            if m >= n and n > 0:
+                if m == n:
+                    ok = bool(
+                        torch.equal(ordinals, torch.arange(n, dtype=ordinals.dtype))
+                    )
+                else:
+                    # Monotonically non-decreasing starting at 0, stepping by
+                    # at most +1, and reaching n - 1: request r is batch row r.
+                    diffs = ordinals[1:] - ordinals[:-1]
+                    ok = bool(
+                        int(ordinals[0].item()) == 0
+                        and int(ordinals[-1].item()) == n - 1
+                        and bool((diffs >= 0).all().item())
+                        and bool((diffs <= 1).all().item())
+                    )
+            else:
+                ok = False
+            memo = (identity, ok)
             UnifiedKVStagingProvider._rows_are_ordinals_memo = memo
         return memo[1]
 
@@ -2431,15 +2483,26 @@ class UnifiedKVStagingProvider:
         """This layer's (offsets, page ids, total) for the fused publish.
 
         Per layer, so a deferred page-slot resolver still reads its own
-        fetch's plan; the page ids cover the whole arena, the most any event
-        can stage.
+        fetch's plan; the page ids cover the whole arena (or per-event page
+        bound when token-addressed), the most any event can stage.
         """
         buffers = self._fused_plan
-        if buffers is None or buffers[1].device != device:
+        arena = self._arena
+        max_pages = max(
+            1,
+            arena.capacity_pages,
+            int(getattr(arena, "event_page_capacity", 0) or 0)
+            * int(getattr(arena, "partitions", 1) or 1),
+        )
+        if (
+            buffers is None
+            or buffers[1].device != device
+            or buffers[1].numel() < max_pages
+        ):
             i32 = dict(dtype=torch.int32, device=device)
             buffers = (
                 torch.zeros(self._peer_fetch.max_batch_requests + 1, **i32),
-                torch.zeros(max(1, self._arena.capacity_pages), **i32),
+                torch.zeros(max_pages, **i32),
                 torch.zeros(1, **i32),
             )
             self._fused_plan = buffers
@@ -2458,6 +2521,7 @@ class UnifiedKVStagingProvider:
         plan: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         row_masks: torch.Tensor | None,
         whole_pages: torch.Tensor | None,
+        staging_rows: torch.Tensor | None,
         indices: torch.Tensor,
         counts: torch.Tensor,
     ) -> None:
@@ -2477,6 +2541,9 @@ class UnifiedKVStagingProvider:
                 full_pages_per_request=reservation.full_pages_per_request,
                 whole_pages_out=torch.zeros_like(whole_pages),
             )
+            if staging_rows is not None:
+                masks["staging_rows_out"] = torch.zeros_like(staging_rows)
+                masks["max_staging_rows"] = slot_count * block
         offsets, page_ids, total = ext.build_and_publish_plan(
             topk_indices,
             is_remote,
@@ -2501,6 +2568,7 @@ class UnifiedKVStagingProvider:
             block,
             staging_slot_base=slot_base,
             row_masks=masks.get("row_masks_out"),
+            **({"staging_rows": masks["staging_rows_out"]} if "staging_rows_out" in masks else {}),
         )
         fused_offsets, fused_pages, fused_total = plan
         pages = int(total.item())
@@ -2518,6 +2586,10 @@ class UnifiedKVStagingProvider:
                 whole_pages[:pages], masks["whole_pages_out"][:pages]
             ):
                 differs.append("whole_pages")
+            if staging_rows is not None and not torch.equal(
+                staging_rows[:pages], masks["staging_rows_out"][:pages]
+            ):
+                differs.append("staging_rows")
         if not torch.equal(indices, shadow_indices):
             differs.append("staging_indices")
         if not torch.equal(counts, shadow_counts):
@@ -2682,11 +2754,17 @@ class UnifiedKVStagingProvider:
                 offsets_buffer = request_page_offsets
                 request_page_offsets = request_page_offsets[: num_requests + 1]
                 fetch_seq = reservation.fetch_seq
-                max_miss_pages = slot_count if step_page_bound is not None else 0
+                max_miss_pages = (
+                    row_masks.numel()
+                    if token_rows
+                    else (slot_count if step_page_bound is not None else 0)
+                )
                 grouping = None
                 if reservation.grouping_pages_cap:
                     cap = reservation.grouping_pages_cap
-                    flag_len = 0 if whole_pages is None else min(slot_count, cap)
+                    flag_len = (
+                        0 if whole_pages is None else min(whole_pages.numel(), cap)
+                    )
                     words = (
                         2
                         + 2 * (num_requests + 1)
@@ -2715,11 +2793,17 @@ class UnifiedKVStagingProvider:
                     whole_pages_out=whole_pages,
                     max_miss_pages=max_miss_pages,
                     grouping=grouping,
+                    **row_caps,
                 )
                 if reservation.deferred:
                     mask_buffers = (
                         self._row_mask_buffers[(device, 0)]
                         if row_masks is not None
+                        else ()
+                    )
+                    rows_buffers = (
+                        (self._staging_rows_buffers[device],)
+                        if token_rows
                         else ()
                     )
                     acc = reservation.acc
@@ -2738,6 +2822,7 @@ class UnifiedKVStagingProvider:
                             plan_indices,
                             plan_counts,
                             *mask_buffers,
+                            *rows_buffers,
                             *(() if grouping is None else (acc.selected, grouping[0])),
                         ),
                         scalars=(
@@ -2746,6 +2831,7 @@ class UnifiedKVStagingProvider:
                             layer_index,
                             reservation.full_pages_per_request,
                             reservation.row_masks,
+                            token_rows,
                             reservation.counts,
                             reservation.grouping_pages_cap,
                             reservation.grouping_counts,
@@ -2763,6 +2849,14 @@ class UnifiedKVStagingProvider:
                         ),
                         ext=session._ext,
                         reservation=reservation,
+                        token_rows_update=(
+                            (
+                                staging_rows.data_ptr(),
+                                slot_count * storage_block_size,
+                            )
+                            if token_rows
+                            else None
+                        ),
                         check=(
                             functools.partial(
                                 self._check_fused_publish,
@@ -2780,6 +2874,7 @@ class UnifiedKVStagingProvider:
                                 ),
                                 row_masks=row_masks,
                                 whole_pages=whole_pages,
+                                staging_rows=staging_rows,
                                 indices=plan_indices,
                                 counts=plan_counts,
                             )
@@ -2799,12 +2894,11 @@ class UnifiedKVStagingProvider:
                         is_valid=is_valid,
                         slot_base=slot_base,
                         slot_count=slot_count,
-                        max_miss_pages=(
-                            slot_count if step_page_bound is not None else 0
-                        ),
+                        max_miss_pages=max_miss_pages,
                         plan=(request_page_offsets, logical_page_ids, total_pages),
                         row_masks=row_masks,
                         whole_pages=whole_pages,
+                        staging_rows=staging_rows,
                         indices=plan_indices,
                         counts=plan_counts,
                     )
@@ -2818,6 +2912,7 @@ class UnifiedKVStagingProvider:
                     logical_page_ids=logical_page_ids,
                     total_pages=total_pages,
                     staging_slot_base=slot_base,
+                    whole_pages=whole_pages if token_rows else None,
                 )
             else:
                 # The slot-wait runs inside ukv_publish_miss_pages_kernel: its
@@ -2919,6 +3014,7 @@ class UnifiedKVStagingProvider:
                 staging_cache=self._peer_fetch_staging_cache(storage_block_size),
                 staging_token_indices=self._unsqueezed(staging_token_indices),
                 staging_token_counts=staging_token_counts,
+                remote_indices_2d=staging_token_indices,
                 ticket=_PeerFetchStagingTicket(session, fetch_seq),
                 namespace_id=self._namespace_id,
                 fetch_epoch=fetch_epoch,
@@ -2931,7 +3027,11 @@ class UnifiedKVStagingProvider:
                 staging_slot_base=slot_base,
                 staging_slot_count=slot_count,
                 staging_partition=partition,
-                consumed_event=self._consumed_event_ring.next(device),
+                consumed_event=(
+                    None
+                    if worker_workspace
+                    else self._consumed_event_ring.next(device)
+                ),
                 row_masks=row_masks,
                 whole_pages=whole_pages,
                 staging_rows=staging_rows,
@@ -3613,10 +3713,11 @@ class UnifiedKVStagingProvider:
             and prepared.fetch_seq is not None
             and isinstance(arena, WorkerStagingWorkspace)
         ):
+            dev_idx = prepared.staging_cache.device.index or 0
             arena.release_after_stream(
                 prepared.namespace_id,
                 prepared.fetch_epoch,
-                torch.cuda.current_stream(),
+                _current_stream(dev_idx),
             )
             prepared.released = True
             return

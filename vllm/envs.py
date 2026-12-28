@@ -269,6 +269,7 @@ if TYPE_CHECKING:
     VLLM_PP_DECODE_PHASE_BALANCE: bool = True
     VLLM_PP_ASYNC_METADATA: bool = False
     VLLM_PP_EXTRA_INFLIGHT_BATCHES: int = 0
+    VLLM_ENGINE_SCHEDULE_AHEAD: bool = False
     VLLM_PP_MAX_PENDING_SENDS: int = 1
     VLLM_WORKER_SIDE_RPCS: str = ""
     VLLM_DSV4_COMPRESSOR_HALO: bool = False
@@ -1922,6 +1923,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # processing the oldest batch's output and scheduling the next one.
     "VLLM_PP_EXTRA_INFLIGHT_BATCHES": lambda: int(
         os.getenv("VLLM_PP_EXTRA_INFLIGHT_BATCHES", "0")
+    ),
+    # Batch queue: once the oldest batch's output arrives, schedule and
+    # dispatch the next batch before processing that output, so the output
+    # bookkeeping overlaps the batches in flight. The next batch does not see
+    # that output (e.g. a load it reports finished is scheduled one step later).
+    "VLLM_ENGINE_SCHEDULE_AHEAD": lambda: bool(
+        int(os.getenv("VLLM_ENGINE_SCHEDULE_AHEAD", "0"))
     ),
     # PP: steps a stage may have sent (metadata and tensors) that the next
     # stage has not received yet when it starts the next step. 1 waits for

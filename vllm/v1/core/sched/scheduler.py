@@ -76,6 +76,7 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.unified_kv import ctrl_channel
 from vllm.v1.unified_kv.admission import (
     UnifiedKVAdmissionCommandMetadata,
     UnifiedKVAdmissionWorkerMetadata,
@@ -124,10 +125,16 @@ _FIT_CHUNK_ALIGN = 64
 
 class Scheduler(SchedulerInterface):
     _ukv_trace: ukv_req_trace.UnifiedKVRequestTrace | None = None
+    _ukv_ctrl: ctrl_channel.ControlReceiver | None = None
+    _ukv_cmd: ctrl_channel.CommandPublisher | None = None
+    _ukv_load_ranks: dict[str, set[int]] | None = None
+    _ukv_load_invalid_blocks: dict[str, set[int]] | None = None
     _ukv_census_calls = 0
     _fit_chunks_to_kv = False
     _preempt_resubmit = False
     _debug_preempt_every = 0
+    _c4a_permute_keys = "swap"
+    _post_dispatch_items: frozenset[str] = frozenset()
 
     def __init__(
         self,
@@ -356,6 +363,22 @@ class Scheduler(SchedulerInterface):
             if ukv_req_trace.ENABLED and unified_kv_config.role == "producer"
             else None
         )
+        self._ukv_ctrl = (
+            ctrl_channel.ControlReceiver(ctrl_channel.channel_address(vllm_config))
+            if ctrl_channel.ENABLED
+            and unified_kv_config.role == "producer"
+            and self.connector is not None
+            else None
+        )
+        self._ukv_cmd = (
+            ctrl_channel.CommandPublisher(ctrl_channel.cmd_channel_address(vllm_config))
+            if ctrl_channel.cmd_channel_enabled()
+            and unified_kv_config.role == "producer"
+            and self.connector is not None
+            else None
+        )
+        self._ukv_load_ranks = {} if self._ukv_ctrl is not None else None
+        self._ukv_load_invalid_blocks = {} if self._ukv_ctrl is not None else None
         self.unified_kv_require_handoff = unified_kv_config.require_handoff
         self.unified_kv_archive_enabled = unified_kv_config.archive_transport_enabled
         self.unified_kv_store_export_at_handoff = (
@@ -379,6 +402,16 @@ class Scheduler(SchedulerInterface):
             unified_kv_config.load_lookahead_min_free_blocks
         )
         self._post_dispatch_items = post_dispatch_items(unified_kv_config)
+        self._c4a_permute_keys = (
+            "evict"
+            if unified_kv_config.c4a_permute_keys == "auto"
+            and unified_kv_config.store_export
+            else (
+                "swap"
+                if unified_kv_config.c4a_permute_keys == "auto"
+                else unified_kv_config.c4a_permute_keys
+            )
+        )
         # A producer's handoff and C4A permutation need the warm top-k of the
         # last prompt token, which the sparse indexer records for prefill rows
         # only; the worker takes a chunk this short for a decode row.
@@ -674,12 +707,19 @@ class Scheduler(SchedulerInterface):
 
         self._num_schedules += 1
         self._run_due_post_dispatch_work()
+        if self._drain_unified_kv_ctrl():
+            # Freed now, so this schedule() can already use the blocks.
+            self._apply_unified_kv_warm_releases()
 
         scheduled_new_reqs: list[Request] = []
         scheduled_resumed_reqs: list[Request] = []
         scheduled_running_reqs: list[Request] = []
         preempted_reqs: list[Request] = []
-        request_error_ids: list[str] = []
+        request_error_ids: list[str] = list(
+            getattr(self, "_oob_load_error_ids", None) or ()
+        )
+        if getattr(self, "_oob_load_error_ids", None):
+            self._oob_load_error_ids.clear()
 
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
@@ -789,11 +829,14 @@ class Scheduler(SchedulerInterface):
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
-            num_new_tokens = min(
-                num_new_tokens,
-                self.max_model_len
-                - request.num_computed_tokens
-                - self.num_sampled_tokens_per_step,
+            num_new_tokens = max(
+                0,
+                min(
+                    num_new_tokens,
+                    self.max_model_len
+                    - request.num_computed_tokens
+                    - self.num_sampled_tokens_per_step,
+                ),
             )
             if self._max_decode_row_tokens:
                 num_new_tokens = self._cap_before_short_final_chunk(
@@ -1035,31 +1078,45 @@ class Scheduler(SchedulerInterface):
                 request = request_queue.peek_request()
                 request_id = request.request_id
 
-                handoff = get_unified_kv_request_handoff(
-                    request.kv_transfer_params,
-                    request_id=request_id,
-                )
-                if self._requires_unified_kv_handoff(request) and handoff is None:
-                    self._finish_missing_unified_kv_handoff(
-                        request,
-                        request_error_ids,
+                if getattr(request, "_ukv_handoff_applied", False):
+                    if self._is_blocked_waiting_status(
+                        request.status
+                    ) and not self._try_promote_blocked_waiting_request(request):
+                        if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                            logger.debug(
+                                "%s is still in WAITING_FOR_REMOTE_KVS state.",
+                                request_id,
+                            )
+                        request_queue.pop_request()
+                        step_skipped_waiting.prepend_request(request)
+                        continue
+                else:
+                    handoff = get_unified_kv_request_handoff(
+                        request.kv_transfer_params,
+                        request_id=request_id,
                     )
-                    continue
-                if handoff is not None:
-                    self.kv_cache_manager.apply_unified_kv_handoff(handoff)
-
-                # try to promote blocked statuses while traversing skipped queue.
-                if self._is_blocked_waiting_status(
-                    request.status
-                ) and not self._try_promote_blocked_waiting_request(request):
-                    if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                        logger.debug(
-                            "%s is still in WAITING_FOR_REMOTE_KVS state.",
-                            request_id,
+                    if self._requires_unified_kv_handoff(request) and handoff is None:
+                        self._finish_missing_unified_kv_handoff(
+                            request,
+                            request_error_ids,
                         )
-                    request_queue.pop_request()
-                    step_skipped_waiting.prepend_request(request)
-                    continue
+                        continue
+                    if handoff is not None:
+                        self.kv_cache_manager.apply_unified_kv_handoff(handoff)
+                        request._ukv_handoff_applied = True
+
+                    # try to promote blocked statuses while traversing skipped queue.
+                    if self._is_blocked_waiting_status(
+                        request.status
+                    ) and not self._try_promote_blocked_waiting_request(request):
+                        if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                            logger.debug(
+                                "%s is still in WAITING_FOR_REMOTE_KVS state.",
+                                request_id,
+                            )
+                        request_queue.pop_request()
+                        step_skipped_waiting.prepend_request(request)
+                        continue
 
                 # Check that adding the request still respects the max_loras
                 # constraint.
@@ -1710,6 +1767,13 @@ class Scheduler(SchedulerInterface):
             self._queue_unified_kv_c4a_permutations(num_scheduled_tokens)
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
+            if self._ukv_cmd is not None:
+                pop_loads = getattr(
+                    self.connector, "pop_pending_store_loads", None
+                )
+                loads = pop_loads() if pop_loads is not None else None
+                if loads is not None:
+                    self._ukv_cmd.publish(ctrl_channel.CMD_STORE_LOADS, loads)
 
         # Build the connector meta for ECConnector
         if self.ec_connector is not None:
@@ -2844,6 +2908,9 @@ class Scheduler(SchedulerInterface):
                 num_scheduled_tokens,
             )
 
+        if self._drain_unified_kv_ctrl():
+            with self._deferring_block_returns():
+                self._apply_unified_kv_warm_releases()
         # Worker metadata may be required by request_finished() below. Consume
         # it before finished requests are freed; transfer completion signals are
         # deliberately handled later because those requests may still be running.
@@ -3412,6 +3479,11 @@ class Scheduler(SchedulerInterface):
             self.waiting.remove_requests(waiting_requests_to_remove)
             self.skipped_waiting.remove_requests(waiting_requests_to_remove)
 
+        # Drain any out-of-band load completions before checking
+        # WAITING_FOR_REMOTE_KVS, otherwise a load whose workers all reported
+        # done before this abort would keep delay_free_blocks=True forever.
+        self._drain_unified_kv_ctrl()
+
         # Second pass: set status and free requests
         for request in valid_requests:
             delay_free_blocks = False
@@ -3837,6 +3909,10 @@ class Scheduler(SchedulerInterface):
             self.kv_event_publisher.shutdown()
         if self.connector is not None:
             self.connector.shutdown()
+        if self._ukv_ctrl is not None:
+            self._ukv_ctrl.close()
+        if self._ukv_cmd is not None:
+            self._ukv_cmd.close()
 
         if self.ec_connector is not None:
             self.ec_connector.shutdown()
@@ -3958,9 +4034,19 @@ class Scheduler(SchedulerInterface):
         if spec is None:
             return
         C4A_PERMUTATION_STATS.discarded += 1
-        self.kv_cache_manager.evict_unified_kv_c4a_keys(
-            request.request_id, spec.first_private_page, spec.num_pages
+        evict = partial(
+            self.kv_cache_manager.evict_unified_kv_c4a_keys,
+            request.request_id,
+            spec.first_private_page,
+            spec.num_pages,
         )
+        if "evict_c4a_keys" in self._post_dispatch_items:
+            self._defer_to_post_dispatch(
+                evict,
+                next_dispatch=not getattr(self, "_in_dispatched_ahead", False),
+            )
+        else:
+            evict()
 
     def _settle_unified_kv_c4a_permutation(self, request: Request) -> bool:
         """Mirror the workers' C4A permutation before block ids are read.
@@ -3978,6 +4064,9 @@ class Scheduler(SchedulerInterface):
             self._discard_unified_kv_c4a_permutation(request)
             return True
         assert self.connector is not None
+        key_mode = self._c4a_permute_keys
+        defer_item = "evict_c4a_keys" if key_mode == "evict" else "swap_block_keys"
+        defer_keys = defer_item in self._post_dispatch_items
         try:
             plan = self.connector.plan_unified_kv_producer_layout(request)
         except C4APermutationMismatch as exc:
@@ -3989,11 +4078,21 @@ class Scheduler(SchedulerInterface):
             try:
                 # Validates before mutating, so a failure leaves the
                 # pre-permutation tables intact.
-                self.kv_cache_manager.permute_unified_kv_pages(request, plan)
+                key_work = self.kv_cache_manager.permute_unified_kv_pages(
+                    request,
+                    plan,
+                    key_mode=key_mode,
+                    defer_keys=defer_keys,
+                )
             except (ValueError, KeyError) as exc:
                 failure = exc
                 private_range = (plan.first_private_page, plan.num_pages)
             else:
+                if key_work is not None:
+                    self._defer_to_post_dispatch(
+                        key_work,
+                        next_dispatch=not getattr(self, "_in_dispatched_ahead", False),
+                    )
                 C4A_PERMUTATION_STATS.record_plan(plan)
                 return True
         C4A_PERMUTATION_STATS.mismatches += 1
@@ -4003,9 +4102,18 @@ class Scheduler(SchedulerInterface):
             request.request_id,
             failure,
         )
-        self.kv_cache_manager.evict_unified_kv_c4a_keys(
-            request.request_id, *private_range
+        evict_fail = partial(
+            self.kv_cache_manager.evict_unified_kv_c4a_keys,
+            request.request_id,
+            *private_range,
         )
+        if "evict_c4a_keys" in self._post_dispatch_items:
+            self._defer_to_post_dispatch(
+                evict_fail,
+                next_dispatch=not getattr(self, "_in_dispatched_ahead", False),
+            )
+        else:
+            evict_fail()
         return False
 
     def _connector_finished(
@@ -4233,8 +4341,21 @@ class Scheduler(SchedulerInterface):
         owners = block_pool._namespace_owner_by_block_object
         seen: set[int] = set()
         held: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        by_kind: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         num_requests: dict[str, int] = defaultdict(int)
+        request_ids: dict[str, set[str]] = defaultdict(set)
+        groups = self.kv_cache_config.kv_cache_groups
         for manager in self.kv_cache_manager.coordinator.single_type_managers:
+            group_layers = groups[manager.kv_cache_group_id].layer_names
+            first_layer = group_layers[0] if group_layers else ""
+            if first_layer.endswith("swa_cache"):
+                kind = "swa"
+            elif first_layer.endswith("state_cache"):
+                kind = "c4_state" if manager.block_size < 8 else "c128_state"
+            elif len(group_layers) == 1:
+                kind = "c4a"
+            else:
+                kind = "full"
             for req_id, blocks in manager.req_to_blocks.items():
                 request = self.requests.get(req_id)
                 if request is None or request.is_finished():
@@ -4259,14 +4380,18 @@ class Scheduler(SchedulerInterface):
                     namespace = owners.get(id(block))
                     pool = "main" if namespace is None else str(namespace.namespace_id)
                     held[state][pool] += 1
+                    by_kind[state][kind] += 1
                     counted = True
                 if counted:
                     num_requests[state] += 1
+                    request_ids[state].add(req_id)
         totals = {"main": block_pool.num_gpu_blocks}
         for namespace_id, namespace in block_pool.namespace_pools.items():
             totals[str(namespace_id)] = namespace.num_gpu_blocks
         return {
             "held": {state: dict(pools) for state, pools in held.items()},
+            "by_kind": {state: dict(kinds) for state, kinds in by_kind.items()},
+            "reqs": {state: len(ids) for state, ids in request_ids.items()},
             "requests": dict(num_requests),
             "free": self._ukv_pool_free_blocks(),
             "total": totals,
@@ -4509,6 +4634,68 @@ class Scheduler(SchedulerInterface):
                 evicted,
                 len(slots),
             )
+
+    def _drain_unified_kv_ctrl(self) -> bool:
+        """Feed the workers' out-of-band reports to the connector.
+
+        Returns:
+            Whether any report arrived.
+        """
+        if self._ukv_ctrl is None:
+            return False
+        assert self.connector is not None
+        messages = self._ukv_ctrl.drain()
+        for message in messages:
+            if message.get("kind") == ctrl_channel.LOAD_DONE:
+                self._apply_oob_load_done(message)
+                continue
+            self.connector.update_connector_worker_meta(
+                ctrl_channel.to_worker_metadata(message)
+            )
+        return bool(messages)
+
+    def _apply_oob_load_done(self, message: dict[str, Any]) -> None:
+        req_id = str(message["req_id"])
+        rank = int(message["rank"])
+        world = int(message["world"])
+        invalid = message.get("invalid_block_ids") or ()
+        if self._ukv_load_ranks is None:
+            self._ukv_load_ranks = {}
+        if self._ukv_load_invalid_blocks is None:
+            self._ukv_load_invalid_blocks = {}
+        ranks = self._ukv_load_ranks.setdefault(req_id, set())
+        ranks.add(rank)
+        if invalid:
+            self._ukv_load_invalid_blocks.setdefault(req_id, set()).update(
+                int(b) for b in invalid
+            )
+        if len(ranks) < world:
+            return
+        self._ukv_load_ranks.pop(req_id, None)
+        bad_blocks = self._ukv_load_invalid_blocks.pop(req_id, None)
+        req = self.requests.get(req_id)
+        if req is None:
+            return
+        if bad_blocks and req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+            failed = self._handle_invalid_blocks(bad_blocks, {})
+            if failed and not self.recompute_kv_load_failures:
+                for fid in failed:
+                    freq = self.requests.get(fid)
+                    if freq is not None and not freq.is_finished():
+                        self._pending_request_errors[fid] = freq
+                        err_list = getattr(self, "_oob_load_error_ids", None)
+                        if err_list is None:
+                            err_list = self._oob_load_error_ids = []
+                        err_list.append(fid)
+                self.finish_requests(failed, RequestStatus.FINISHED_ERROR)
+                return
+        if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+            self.finished_recving_kv_req_ids.add(req_id)
+            if self._ukv_trace is not None:
+                self._ukv_trace.mark(req, "load_done")
+        elif RequestStatus.is_finished(req.status):
+            with self._deferring_block_returns():
+                self._free_blocks(req)
 
     def _apply_unified_kv_warm_releases(self) -> None:
         """Release initial-transfer blocks after all producer ranks ACK."""

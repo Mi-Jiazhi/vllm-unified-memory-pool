@@ -33,8 +33,12 @@ from .deepseek_v2 import (
     DeepseekV2DecoderLayer,
     DeepseekV2MixtureOfExperts,
     DeepseekV2MoE,
+    _eager_allreduce_norm_fusion,
     _try_load_fp8_indexer_wk,
     get_spec_layer_idx_from_weight_name,
+)
+from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+    fused_allreduce_rms_norm,
 )
 from .utils import get_pp_missing_layer_names, maybe_prefix
 
@@ -90,11 +94,13 @@ class DeepSeekMultiTokenPredictorLayer(nn.Module):
         self.shared_head = SharedHead(
             config=config, prefix=prefix, quant_config=quant_config
         )
+        self.fuse_allreduce_norm = _eager_allreduce_norm_fusion(vllm_config)
         self.mtp_block = DeepseekV2DecoderLayer(
             vllm_config,
             prefix,
             config=self.config,
             topk_indices_buffer=topk_indices_buffer,
+            fuse_allreduce_norm=self.fuse_allreduce_norm,
         )
 
     def forward(
@@ -120,6 +126,13 @@ class DeepSeekMultiTokenPredictorLayer(nn.Module):
             hidden_states=hidden_states,
             residual=None,
         )
+        if self.fuse_allreduce_norm:
+            # Recycle the post-final-norm hidden into the next draft step and
+            # save the all-reduced pre-norm hidden in residual_out for logits.
+            normed, pre_norm_hidden = fused_allreduce_rms_norm(
+                hidden_states, residual, self.shared_head.norm
+            )
+            return pre_norm_hidden, normed
         hidden_states = residual + hidden_states  # pre-final-norm (logits hidden)
         # Recycle the post-final-norm hidden into the next draft step.
         # compute_logits applies shared_head (== final norm) to the pre-norm

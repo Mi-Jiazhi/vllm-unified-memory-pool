@@ -56,6 +56,7 @@ def _prepare_uniform_decode_kernel(
     block_table_stride,
     expanded_block_table_ptr,
     expanded_bt_stride,
+    active_cols,
     decode_lens_ptr,
     max_decode_len,
     BLOCK_SIZE: tl.constexpr,
@@ -69,12 +70,12 @@ def _prepare_uniform_decode_kernel(
     per_token_seq_len = seq_len - max_decode_len + local_idx + 1
     tl.store(decode_seq_lens_ptr + idx, per_token_seq_len)
 
-    # Copy block table row.
+    # Copy active block table columns.
     src = block_table_ptr + req_id * block_table_stride
     dst = expanded_block_table_ptr + idx * expanded_bt_stride
-    for i in tl.range(0, expanded_bt_stride, BLOCK_SIZE):
+    for i in tl.range(0, active_cols, BLOCK_SIZE):
         off = i + tl.arange(0, BLOCK_SIZE)
-        mask = off < expanded_bt_stride
+        mask = off < active_cols
         src_block = tl.load(src + off, mask=mask)
         tl.store(dst + off, src_block, mask=mask)
 
@@ -377,6 +378,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         use_native: bool,
         next_n: int,
         max_decode_len: int,
+        max_seq_len: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, bool]:
         """Expand seq_lens/block_table/decode_lens for the decode kernels.
 
@@ -397,13 +399,22 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             if min_decode_len == max_decode_len:
                 # Uniform decode lengths.
                 num_decode_tokens = num_decodes * max_decode_len
+                full_cols = self.expanded_block_table_buffer.stride(0)
+                if max_seq_len is not None and max_seq_len > 0:
+                    active_cols = min(
+                        full_cols,
+                        cdiv(max_seq_len, self.kv_cache_spec.block_size),
+                    )
+                else:
+                    active_cols = full_cols
                 _prepare_uniform_decode_kernel[(num_decode_tokens,)](
                     seq_lens,
                     self.decode_seq_lens_buffer,
                     block_table,
                     block_table.stride(0),
                     self.expanded_block_table_buffer,
-                    self.expanded_block_table_buffer.stride(0),
+                    full_cols,
+                    active_cols,
                     self.decode_lens_buffer,
                     max_decode_len,
                     BLOCK_SIZE=1024,
@@ -492,22 +503,29 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         num_decode_tokens: int,
     ) -> DeepSeekV32IndexerDecodeMetadata:
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
-        torch.diff(
-            common_attn_metadata.query_start_loc[: num_decodes + 1],
-            out=self.decode_lens_buffer[:num_decodes],
-        )
-        self._decode_lens_layout = self._steady_decode_lens_layout(
-            query_start_loc_cpu, num_decodes
-        )
-        decode_lens = self.decode_lens_buffer[:num_decodes]
         decode_lens_cpu = torch.diff(query_start_loc_cpu[: num_decodes + 1])
-
-        seq_lens = common_attn_metadata.seq_lens[:num_decodes]
-        block_table = common_attn_metadata.block_table_tensor[:num_decodes, ...]
-
+        min_decode_len = int(decode_lens_cpu.min().item())
         max_decode_len = int(decode_lens_cpu.max().item())
         next_n = 1 + self.num_speculative_tokens
         use_native = not self.use_flattening and max_decode_len <= next_n
+
+        # On the uniform flatten path, _prepare_uniform_decode_kernel overwrites
+        # self.decode_lens_buffer[:num_decode_tokens] = 1 directly, so skip the
+        # redundant GPU torch.diff launch!
+        if use_native or max_decode_len <= 1 or min_decode_len != max_decode_len:
+            torch.diff(
+                common_attn_metadata.query_start_loc[: num_decodes + 1],
+                out=self.decode_lens_buffer[:num_decodes],
+            )
+            self._decode_lens_layout = self._steady_decode_lens_layout(
+                query_start_loc_cpu, num_decodes
+            )
+        else:
+            self._decode_lens_layout = None
+        decode_lens = self.decode_lens_buffer[:num_decodes]
+
+        seq_lens = common_attn_metadata.seq_lens[:num_decodes]
+        block_table = common_attn_metadata.block_table_tensor[:num_decodes, ...]
 
         seq_lens, block_table, decode_lens, batch_size, requires_padding = (
             self._prepare_decode_tensors(
@@ -521,6 +539,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 use_native=use_native,
                 next_n=next_n,
                 max_decode_len=max_decode_len,
+                max_seq_len=common_attn_metadata.max_seq_len,
             )
         )
 
@@ -737,17 +756,89 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         assert decode is not None
         num_decodes = metadata.num_decodes
         if self.num_speculative_tokens:
-            new_decode = self._build_decode_metadata(
-                cm, num_decodes, metadata.num_decode_tokens
+            slot_mapping = self._refresh_slot_mapping(metadata, cm, step_objects)
+            prefill_chunk = self._refresh_prefill_chunk(metadata, cm)
+            mtp_key = (
+                "indexer_mtp_decode",
+                cm.seq_lens.data_ptr(),
+                cm.block_table_tensor.data_ptr(),
+                num_decodes,
+                metadata.num_decode_tokens,
+                self.compress_ratio,
+                self.kv_cache_spec.storage_block_size,
+                self.num_sms,
             )
-            if new_decode.seq_lens.shape != decode.seq_lens.shape:
-                return None
+            source = step_objects.get(mtp_key)
+            if source is None:
+                new_decode = self._build_decode_metadata(
+                    cm, num_decodes, metadata.num_decode_tokens
+                )
+                if new_decode.seq_lens.shape != decode.seq_lens.shape:
+                    return None
+                step_objects[mtp_key] = (self, new_decode)
+                return replace_metadata(
+                    metadata,
+                    max_seq_len=cm.max_seq_len,
+                    slot_mapping=slot_mapping,
+                    decode=new_decode,
+                    unified_kv_prefill_chunk=prefill_chunk,
+                )
+            src_builder, src_decode = source
+            n_seq = src_decode.seq_lens.numel()
+            if src_decode.seq_lens.data_ptr() == src_builder.decode_seq_lens_buffer.data_ptr():
+                defer_step_work(
+                    step_objects,
+                    _copy_buffers,
+                    (
+                        self.decode_seq_lens_buffer[:n_seq],
+                        src_builder.decode_seq_lens_buffer[:n_seq],
+                    ),
+                )
+            elif self.compress_ratio > 1:
+                defer_step_work(
+                    step_objects,
+                    _copy_buffers,
+                    (
+                        self.expanded_seq_lens_buffer[:n_seq],
+                        src_builder.expanded_seq_lens_buffer[:n_seq],
+                    ),
+                )
+            if src_decode.block_table.data_ptr() == src_builder.expanded_block_table_buffer.data_ptr():
+                n_bt_rows = src_decode.block_table.shape[0]
+                full_cols = self.expanded_block_table_buffer.stride(0)
+                active_cols = (
+                    min(full_cols, cdiv(cm.max_seq_len, self.kv_cache_spec.block_size))
+                    if cm.max_seq_len > 0
+                    else full_cols
+                )
+                defer_step_work(
+                    step_objects,
+                    _copy_buffers,
+                    (
+                        self.expanded_block_table_buffer[:n_bt_rows, :active_cols],
+                        src_builder.expanded_block_table_buffer[:n_bt_rows, :active_cols],
+                    ),
+                )
+            n_lens = src_decode.decode_lens.shape[0]
+            defer_step_work(
+                step_objects,
+                _copy_buffers,
+                (
+                    self.decode_lens_buffer[:n_lens],
+                    src_builder.decode_lens_buffer[:n_lens],
+                ),
+            )
+            if current_platform.is_cuda() and has_deep_gemm():
+                defer_step_work(
+                    step_objects,
+                    _copy_buffers,
+                    (self.scheduler_metadata_buffer, src_builder.scheduler_metadata_buffer),
+                )
             return replace_metadata(
                 metadata,
                 max_seq_len=cm.max_seq_len,
-                slot_mapping=self._refresh_slot_mapping(metadata, cm, step_objects),
-                decode=new_decode,
-                unified_kv_prefill_chunk=self._refresh_prefill_chunk(metadata, cm),
+                slot_mapping=slot_mapping,
+                unified_kv_prefill_chunk=prefill_chunk,
             )
         layout = self._steady_decode_lens_layout(cm.query_start_loc_cpu, num_decodes)
         if layout != self._decode_lens_layout:

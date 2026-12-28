@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, overload
 
@@ -625,10 +625,16 @@ class KVCacheManager:
         page_masks: Sequence[Sequence[bool] | None],
         allow_missing: bool = False,
         co_owner: Request | None = None,
+        trust_own_table: bool = False,
     ) -> tuple[tuple[list[int], ...], list[tuple["BlockPool", KVCacheBlock]], int]:
         """Pin a finished request's prefix blocks for an external export."""
         return self.coordinator.pin_export_blocks(
-            request, num_tokens, page_masks, allow_missing, co_owner
+            request,
+            num_tokens,
+            page_masks,
+            allow_missing,
+            co_owner,
+            trust_own_table=trust_own_table,
         )
 
     def release_export_blocks(
@@ -836,10 +842,20 @@ class KVCacheManager:
         return self.coordinator.get_unified_kv_c4a_layout(request_id, num_prompt_tokens)
 
     def permute_unified_kv_pages(
-        self, request: Request, plan: "C4APermutationPlan"
-    ) -> None:
+        self,
+        request: Request,
+        plan: "C4APermutationPlan",
+        *,
+        key_mode: str = "swap",
+        defer_keys: bool = False,
+    ) -> Callable[[], None] | None:
         """Mirror a worker-applied C4A permutation in tables and hash keys."""
-        self.coordinator.permute_unified_kv_pages(request, plan)
+        return self.coordinator.permute_unified_kv_pages(
+            request,
+            plan,
+            key_mode=key_mode,
+            defer_keys=defer_keys,
+        )
 
     def evict_unified_kv_c4a_keys(
         self, request_id: str, first_page: int, end_page: int

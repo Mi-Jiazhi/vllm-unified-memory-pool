@@ -25,6 +25,9 @@ from typing import Any
 import torch
 
 FUSED_PUBLISH = os.environ.get("UNIFIED_KV_FUSED_PUBLISH", "1") == "1"
+TOKEN_FUSED_PUBLISH = (
+    FUSED_PUBLISH and os.environ.get("UNIFIED_KV_TOKEN_FUSED_PUBLISH", "1") == "1"
+)
 # Debug: every N-th fused publish per layer also runs the four-kernel chain
 # without the wire and counts mismatching outputs. Synchronizes the stream.
 FUSED_PUBLISH_CHECK_EVERY = int(os.environ.get("UNIFIED_KV_FUSED_PUBLISH_CHECK", "0"))
@@ -168,6 +171,9 @@ class FusedPublishLaunch:
     update: tuple[int, ...]
     ext: Any
     reservation: PublishReservation
+    # Token-addressed staging: (rows_ptr, max_staging_rows) for the two-node
+    # (publish_and_group_token_rows + map_staging_token_indices_row) capture.
+    token_rows_update: tuple[int, int] | None = None
     # UNIFIED_KV_FUSED_PUBLISH_CHECK, run after the launch.
     check: Callable[[], None] | None = None
 
@@ -178,4 +184,19 @@ class FusedPublishLaunch:
             if node == 0:
                 raise RuntimeError("the segment graph has no publish_and_map node")
             graph._ukv_publish_node = node
+        if self.token_rows_update is not None:
+            map_node = getattr(graph, "_ukv_map_node", None)
+            if map_node is None:
+                map_node = int(self.ext.fused_map_node(graph.raw_cuda_graph()))
+                if map_node == 0:
+                    raise RuntimeError("the segment graph has no fused map node")
+                graph._ukv_map_node = map_node
+            self.ext.update_fused_publish(
+                graph.raw_cuda_graph_exec(),
+                node,
+                *self.update,
+                map_node,
+                *self.token_rows_update,
+            )
+            return
         self.ext.update_fused_publish(graph.raw_cuda_graph_exec(), node, *self.update)

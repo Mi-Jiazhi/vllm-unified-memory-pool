@@ -45,7 +45,16 @@ _EARLY_PEER_FETCH_INSTALLS = {"0", "shadow", "1"}
 # UNIFIED_KV_POST_DISPATCH items: keys of promoted loaded requests, archive
 # key restores with their finalize pins, and block releases of finished
 # transfers / warm releases.
-POST_DISPATCH_ITEMS = frozenset({"promote_keys", "restore_keys", "frees"})
+POST_DISPATCH_ITEMS = frozenset(
+    {
+        "promote_keys",
+        "restore_keys",
+        "frees",
+        "swap_block_keys",
+        "evict_c4a_keys",
+    }
+)
+_C4A_PERMUTE_KEYS_MODES = {"swap", "evict", "auto"}
 STORE_EXPORT_TAIL_INTERVAL = 4096
 # The detect kernel stages one request-layer directory in shared memory.
 _TOKEN_BUFFER_MAX_SLOTS = 1024
@@ -324,6 +333,12 @@ class UnifiedKVConfig:
     # and warm pages to the trailing ones, so the initial warm release frees
     # whole bundle blocks. Effective only under use_producer_c4a_permutation.
     producer_c4a_permute: bool = False
+    # Prefix-cache key maintenance when producer_c4a_permute settles:
+    # "swap": swap per-layer keys to follow permuted slots;
+    # "evict": evict private C4A keys instead of swapping (fast when local APC
+    # hit rate is negligible because Mooncake Store serves prefix reuse);
+    # "auto": evict when external store export is active, else swap.
+    c4a_permute_keys: str = "swap"
     # Producer-side APC: allow the native prefix cache to run on the producer
     # (prefill) engine in unified KV P/D mode. Gates every producer-APC
     # behavior: the conservation prefix-caching rejection is waived, and
@@ -565,6 +580,11 @@ class UnifiedKVConfig:
             raise ValueError("UNIFIED_KV_ARCHIVE_ENABLED requires UNIFIED_KV=1.")
         if self.producer_c4a_permute and not self.enabled:
             raise ValueError("UNIFIED_KV_PRODUCER_C4A_PERMUTE requires UNIFIED_KV=1.")
+        if self.c4a_permute_keys not in _C4A_PERMUTE_KEYS_MODES:
+            raise ValueError(
+                "UNIFIED_KV_C4A_PERMUTE_KEYS must be swap, evict or auto, got "
+                f"{self.c4a_permute_keys!r}."
+            )
         if not math.isfinite(self.archive_timeout_s) or self.archive_timeout_s <= 0:
             raise ValueError(
                 "UNIFIED_KV_ARCHIVE_TIMEOUT_S must be finite and positive, got "
@@ -1507,6 +1527,12 @@ def _parse_unified_kv_config(
             env, "UNIFIED_KV_PRODUCER_BUNDLE_ALLOC", default=True
         ),
         producer_c4a_permute=producer_c4a_permute,
+        c4a_permute_keys=_parse_choice(
+            env,
+            "UNIFIED_KV_C4A_PERMUTE_KEYS",
+            "swap",
+            _C4A_PERMUTE_KEYS_MODES,
+        ),
         producer_apc=producer_apc,
         swapped_ring_capacity=_parse_positive_int(
             env, "UNIFIED_KV_SWAPPED_RING_CAPACITY", _DEFAULT_SWAPPED_RING_CAPACITY

@@ -269,6 +269,7 @@ class BlockPool:
         # block but share it).
         self.cached_block_count = 0
         self.prefix_cache_quota_evictions = 0
+        self.eviction_epoch = 0
         # Namespace pools account into the root pool's quota.
         self._quota_root: BlockPool | None = None
         # All kv-cache blocks.
@@ -728,6 +729,7 @@ class BlockPool:
             # fails to count a key another block now owns), so the block no
             # longer occupies cache residency.
             self.cached_block_count -= 1
+            self.eviction_epoch += 1
         return removed_hashes
 
     def _emit_block_removed_events(
@@ -971,6 +973,7 @@ class BlockPool:
                 return 0
         if groups is not None and not groups:
             del self.key_groups_by_block[block_id]
+        self.eviction_epoch += 1
         drop_primary = primary is not None and primary[-4:] in suffixes
         cache = self.cached_block_hash_to_block
         live = [key for key in doomed if cache.pop(key, block_id) is not None]

@@ -502,7 +502,12 @@ class PeerFetchNegotiator:
             )
             return
         try:
-            worker.nixl_wrapper.send_notif(agent_name, notif_msg=notif)
+            lock = getattr(worker, "_nixl_lock", None)
+            if lock is not None:
+                with lock:
+                    worker.nixl_wrapper.send_notif(agent_name, notif_msg=notif)
+            else:
+                worker.nixl_wrapper.send_notif(agent_name, notif_msg=notif)
         except Exception:
             logger.exception(
                 "Unified KV peer fetch registration to engine %s failed to send",
@@ -1491,14 +1496,12 @@ class PeerFetchNegotiator:
                 if self._conserve_pool and int(prefill_request_id) in (
                     self._request_owners
                 ):
-                    # Retirement while a consumer still owns the binding:
-                    # normally the terminal notification retires first, so
-                    # this is the dead-peer lease firing with a silent (but
-                    # possibly alive) consumer — worth seeing in the logs.
-                    logger.warning(
-                        "UKV retiring request %d while it still has a live "
-                        "consumer owner binding (lease expiry with a silent "
-                        "consumer?)",
+                    # Consumer terminal notifications retire the request on the
+                    # producer via done_sending without sending a separate
+                    # owner-unbind message, so _request_owners is cleaned up
+                    # right here on every normal completion. Keep at debug.
+                    logger.debug(
+                        "UKV retiring request %d and clearing consumer owner binding",
                         prefill_request_id,
                     )
                 self._page_table.pop(int(prefill_request_id), None)
@@ -1674,9 +1677,13 @@ class PeerFetchNegotiator:
 
     def _send(self, agent_name: str, prefix: bytes, payload: dict[str, Any]) -> None:
         try:
-            self._worker.nixl_wrapper.send_notif(
-                agent_name, notif_msg=_encode(prefix, payload)
-            )
+            lock = getattr(self._worker, "_nixl_lock", None)
+            msg = _encode(prefix, payload)
+            if lock is not None:
+                with lock:
+                    self._worker.nixl_wrapper.send_notif(agent_name, notif_msg=msg)
+            else:
+                self._worker.nixl_wrapper.send_notif(agent_name, notif_msg=msg)
         except Exception:
             logger.exception(
                 "Unified KV peer fetch failed to send %s to %s",

@@ -475,7 +475,17 @@ class WorkerStagingWorkspace:
                     fence = self._fence_events[unit]
                     assert fence is not None
                     if stream_ordered:
-                        torch.cuda.current_stream().wait_event(fence)
+                        dev_idx = (
+                            0
+                            if self.buffer is None or self.buffer.device.index is None
+                            else self.buffer.device.index
+                        )
+                        raw = torch._C._cuda_getCurrentRawStream(dev_idx)
+                        memo = getattr(self, "_stream_memo", None)
+                        if memo is None or memo[0] != raw:
+                            memo = (raw, torch.cuda.current_stream(dev_idx))
+                            self._stream_memo = memo
+                        memo[1].wait_event(fence)
                     else:
                         fence.synchronize()
                     self._fence_pending[unit] = False

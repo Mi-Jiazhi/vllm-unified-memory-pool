@@ -62,6 +62,19 @@ class NixlPackedLayerRegion:
     num_blocks: int
 
 
+@dataclass(frozen=True)
+class NixlPackedBundleRegion:
+    """Contiguous multi-layer span repeated in every Universal Block."""
+
+    bundle_key: str
+    layer_names: tuple[str, ...]
+    bundle_ordinal: int
+    payload_bytes: int
+    frame_stride_bytes: int
+    offset_bytes: int
+    num_blocks: int
+
+
 @dataclass
 class NixlAgentMetadata:
     engine_id: str
@@ -76,6 +89,7 @@ class NixlAgentMetadata:
     attn_backend_name: str
     physical_blocks_per_logical_kv_block: int
     packed_layer_regions: tuple[NixlPackedLayerRegion, ...] = ()
+    packed_bundle_regions: tuple[NixlPackedBundleRegion, ...] = ()
     archive_protocol_version: int = 0
     # The producer re-homes displaced prompt pages when a consumer finishes.
     apc_restore: bool = False

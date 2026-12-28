@@ -2371,3 +2371,427 @@ def test_blob_block_hashes_empty():
     view = BlobBlockHashes(memoryview(b""), 0)
     assert len(view) == 0
     assert list(view) == []
+
+
+def test_glm51_pp2_packed_block_coalescing_send_lookup_recv(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """GLM-5.1 PP=2 layout (1 block_size=64 full group + 78 block_size=16 MLA groups):
+    verifies 39 local MLA slices per stage coalesce into 1 contiguous composite key
+    per 16-token chunk across send, lookup (across both PP stages), and recv."""
+    import hashlib
+    from vllm.v1.kv_cache_interface import (
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MLAAttentionSpec,
+    )
+
+    monkeypatch.setenv("UNIFIED_KV_STORE_COALESCE_PACKED_BLOCK", "1")
+    spec64 = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    spec16 = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    groups = [
+        KVCacheGroupSpec(
+            [f"idx.{i}" for i in range(78)],
+            spec64,
+        )
+    ] + [KVCacheGroupSpec([f"mla.{i}"], spec16) for i in range(78)]
+    kv_cfg = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+        kv_cache_group_pp_ranks=(
+            ((0, 1),)
+            + tuple((0,) for _ in range(39))
+            + tuple((1,) for _ in range(39))
+        ),
+    )
+    # Verify group_pp_ranks: group 0 on (0, 1); 1..39 on (0,); 40..78 on (1,)
+    coord = mooncake_store_worker.MooncakeStoreCoordinator(
+        groups, scheduler_block_size=64, hash_block_size=16
+    )
+
+    kv_store: dict[str, bytes] = {}
+
+    class _MemStore:
+        def __init__(self) -> None:
+            self.put_calls: list[tuple[list[str], list[list[int]], list[list[int]]]] = []
+            self.get_calls: list[tuple[list[str], list[list[int]], list[list[int]]]] = []
+            self.exist_calls: list[list[str]] = []
+
+        def batch_is_exist(self, keys: list[str]) -> list[int]:
+            self.exist_calls.append(list(keys))
+            return [1 if k in kv_store else 0 for k in keys]
+
+        def batch_put_from_multi_buffers(
+            self,
+            keys: list[str],
+            addrs: list[list[int]],
+            sizes: list[list[int]],
+            _rep_cfg: object,
+        ) -> list[int]:
+            self.put_calls.append((list(keys), list(addrs), list(sizes)))
+            for k, sz in zip(keys, sizes, strict=True):
+                kv_store[k] = b"x" * sum(sz)
+            return [0] * len(keys)
+
+        def batch_get_into_multi_buffers(
+            self,
+            keys: list[str],
+            addrs: list[list[int]],
+            sizes: list[list[int]],
+        ) -> list[int]:
+            self.get_calls.append((list(keys), list(addrs), list(sizes)))
+            return [sum(sz) if k in kv_store else -1 for k, sz in zip(keys, sizes, strict=True)]
+
+    mem_store = _MemStore()
+
+    def _build_stage_worker(pp_rank: int) -> mooncake_store_worker.MooncakeStoreWorker:
+        w = object.__new__(mooncake_store_worker.MooncakeStoreWorker)
+        w.store = mem_store
+        w.coord = coord
+        w._kv_cache_groups = groups
+        w._kv_cache_config = kv_cfg
+        w.pp_size = 2
+        w.pp_rank = pp_rank
+        w.tp_size = 4
+        w.tp_rank = 0
+        w.pcp_size = 1
+        w.pcp_rank = 0
+        w.dcp_size = 1
+        w.dcp_rank = 0
+        w.num_kv_head = 1
+        w.put_step = 1
+        w.block_size = 64
+        w.hash_block_size = 16
+        w._export_ids_lock = threading.Lock()
+        w._record_kv_connector_operation = lambda *a, **kw: None
+        base_meta = KeyMetadata(
+            model_name="glm-5.1",
+            tp_rank=0,
+            pcp_rank=0,
+            dcp_rank=0,
+            pp_rank=pp_rank,
+            cache_prefix="ppsplit:(39, 39)",
+        )
+        frame_stride = 789248
+        g0_bytes = 379904
+        mla_bytes = 10496
+        base_addr = 0x10000000 + pp_rank * 0x80000000
+        dbs: list[ChunkedTokenDatabase] = []
+        for g_idx, g in enumerate(groups):
+            db = ChunkedTokenDatabase(
+                KeyMetadata(
+                    model_name=base_meta.model_name,
+                    tp_rank=base_meta.tp_rank,
+                    pcp_rank=base_meta.pcp_rank,
+                    dcp_rank=base_meta.dcp_rank,
+                    pp_rank=base_meta.pp_rank,
+                    cache_prefix=base_meta.cache_prefix,
+                    group_id=g_idx,
+                ),
+                g.kv_cache_spec.block_size,
+                hash_block_size=16,
+            )
+            db.set_kv_caches_base_addr([base_addr])
+            db.set_block_len([frame_stride])
+            if g_idx == 0:
+                db.set_layer_slices([(base_addr, frame_stride, g0_bytes)])
+            elif (pp_rank == 0 and 1 <= g_idx <= 39) or (
+                pp_rank == 1 and 40 <= g_idx <= 78
+            ):
+                local_slot = (g_idx - 1) % 39
+                db.set_layer_slices(
+                    [(base_addr + g0_bytes + local_slot * mla_bytes, frame_stride, mla_bytes)]
+                )
+            else:
+                db.set_layer_slices([])
+            dbs.append(db)
+        w.token_dbs = dbs
+        w._init_lookup_key_prefixes()
+        w._init_coalesced_bundles()
+        return w
+
+    w_pp0 = _build_stage_worker(0)
+    w_pp1 = _build_stage_worker(1)
+
+    # 78 block_size=16 MLA groups coalesce into 1 bundle; 39 local per PP stage
+    assert len(w_pp0._coalesced_bundles) == 1
+    assert len(w_pp0._coalesced_bundles[0].member_groups) == 78
+    assert list(w_pp0._coalesced_bundles[0].local_member_groups) == list(range(1, 40))
+    assert list(w_pp1._coalesced_bundles[0].local_member_groups) == list(range(40, 79))
+
+    # Simulate saving 128 tokens (2 universal blocks = 8 16-token chunks)
+    token_len = 128
+    hashes = [hashlib.sha256(f"tok:{i}".encode()).digest() for i in range(8)]
+    # With PRODUCER_C4A_PERMUTE=0, all 39 local MLA groups share identical block_ids!
+    shared_16_bids = [10, 11, 12, 13, 20, 21, 22, 23]
+    block_ids = tuple([2, 5] if g == 0 else list(shared_16_bids) for g in range(79))
+
+    for w in (w_pp0, w_pp1):
+        send_t = _make_store_sending_thread(
+            mem_store,  # type: ignore[arg-type]
+            coord=coord,
+            token_databases=w.token_dbs,
+            block_size=64,
+        )
+        send_t.group_to_bundle = w._group_to_bundle
+        send_t.add_stored_request("req-save")
+        req = ReqMeta(
+            req_id="req-save",
+            token_len_chunk=token_len,
+            block_ids=block_ids,
+            block_hashes=hashes,
+            can_save=True,
+            num_prompt_tokens=token_len,
+        )
+        send_t._handle_request(req)
+
+    # Uncoalesced would emit 2 (g0) + 39 * 8 = 314 keys per PP stage!
+    # Coalesced emits 2 (g0) + 1 * 8 = 10 keys per PP stage, and each MLA composite key
+    # merges 39 * 10,496 B = 409,344 B into a SINGLE contiguous physical buffer!
+    assert len(mem_store.put_calls) == 2
+    for keys_put, addrs_put, sizes_put in mem_store.put_calls:
+        assert len(keys_put) == 10
+        mla_puts = [(a, s) for k, a, s in zip(keys_put, addrs_put, sizes_put) if "cprefix" in k]
+        assert len(mla_puts) == 8
+        for addr_segs, size_segs in mla_puts:
+            assert len(addr_segs) == 1
+            assert size_segs == [39 * 10496]
+
+    # Lookup on PP0 rank 0 must check both PP0 and PP1 namespaces and return 128 hit tokens
+    mem_store.exist_calls.clear()
+    hit = w_pp0.lookup(token_len, hashes)
+    assert hit == 128
+    # Chunk-0 probe + full lookup: 2*(2 + 8) = 20 keys total instead of 628!
+    total_probed = sum(len(c) for c in mem_store.exist_calls)
+    assert total_probed <= 24
+
+    # Recv on PP0 and PP1 loads 10 keys each into single contiguous 409,344 B regions
+    for w in (w_pp0, w_pp1):
+        recv_t = mooncake_store_worker.KVCacheStoreRecvingThread(
+            store=mem_store,
+            coord=coord,
+            token_databases=w.token_dbs,
+            block_size=64,
+            tp_rank=0,
+            ready_event=threading.Event(),
+            group_to_bundle=w._group_to_bundle,
+        )
+        recv_t.request_queue.task_done = MagicMock()
+        load_req = ReqMeta(
+            req_id="req-load",
+            token_len_chunk=token_len,
+            block_ids=block_ids,
+            block_hashes=hashes,
+            load_spec=LoadSpec(
+                vllm_cached_tokens=0,
+                kvpool_cached_tokens=token_len,
+                can_load=True,
+                token_len=token_len,
+            ),
+        )
+        recv_t._handle_request(load_req)
+
+    assert len(mem_store.get_calls) == 2
+    for keys_get, addrs_get, sizes_get in mem_store.get_calls:
+        assert len(keys_get) == 10
+        mla_gets = [(a, s) for k, a, s in zip(keys_get, addrs_get, sizes_get) if "cprefix" in k]
+        assert len(mla_gets) == 8
+        for addr_segs, size_segs in mla_gets:
+            assert len(addr_segs) == 1
+            assert size_segs == [39 * 10496]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA GPU for D2H pack")
+def test_glm51_c4a_permuted_coalesced_pack_bounce_put_and_contiguous_get(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify C4A-permuted 39-layer scattered blocks pack into 1-segment pinned
+    bounce buffers on batch_put and deserialize byte-identically into contiguous
+    unpermuted blocks on batch_get."""
+    import ctypes
+    import hashlib
+    from vllm.v1.kv_cache_interface import (
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MLAAttentionSpec,
+    )
+
+    monkeypatch.setenv("UNIFIED_KV_STORE_COALESCE_PACKED_BLOCK", "1")
+    torch.cuda.set_device(0)
+    num_blocks = 16
+    mla_bytes = 256
+    frame_stride = 39 * mla_bytes
+
+    gpu_pool = torch.arange(
+        num_blocks * frame_stride, dtype=torch.int32, device="cuda:0"
+    ).to(torch.uint8).view(num_blocks, frame_stride)
+    dst_pool = torch.zeros_like(gpu_pool)
+    bounce = torch.empty(4 * frame_stride, dtype=torch.uint8, pin_memory=True)
+    torch.cuda.synchronize()
+
+    spec16 = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    groups = [KVCacheGroupSpec([f"mla.{i}"], spec16) for i in range(39)]
+    kv_cfg = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+    )
+    coord = mooncake_store_worker.MooncakeStoreCoordinator(
+        groups, scheduler_block_size=16, hash_block_size=16
+    )
+
+    kv_blob_by_key: dict[str, bytes] = {}
+    recorded_seg_counts: list[list[int]] = []
+
+    class _CheckingStore:
+        def batch_is_exist(self, keys: list[str]) -> list[int]:
+            return [1 if k in kv_blob_by_key else 0 for k in keys]
+
+        def batch_put_from_multi_buffers(
+            self,
+            keys: list[str],
+            addrs: list[list[int]],
+            sizes: list[list[int]],
+            _rep_cfg: object,
+        ) -> list[int]:
+            recorded_seg_counts.append([len(s) for s in sizes])
+            for k, a_list, s_list in zip(keys, addrs, sizes, strict=True):
+                # Must be packed into a single contiguous host buffer!
+                assert len(a_list) == 1 and len(s_list) == 1
+                kv_blob_by_key[k] = ctypes.string_at(a_list[0], s_list[0])
+            return [0] * len(keys)
+
+        def batch_get_into_multi_buffers(
+            self,
+            keys: list[str],
+            addrs: list[list[int]],
+            sizes: list[list[int]],
+        ) -> list[int]:
+            cudart = mooncake_store_worker._get_cudart()
+            for k, a_list, s_list in zip(keys, addrs, sizes, strict=True):
+                assert len(a_list) == 1 and len(s_list) == 1
+                blob = kv_blob_by_key[k]
+                src_buf = (ctypes.c_char * len(blob)).from_buffer_copy(blob)
+                rc = cudart.cudaMemcpy(
+                    ctypes.c_void_p(a_list[0]),
+                    ctypes.cast(src_buf, ctypes.c_void_p),
+                    len(blob),
+                    1,  # cudaMemcpyHostToDevice
+                )
+                assert rc == 0
+            return [len(kv_blob_by_key[k]) for k in keys]
+
+    store = _CheckingStore()
+    base_addr = int(gpu_pool.data_ptr())
+    dst_base_addr = int(dst_pool.data_ptr())
+
+    def _make_dbs(addr: int) -> list[ChunkedTokenDatabase]:
+        out: list[ChunkedTokenDatabase] = []
+        for g_idx in range(39):
+            db = ChunkedTokenDatabase(
+                KeyMetadata(
+                    model_name="glm-5.1",
+                    tp_rank=0,
+                    pcp_rank=0,
+                    dcp_rank=0,
+                    pp_rank=0,
+                    cache_prefix="",
+                    group_id=g_idx,
+                ),
+                16,
+                hash_block_size=16,
+            )
+            db.set_kv_caches_base_addr([addr])
+            db.set_block_len([frame_stride])
+            db.set_layer_slices([(addr + g_idx * mla_bytes, frame_stride, mla_bytes)])
+            out.append(db)
+        return out
+
+    src_dbs = _make_dbs(base_addr)
+    dst_dbs = _make_dbs(dst_base_addr)
+    bundles, group_to_bundle = mooncake_store_worker._build_coalesced_bundles(
+        coord, src_dbs
+    )
+    assert len(bundles) == 1
+
+    # Simulate 6 chunks (exceeding the 4-chunk bounce buffer so sub-batching runs!)
+    # where C4A permutation assigned DIFFERENT block_ids to each of the 39 layers!
+    token_len = 6 * 16
+    hashes = [hashlib.sha256(f"c:{i}".encode()).digest() for i in range(6)]
+    permuted_bids = tuple(
+        [(chunk * 3 + g * 5) % num_blocks for chunk in range(6)] for g in range(39)
+    )
+
+    send_t = mooncake_store_worker.KVCacheStoreSendingThread(
+        store=store,
+        coord=coord,
+        token_databases=src_dbs,
+        block_size=16,
+        tp_rank=0,
+        put_step=1,
+        kv_role="kv_producer",
+        ready_event=threading.Event(),
+        replicate_config=object(),
+        group_to_bundle=group_to_bundle,
+        pack_bounce_buf=bounce,
+        device_id=0,
+    )
+    send_t.request_queue.task_done = MagicMock()
+    send_t.add_stored_request("req-p")
+    send_t._handle_request(
+        ReqMeta(
+            req_id="req-p",
+            token_len_chunk=token_len,
+            block_ids=permuted_bids,
+            block_hashes=hashes,
+            can_save=True,
+            num_prompt_tokens=token_len,
+        )
+    )
+
+    # 6 keys split into 4 + 2 across the 4-key bounce buffer, all 1-segment!
+    assert recorded_seg_counts == [[1, 1, 1, 1], [1, 1]]
+
+    # Load into unpermuted contiguous blocks [0, 1, 2, 3, 4, 5] shared across 39 layers
+    unpermuted_bids = tuple([0, 1, 2, 3, 4, 5] for _ in range(39))
+    recv_t = mooncake_store_worker.KVCacheStoreRecvingThread(
+        store=store,
+        coord=coord,
+        token_databases=dst_dbs,
+        block_size=16,
+        tp_rank=0,
+        ready_event=threading.Event(),
+        group_to_bundle=group_to_bundle,
+    )
+    recv_t.request_queue.task_done = MagicMock()
+    recv_t._handle_request(
+        ReqMeta(
+            req_id="req-l",
+            token_len_chunk=token_len,
+            block_ids=unpermuted_bids,
+            block_hashes=hashes,
+            load_spec=LoadSpec(
+                vllm_cached_tokens=0,
+                kvpool_cached_tokens=token_len,
+                can_load=True,
+                token_len=token_len,
+            ),
+        )
+    )
+    torch.cuda.synchronize()
+
+    for chunk in range(6):
+        for g in range(39):
+            src_blk = permuted_bids[g][chunk]
+            expected_slice = gpu_pool[src_blk, g * mla_bytes : (g + 1) * mla_bytes]
+            actual_slice = dst_pool[chunk, g * mla_bytes : (g + 1) * mla_bytes]
+            assert torch.equal(actual_slice, expected_slice)
+
+

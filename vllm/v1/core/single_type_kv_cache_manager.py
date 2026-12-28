@@ -942,6 +942,15 @@ class PartialResidencyManager(FullAttentionManager):
 
         super().__init__(kv_cache_spec, bundle_allocator=bundle_allocator, **kwargs)
         self.unified_kv_policy = unified_kv_policy
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        self._use_lazy_scheduler_residency = (
+            residency_store is None
+            and not _RESIDENCY_HISTORY
+            and not _VERIFY_FULL_PROJECTION
+            and get_unified_kv_config().page_placement == "worker"
+        )
+        self._lazy_residency_reqs: set[str] = set()
         self.residency_store = residency_store or ResidencyStateStore(
             record_history=_RESIDENCY_HISTORY
         )
@@ -999,6 +1008,32 @@ class PartialResidencyManager(FullAttentionManager):
         self._committed_admission_results: set[AdmissionResult] = set()
         self._committed_admission_by_request: dict[str, set[AdmissionResult]] = {}
         self._admission_reconcile_rejections: dict[str, int] = {}
+
+    def _materialize_lazy_residency(self, request_id: str | None = None) -> None:
+        if not self._lazy_residency_reqs:
+            return
+        targets = (
+            (request_id,)
+            if request_id is not None and request_id in self._lazy_residency_reqs
+            else tuple(self._lazy_residency_reqs)
+            if request_id is None
+            else ()
+        )
+        for rid in targets:
+            self._lazy_residency_reqs.discard(rid)
+            blocks = self.req_to_blocks.get(rid)
+            if blocks is None:
+                continue
+            num_pages = len(blocks)
+            self.req_to_protected_pages[rid] = {
+                i
+                for i, b in enumerate(blocks)
+                if b.block_id != REMOTE_PAGE_BLOCK_ID
+            }
+            self.req_to_probationary_pages.setdefault(rid, set())
+            self.page_frequency.init_pages(rid, range(num_pages), 0)
+            self.page_last_access_step.init_pages(rid, range(num_pages), 0)
+            self._sync_residency_projection(rid, blocks)
 
     def _record_admission_reconcile_rejection(self, reason: str) -> bool:
         self._admission_reconcile_rejections[reason] = (
@@ -1076,6 +1111,7 @@ class PartialResidencyManager(FullAttentionManager):
             result.logical_page_id,
             result.request_generation,
         )
+        self._materialize_lazy_residency(result.request_id)
         record = self.residency_store.snapshot(key)
         if record is None:
             return self._record_admission_reconcile_rejection("missing_record")
@@ -1138,6 +1174,8 @@ class PartialResidencyManager(FullAttentionManager):
         self, request_id: str, request_generation: int | None = None
     ) -> None:
         """Return scheduler-side in-flight staging records before request free."""
+        if request_id in self._lazy_residency_reqs:
+            return
         for record in self.residency_store.snapshot_request_in_states(
             self.namespace_id, request_id, _IN_FLIGHT_STATES
         ):
@@ -1223,6 +1261,7 @@ class PartialResidencyManager(FullAttentionManager):
             return False
 
         key = plan.staged_key
+        self._materialize_lazy_residency(result.request_id)
         blocks = self.req_to_blocks.get(result.request_id)
         if blocks is None or result.logical_page_id >= len(blocks):
             return False
@@ -1403,10 +1442,14 @@ class PartialResidencyManager(FullAttentionManager):
         logical_page_count: int,
     ) -> None:
         """Install the producer-selected warm set before request allocation."""
-        pages = tuple(warm_page_ids)
-        if tuple(sorted(set(pages))) != pages:
+        pages = (
+            warm_page_ids
+            if type(warm_page_ids) is tuple
+            else tuple(warm_page_ids)
+        )
+        if len(pages) > 1 and any(a >= b for a, b in itertools.pairwise(pages)):
             raise ValueError("Static warm pages must be unique and sorted.")
-        if any(page_id < 0 or page_id >= logical_page_count for page_id in pages):
+        if pages and (pages[0] < 0 or pages[-1] >= logical_page_count):
             raise ValueError("Static warm page exceeds the logical page range.")
         existing = self.req_to_static_warm_pages.get(request_id)
         if existing is not None and existing != pages:
@@ -1541,11 +1584,16 @@ class PartialResidencyManager(FullAttentionManager):
             )
 
         self.req_to_prompt_logical_pages[request_id] = num_logical_pages
-        self.req_to_protected_pages[request_id] = set(warm_page_ids)
-        self.req_to_probationary_pages.setdefault(request_id, set())
-        self.page_frequency.init_pages(request_id, range(num_logical_pages), 0)
-        self.page_last_access_step.init_pages(request_id, range(num_logical_pages), 0)
-        self._sync_residency_projection(request_id, req_blocks)
+        if self._use_lazy_scheduler_residency:
+            self._lazy_residency_reqs.add(request_id)
+        else:
+            self.req_to_protected_pages[request_id] = set(warm_page_ids)
+            self.req_to_probationary_pages.setdefault(request_id, set())
+            self.page_frequency.init_pages(request_id, range(num_logical_pages), 0)
+            self.page_last_access_step.init_pages(
+                request_id, range(num_logical_pages), 0
+            )
+            self._sync_residency_projection(request_id, req_blocks)
         self.new_block_ids.extend(block.block_id for block in allocated_blocks)
 
     def allocate_new_blocks(
@@ -1572,18 +1620,23 @@ class PartialResidencyManager(FullAttentionManager):
         first_new_page = len(req_blocks)
         new_blocks = self._acquire_blocks(request_id, num_new_pages)
         req_blocks.extend(new_blocks)
-        self.req_to_protected_pages.setdefault(request_id, set()).update(
-            range(first_new_page, first_new_page + num_new_pages)
-        )
-        self.req_to_probationary_pages.setdefault(request_id, set())
-        new_pages = range(first_new_page, first_new_page + num_new_pages)
-        self.page_frequency.init_pages(request_id, new_pages, 0)
-        self.page_last_access_step.init_pages(request_id, new_pages, 0)
-        # Only the appended segment is new; earlier pages were already
-        # projected (or are maintained directly by their mutation paths).
-        self._sync_residency_projection(
-            request_id, req_blocks, start_page=first_new_page
-        )
+        if self._use_lazy_scheduler_residency and (
+            first_new_page == 0 or request_id in self._lazy_residency_reqs
+        ):
+            self._lazy_residency_reqs.add(request_id)
+        else:
+            self.req_to_protected_pages.setdefault(request_id, set()).update(
+                range(first_new_page, first_new_page + num_new_pages)
+            )
+            self.req_to_probationary_pages.setdefault(request_id, set())
+            new_pages = range(first_new_page, first_new_page + num_new_pages)
+            self.page_frequency.init_pages(request_id, new_pages, 0)
+            self.page_last_access_step.init_pages(request_id, new_pages, 0)
+            # Only the appended segment is new; earlier pages were already
+            # projected (or are maintained directly by their mutation paths).
+            self._sync_residency_projection(
+                request_id, req_blocks, start_page=first_new_page
+            )
         self.new_block_ids.extend(block.block_id for block in new_blocks)
         return new_blocks
 
@@ -1611,6 +1664,7 @@ class PartialResidencyManager(FullAttentionManager):
         logical_page_ids: Sequence[int],
     ) -> list[KVCacheBlock]:
         """Release producer-owned warm pages and keep remote sentinels valid."""
+        self._materialize_lazy_residency(request_id)
         page_ids = self.validate_logical_page_release(request_id, logical_page_ids)
         blocks = self.req_to_blocks[request_id]
 
@@ -1654,12 +1708,14 @@ class PartialResidencyManager(FullAttentionManager):
 
     def get_protected_pages(self, request_id: str) -> frozenset[int]:
         """Return pages that static allocation must not evict."""
+        self._materialize_lazy_residency(request_id)
         return frozenset(self.req_to_protected_pages.get(request_id, ()))
 
     def mark_probationary_pages(
         self, request_id: str, logical_page_ids: Sequence[int]
     ) -> None:
         """Record runtime pages eligible for CPU-only admission eviction."""
+        self._materialize_lazy_residency(request_id)
         blocks = self.req_to_blocks.get(request_id, ())
         protected = self.req_to_protected_pages.get(request_id, set())
         pages = self.req_to_probationary_pages.setdefault(request_id, set())
@@ -1681,6 +1737,7 @@ class PartialResidencyManager(FullAttentionManager):
         protected_budget: int | None = None,
     ) -> None:
         """Promote a local probationary page and demote excess protected pages."""
+        self._materialize_lazy_residency(request_id)
         blocks = self.req_to_blocks.get(request_id)
         if blocks is None or logical_page_id < 0 or logical_page_id >= len(blocks):
             raise ValueError(
@@ -1711,6 +1768,7 @@ class PartialResidencyManager(FullAttentionManager):
 
     def demote_protected_page(self, request_id: str, logical_page_id: int) -> None:
         """Demote one local protected page into probationary state."""
+        self._materialize_lazy_residency(request_id)
         protected = self.req_to_protected_pages.get(request_id, set())
         if logical_page_id not in protected:
             return
@@ -1743,6 +1801,8 @@ class PartialResidencyManager(FullAttentionManager):
                 "replacement commit requires a COPIED transaction"
             )
         key = transaction.key
+        self._materialize_lazy_residency(key.staged_key.request_id)
+        self._materialize_lazy_residency(key.victim_key.request_id)
         staged = self.residency_store.snapshot(key.staged_key)
         victim = self.residency_store.snapshot(key.victim_key)
         if staged is None or victim is None:
@@ -1906,6 +1966,7 @@ class PartialResidencyManager(FullAttentionManager):
         self, request_generation: int | None = None
     ) -> dict[ResidencyKey, ResidencyRecord]:
         """Validate records for one generation against the manager block table."""
+        self._materialize_lazy_residency()
         records = self.residency_store.snapshot()
         if not isinstance(records, dict):
             raise ResidencyTransitionError("invalid residency snapshot")
@@ -2119,6 +2180,7 @@ class PartialResidencyManager(FullAttentionManager):
 
     def get_page_residency(self, request_id: str) -> list[LogicalPageEntry]:
         """Return the store snapshot after validating the block-table projection."""
+        self._materialize_lazy_residency(request_id)
         req_blocks = self.req_to_blocks.get(request_id, ())
         records = self.residency_store.snapshot_request(self.namespace_id, request_id)
         if len(records) != len(req_blocks):
@@ -2147,6 +2209,7 @@ class PartialResidencyManager(FullAttentionManager):
 
     def get_remote_page_count(self) -> int:
         """Return the number of unresolved logical pages across requests."""
+        self._materialize_lazy_residency()
         records = self.residency_store.snapshot()
         assert isinstance(records, dict)
         return sum(
@@ -2154,6 +2217,18 @@ class PartialResidencyManager(FullAttentionManager):
         )
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        if request_id in self._lazy_residency_reqs:
+            self._lazy_residency_reqs.discard(request_id)
+            blocks = super().pop_blocks_for_free(request_id)
+            blocks.extend(self.req_to_tokbuf_blocks.pop(request_id, ()))
+            self.req_to_prompt_logical_pages.pop(request_id, None)
+            self.req_to_static_warm_pages.pop(request_id, None)
+            return [
+                block
+                for block in blocks
+                if block.block_id != REMOTE_PAGE_BLOCK_ID and not block.is_null
+            ]
+
         in_flight = self.residency_store.snapshot_request_in_states(
             self.namespace_id, request_id, _IN_FLIGHT_STATES
         )

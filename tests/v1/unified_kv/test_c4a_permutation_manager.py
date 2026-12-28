@@ -799,3 +799,52 @@ def test_export_repairs_a_prompt_only_when_a_page_cannot_be_pinned(monkeypatch):
     assert fields["sources"] == {"indexer": (kept[0], kept[1], 0, kept[2])}
     assert len(fields["targets"]) == (NUM_LAYERS + 1) * 4
     controller._drop_export(txn)
+
+
+@pytest.mark.parametrize("key_mode", ["swap", "evict"])
+def test_scheduler_settles_with_post_dispatch_keys_and_evict_mode(
+    monkeypatch, key_mode
+):
+    from collections import deque
+
+    manager = _manager(monkeypatch, caching=True)
+    rng = np.random.default_rng(7)
+    req = _request("R", 6 * BLOCK_SIZE)
+    _admit(manager, req)
+    slots = SlotBytes()
+    slots.write_prompt(manager, "R")
+    req.num_computed_tokens = 0
+
+    scheduler = _scheduler(manager, (req,))
+    scheduler._num_schedules = 1
+    scheduler._post_dispatch_queue = deque()
+    scheduler._c4a_permute_keys = key_mode
+    scheduler._post_dispatch_items = frozenset({"swap_block_keys", "evict_c4a_keys"})
+
+    scheduler._queue_unified_kv_c4a_permutations({"R": 6 * BLOCK_SIZE})
+    spec = scheduler.connector.specs["R"]
+    plan = plan_c4a_permutation(
+        _random_warm(rng, 6), spec.num_pages, spec.first_private_page
+    )
+    slots.permute(plan, spec.block_ids, spec.first_private_page)
+    scheduler.connector.plans["R"] = plan
+
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    assert scheduler._settle_unified_kv_c4a_permutation(req)
+
+    # Row tables updated synchronously before NIXL handoff reads block_ids!
+    slots.assert_tables(manager, "R", 6)
+    # Key maintenance is queued for post-dispatch (after next schedule dispatch).
+    assert len(scheduler._post_dispatch_queue) == 1
+
+    scheduler._num_schedules = 2
+    scheduler.run_post_dispatch_work()
+    assert not scheduler._post_dispatch_queue
+
+    if key_mode == "swap":
+        slots.assert_keys(manager, req)
+    else:
+        assert all(block.block_hash is None for block in _rows(manager, "R")[0][:6])
+        # Non-C4A indexer keys remain intact!
+        assert _rows(manager, "R")[INDEXER_GROUP][0].block_hash is not None
+

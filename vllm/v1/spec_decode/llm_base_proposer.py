@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
+import os
+from bisect import bisect_left
 from importlib.util import find_spec
 from typing import Any, cast
 
@@ -241,6 +243,10 @@ class SpecDecodeBaseProposer:
             and self.speculative_config.draft_sample_method == "probabilistic"
         )
         self._last_draft_probs: torch.Tensor | None = None
+        self._draft_logits_graph = None
+        self._draft_logits_buckets: list[int] = []
+        self._draft_padded_hidden: torch.Tensor | None = None
+        self._qsl_cpu_cache: dict[int, torch.Tensor] = {}
 
         self._slot_mapping_buffer = torch.zeros(
             self.max_positions, dtype=torch.int64, device=device
@@ -415,11 +421,71 @@ class SpecDecodeBaseProposer:
 
         self.cudagraph_dispatcher.initialize_cudagraph_keys(eagle_cudagraph_mode)
 
+    def precapture_draft_logits_graphs(self, sizes: list[int]) -> int:
+        """Pre-capture draft compute_logits CUDA graphs across all TP ranks."""
+        if (
+            os.environ.get("VLLM_TAIL_LOGITS_GRAPH", "1") != "1"
+            or not current_platform.is_cuda()
+            or not sizes
+        ):
+            return 0
+        from vllm.models.deepseek_v4.common.eager_graph import EagerSegmentGraph
+
+        self._draft_logits_graph = EagerSegmentGraph("drafter.logits")
+        self._draft_logits_buckets = sorted(set(sizes))
+        self._draft_padded_hidden = torch.zeros(
+            self._draft_logits_buckets[-1],
+            self.hidden_size,
+            dtype=self.dtype,
+            device=self.device,
+        )
+        captured = 0
+        for size in self._draft_logits_buckets:
+            hidden = torch.zeros(
+                size, self.hidden_size, dtype=self.dtype, device=self.device
+            )
+            self._draft_logits_graph.capture_entry(
+                key=size,
+                inputs=[hidden],
+                fn=lambda h: self.model.compute_logits(h),
+                staged=[True],
+            )
+            if self._draft_logits_graph.static_output_for(size) is not None:
+                captured += 1
+        return captured
+
+    def _compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        graph = self._draft_logits_graph
+        if graph is None:
+            return self.model.compute_logits(hidden_states)
+        n = hidden_states.shape[0]
+        idx = bisect_left(self._draft_logits_buckets, n)
+        if idx >= len(self._draft_logits_buckets):
+            return self.model.compute_logits(hidden_states)
+        bucket = self._draft_logits_buckets[idx]
+        if bucket == n:
+            logits, _ = graph.replay_entry(
+                key=n,
+                inputs=[hidden_states],
+                fn=lambda h: self.model.compute_logits(h),
+            )
+            return logits
+        assert self._draft_padded_hidden is not None
+        padded = self._draft_padded_hidden[:bucket]
+        padded[:n].copy_(hidden_states)
+        padded[n:].zero_()
+        logits, _ = graph.replay_entry(
+            key=bucket,
+            inputs=[padded],
+            fn=lambda h: self.model.compute_logits(h),
+        )
+        return logits[:n]
+
     def _greedy_sample(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Greedy-sample draft tokens from hidden states."""
         if self.use_local_argmax_reduction:
             return self.model.get_top_tokens(hidden_states)
-        return self.model.compute_logits(hidden_states).argmax(dim=-1)
+        return self._compute_draft_logits(hidden_states).argmax(dim=-1)
 
     def _sample_from_logits(
         self,
@@ -456,7 +522,7 @@ class SpecDecodeBaseProposer:
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if not self._enable_probabilistic_draft_probs or sampling_metadata.all_greedy:
             return self._greedy_sample(hidden_states), None
-        logits = self.model.compute_logits(hidden_states)
+        logits = self._compute_draft_logits(hidden_states)
         return self._sample_from_logits(logits, sampling_metadata)
 
     def take_last_draft_probs(self) -> torch.Tensor | None:
@@ -622,9 +688,13 @@ class SpecDecodeBaseProposer:
         common_attn_metadata.num_actual_tokens = batch_size
         common_attn_metadata.max_query_len = 1
         common_attn_metadata.query_start_loc = self.arange[: batch_size + 1]
-        common_attn_metadata.query_start_loc_cpu = torch.from_numpy(
-            self.token_arange_np[: batch_size + 1]
-        ).clone()
+        qsl_cpu = self._qsl_cpu_cache.get(batch_size)
+        if qsl_cpu is None:
+            qsl_cpu = torch.from_numpy(
+                self.token_arange_np[: batch_size + 1]
+            ).clone()
+            self._qsl_cpu_cache[batch_size] = qsl_cpu
+        common_attn_metadata.query_start_loc_cpu = qsl_cpu
 
         # In padded drafter batch, we need to adjust the sequence lengths
         # to remove the "padding" (i.e. rejected tokens).

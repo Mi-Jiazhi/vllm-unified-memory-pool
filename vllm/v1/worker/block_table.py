@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 import numpy as np
 import torch
@@ -39,38 +39,192 @@ class _StackedFamily:
         self.block_buffer: CpuGpuBuffer | None = None
         # [num_groups, max_num_batched_tokens], int64 (GPU side only)
         self.slot_buffer: torch.Tensor | None = None
-        # Pinned staging for a commit of fewer rows than a whole member, and
-        # the event after the H2D copy that last read it.
-        self._commit_staging: torch.Tensor | None = None
-        self._commit_fence: torch.cuda.Event | None = None
+        # Double-buffered pinned staging ring for strided row commits, avoiding
+        # synchronous host waits on the previous step's H2D DMA.
+        self._commit_staging_ring: list[tuple[torch.Tensor, torch.cuda.Event] | None] = [
+            None,
+            None,
+        ]
+        self._commit_ring_idx: int = 0
+        # Shared across phase batches via share_device_buffers: tracks the
+        # column high-water mark currently populated on the GPU buffer so
+        # commits only transfer active columns while still zeroing shrunk tails.
+        self._gpu_clean_cols_state: list[int] = [0]
 
-    def commit_rows(self, start: int, end: int) -> None:
+    def commit_rows(
+        self, start: int, end: int, active_cols: int | None = None
+    ) -> None:
         """Upload rows ``[start, end)`` of every member in one H2D copy."""
         assert self.block_buffer is not None
-        src = self.block_buffer.cpu[:, start:end]
-        dst = self.block_buffer.gpu[:, start:end]
+        if start >= end:
+            return
+        max_cols = self.block_buffer.cpu.shape[2]
+        if active_cols is None or max_cols <= 64:
+            cols = max_cols
+            self._gpu_clean_cols_state[0] = max_cols
+        else:
+            clamped = min(max_cols, max(64, cdiv(max(1, int(active_cols)), 64) * 64))
+            cols = max(clamped, self._gpu_clean_cols_state[0])
+            if start == 0:
+                self._gpu_clean_cols_state[0] = clamped
+            else:
+                self._gpu_clean_cols_state[0] = max(
+                    self._gpu_clean_cols_state[0], clamped
+                )
+        src = (
+            self.block_buffer.cpu[:, start:end]
+            if cols == max_cols
+            else self.block_buffer.cpu[:, start:end, :cols]
+        )
+        dst = (
+            self.block_buffer.gpu[:, start:end]
+            if cols == max_cols
+            else self.block_buffer.gpu[:, start:end, :cols]
+        )
         if src.is_contiguous() or not src.is_pinned():
             dst.copy_(src, non_blocking=True)
             return
         # A strided pinned source would be staged through a pageable buffer,
-        # which blocks the host until the stream drains: gather it into
-        # contiguous pinned memory first.
+        # which blocks the host until the stream drains: gather it into a
+        # double-buffered contiguous pinned ring using NumPy C memcpy.
         numel = src.numel()
-        staging = self._commit_staging
-        if staging is None or staging.numel() < numel:
+        slot = self._commit_ring_idx
+        self._commit_ring_idx = slot ^ 1
+        entry = self._commit_staging_ring[slot]
+        if entry is None or entry[0].numel() < numel:
             staging = torch.empty(
                 1 << max(numel - 1, 0).bit_length(), dtype=src.dtype, pin_memory=True
             )
-            self._commit_staging = staging
-            self._commit_fence = torch.cuda.Event()
+            fence = torch.cuda.Event()
+            self._commit_staging_ring[slot] = (staging, fence)
         else:
-            assert self._commit_fence is not None
-            # The previous step's copy; done long before this commit.
-            self._commit_fence.synchronize()
+            staging, fence = entry
+            if not fence.query():
+                fence.synchronize()
         staged = staging[:numel].view(src.shape)
-        staged.copy_(src)
+        src_np = (
+            self.block_buffer.np[:, start:end]
+            if cols == max_cols
+            else self.block_buffer.np[:, start:end, :cols]
+        )
+        staged.numpy()[:] = src_np
         dst.copy_(staged, non_blocking=True)
-        self._commit_fence.record()
+        cur_stream = torch.cuda.current_stream(dst.device)
+        if isinstance(cur_stream, torch.cuda.Stream):
+            fence.record(cur_stream)
+        else:
+            fence.record(
+                torch.cuda.ExternalStream(
+                    torch._C._cuda_getCurrentRawStream(dst.device.index),
+                    dst.device,
+                )
+            )
+
+    def add_stacked_row(
+        self,
+        tables: tuple["BlockTable", ...],
+        block_ids: tuple[list[int], ...],
+        row_idx: int,
+    ) -> None:
+        assert self.block_buffer is not None
+        g_indices = self.group_indices
+        first_len = len(block_ids[g_indices[0]])
+        if not tables[0].use_hybrid_blocks and all(
+            len(block_ids[g]) == first_len for g in g_indices[1:]
+        ):
+            if first_len > 0:
+                rows_2d = np.asarray(
+                    [block_ids[g] for g in g_indices], dtype=np.int32
+                )
+                self.block_buffer.np[:, row_idx, :first_len] = rows_2d
+                for t in tables:
+                    t.num_blocks_per_row[row_idx] = first_len
+                    t.mark_dirty(row_idx, row_idx + 1)
+            else:
+                for t in tables:
+                    t.num_blocks_per_row[row_idx] = 0
+                    t._appended.pop(row_idx, None)
+            return
+        for g, t in zip(g_indices, tables, strict=True):
+            t.add_row(block_ids[g], row_idx)
+
+    def append_stacked_row(
+        self,
+        tables: tuple["BlockTable", ...],
+        block_ids: tuple[list[int], ...],
+        row_idx: int,
+    ) -> None:
+        assert self.block_buffer is not None
+        g_indices = self.group_indices
+        first_len = len(block_ids[g_indices[0]])
+        if not tables[0].use_hybrid_blocks and all(
+            len(block_ids[g]) == first_len for g in g_indices[1:]
+        ):
+            if first_len == 0:
+                return
+            start = int(tables[0].num_blocks_per_row[row_idx])
+            if all(int(t.num_blocks_per_row[row_idx]) == start for t in tables[1:]):
+                rows_2d = np.asarray(
+                    [block_ids[g] for g in g_indices], dtype=np.int32
+                )
+                self.block_buffer.np[:, row_idx, start : start + first_len] = rows_2d
+                end_col = start + first_len
+                for t in tables:
+                    t.num_blocks_per_row[row_idx] = end_col
+                    if t.incremental_commit:
+                        t._appended.setdefault(row_idx, start)
+                    else:
+                        t.mark_dirty(row_idx, row_idx + 1)
+                return
+        for g, t in zip(g_indices, tables, strict=True):
+            t.append_row(block_ids[g], row_idx)
+
+    def clear_stacked_row(
+        self, tables: tuple["BlockTable", ...], row_idx: int
+    ) -> None:
+        assert self.block_buffer is not None
+        max_b = max(int(t.num_blocks_per_row[row_idx]) for t in tables)
+        if max_b > 0:
+            self.block_buffer.np[:, row_idx, :max_b] = 0
+            for t in tables:
+                if t.num_blocks_per_row[row_idx] > 0:
+                    t.mark_dirty(row_idx, row_idx + 1)
+                t.num_blocks_per_row[row_idx] = 0
+
+    def move_stacked_row(
+        self, tables: tuple["BlockTable", ...], src: int, tgt: int
+    ) -> None:
+        assert self.block_buffer is not None
+        nb0 = int(tables[0].num_blocks_per_row[src])
+        if all(int(t.num_blocks_per_row[src]) == nb0 for t in tables[1:]):
+            if nb0 > 0:
+                self.block_buffer.np[:, tgt, :nb0] = self.block_buffer.np[:, src, :nb0]
+            for t in tables:
+                t.num_blocks_per_row[tgt] = nb0
+                t._appended.pop(tgt, None)
+                if nb0 > 0:
+                    t.mark_dirty(tgt, tgt + 1)
+            return
+        for t in tables:
+            t.move_row(src, tgt)
+
+    def swap_stacked_row(
+        self, tables: tuple["BlockTable", ...], src: int, tgt: int
+    ) -> None:
+        assert self.block_buffer is not None
+        max_b = max(
+            max(int(t.num_blocks_per_row[src]), int(t.num_blocks_per_row[tgt]))
+            for t in tables
+        )
+        src_tgt, tgt_src = [src, tgt], [tgt, src]
+        if max_b > 0:
+            self.block_buffer.np[:, src_tgt, :max_b] = self.block_buffer.np[
+                :, tgt_src, :max_b
+            ]
+        low, high = min(src, tgt), max(src, tgt) + 1
+        for t in tables:
+            t.num_blocks_per_row[src_tgt] = t.num_blocks_per_row[tgt_src]
+            t.mark_dirty(low, high)
 
 
 class _StackedBufferView:
@@ -138,6 +292,7 @@ class BlockTable:
         cp_kv_cache_interleave_size: int,
         stack_family: _StackedFamily | None = None,
         stack_group_idx: int | None = None,
+        is_inactive: bool = False,
     ):
         """
         Args:
@@ -155,6 +310,7 @@ class BlockTable:
         self.max_num_batched_tokens = max_num_batched_tokens
         self.pin_memory = pin_memory
         self.device = device
+        self.is_inactive = is_inactive
 
         if kernel_block_size == block_size:
             # Standard case: allocation and computation use same block size
@@ -181,7 +337,10 @@ class BlockTable:
 
         self.stack_family = stack_family
         self.stack_group_idx = stack_group_idx
-        if stack_family is not None and stack_group_idx is not None:
+        if is_inactive:
+            self.block_table = self._make_buffer(1, 1, dtype=torch.int32)
+            self.slot_mapping = self._make_buffer(1, dtype=torch.int64)
+        elif stack_family is not None and stack_group_idx is not None:
             # First member of the family allocates the shared buffers sized
             # from its (identical) geometry; later members reuse them.
             if stack_family.block_buffer is None:
@@ -627,8 +786,14 @@ class ParkedRows:
     ``[num_rows, width]`` array and each row's length.
     """
 
-    def __init__(self, groups: list[tuple[np.ndarray, np.ndarray]]) -> None:
+    def __init__(
+        self,
+        groups: list[tuple[np.ndarray, np.ndarray]],
+        stacked_saved: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]]
+        | None = None,
+    ) -> None:
         self.groups = groups
+        self.stacked_saved = stacked_saved or {}
 
     def row(self, group_idx: int, i: int) -> np.ndarray:
         saved, lens = self.groups[group_idx]
@@ -650,6 +815,7 @@ class MultiGroupBlockTable:
         max_num_blocks: list[int] | None = None,
         cp_kv_cache_interleave_size: int = 1,
         stacked_group_families: list[list[int]] | None = None,
+        inactive_groups: Collection[int] | None = None,
     ) -> None:
         if len(kernel_block_sizes) != len(block_sizes):
             raise ValueError(
@@ -680,11 +846,17 @@ class MultiGroupBlockTable:
             for n, bs in zip(max_num_blocks, block_sizes)
         ]
 
+        self.inactive_groups: frozenset[int] = frozenset(inactive_groups or ())
         self.stacked_families: list[_StackedFamily] = []
         stack_entry_by_group: dict[int, tuple[_StackedFamily, int]] = {}
         for group_indices in stacked_group_families or []:
             if len(group_indices) < 2:
                 continue
+            if any(g in self.inactive_groups for g in group_indices):
+                raise ValueError(
+                    f"Stacked block-table family {group_indices} includes "
+                    f"inactive groups {sorted(self.inactive_groups)}."
+                )
             if group_indices != list(
                 range(group_indices[0], group_indices[0] + len(group_indices))
             ):
@@ -723,6 +895,7 @@ class MultiGroupBlockTable:
                     cp_kv_cache_interleave_size,
                     stack_family=stack_entry[0] if stack_entry else None,
                     stack_group_idx=stack_entry[1] if stack_entry else None,
+                    is_inactive=i in self.inactive_groups,
                 )
             )
         self._stacked_commit_tables = tuple(
@@ -730,13 +903,23 @@ class MultiGroupBlockTable:
             for family in self.stacked_families
         )
         self._standalone_commit_tables = tuple(
-            table for table in self.block_tables if table.stack_family is None
+            table
+            for table in self.block_tables
+            if table.stack_family is None and not table.is_inactive
+        )
+        self._standalone_active_pairs = tuple(
+            (i, table)
+            for i, table in enumerate(self.block_tables)
+            if table.stack_family is None and not table.is_inactive
+        )
+        self._active_slot_tables = tuple(
+            table for table in self.block_tables if not table.is_inactive
         )
         self._slot_mapping_metadata: CpuGpuBuffer | None = None
-        if len(self.block_tables) > 1 and device.type == "cuda":
-            # One row per group: input pointer, output pointer, row stride, size.
-            self._slot_mapping_metadata = self.block_tables[0]._make_buffer(
-                len(self.block_tables), 4, dtype=torch.uint64
+        if len(self._active_slot_tables) > 1 and device.type == "cuda":
+            # One row per active group: input pointer, output pointer, row stride, size.
+            self._slot_mapping_metadata = self._active_slot_tables[0]._make_buffer(
+                len(self._active_slot_tables), 4, dtype=torch.uint64
             )
         self.refresh_slot_mapping_metadata()
 
@@ -748,13 +931,13 @@ class MultiGroupBlockTable:
         """
         if self._slot_mapping_metadata is None:
             return
-        head = self.block_tables[0]
+        head = self._active_slot_tables[0]
         cp_params = (
             head.pcp_world_size * head.dcp_world_size,
             head.pcp_rank * head.dcp_world_size + head.dcp_rank,
             head.cp_kv_cache_interleave_size,
         )
-        for table in self.block_tables:
+        for table in self._active_slot_tables:
             if (
                 table.pcp_world_size * table.dcp_world_size,
                 table.pcp_rank * table.dcp_world_size + table.dcp_rank,
@@ -766,8 +949,8 @@ class MultiGroupBlockTable:
             self._slot_mapping_cp_rank,
             self._slot_mapping_cp_interleave_size,
         ) = cp_params
-        for group_idx, table in enumerate(self.block_tables):
-            self._slot_mapping_metadata.np[group_idx] = (
+        for slot_idx, table in enumerate(self._active_slot_tables):
+            self._slot_mapping_metadata.np[slot_idx] = (
                 table.block_table.gpu.data_ptr(),
                 table.slot_mapping.gpu.data_ptr(),
                 table.block_table.gpu.stride(0),
@@ -789,6 +972,7 @@ class MultiGroupBlockTable:
             assert owner_family.block_buffer is not None
             family.block_buffer.gpu = owner_family.block_buffer.gpu
             family.slot_buffer = owner_family.slot_buffer
+            family._gpu_clean_cols_state = owner_family._gpu_clean_cols_state
         for table, owner_table in zip(
             self.block_tables, owner.block_tables, strict=True
         ):
@@ -796,16 +980,51 @@ class MultiGroupBlockTable:
         self.refresh_slot_mapping_metadata()
 
     def append_row(self, block_ids: tuple[list[int], ...], row_idx: int) -> None:
-        for i, block_table in enumerate(self.block_tables):
+        for i, block_table in self._standalone_active_pairs:
             block_table.append_row(block_ids[i], row_idx)
+        for family, tables in self._stacked_commit_tables:
+            family.append_stacked_row(tables, block_ids, row_idx)
 
     def add_row(self, block_ids: tuple[list[int], ...], row_idx: int) -> None:
-        for i, block_table in enumerate(self.block_tables):
+        for i, block_table in self._standalone_active_pairs:
             block_table.add_row(block_ids[i], row_idx)
+        for family, tables in self._stacked_commit_tables:
+            family.add_stacked_row(tables, block_ids, row_idx)
 
     def park_rows(self, rows: Sequence[int]) -> "ParkedRows":
         index = np.asarray(rows, dtype=np.int64)
-        return ParkedRows([table.park_rows(index) for table in self.block_tables])
+        num_rows = len(index)
+        empty_saved = np.empty((num_rows, 0), dtype=np.int32)
+        empty_lens = np.zeros(num_rows, dtype=np.int32)
+        groups: list[tuple[np.ndarray, np.ndarray]] = [
+            (empty_saved, empty_lens) for _ in range(len(self.block_tables))
+        ]
+        stacked_saved: dict[tuple[int, ...], tuple[np.ndarray, np.ndarray]] = {}
+        for i, table in self._standalone_active_pairs:
+            groups[i] = table.park_rows(index)
+        if num_rows > 0:
+            r_min, r_max = int(index.min()), int(index.max()) + 1
+            row_list = index.tolist()
+            for family, tables in self._stacked_commit_tables:
+                assert family.block_buffer is not None
+                all_lens = np.stack(
+                    [t.num_blocks_per_row[index] for t in tables], axis=0
+                )
+                width = int(all_lens.max(initial=0))
+                saved_3d = family.block_buffer.np[:, index, :width]
+                if width > 0:
+                    family.block_buffer.np[:, index, :width] = 0
+                for k, (g, t) in enumerate(
+                    zip(family.group_indices, tables, strict=True)
+                ):
+                    t.num_blocks_per_row[index] = 0
+                    if t._appended:
+                        for r in row_list:
+                            t._appended.pop(r, None)
+                    t.mark_dirty(r_min, r_max)
+                    groups[g] = (saved_3d[k], all_lens[k])
+                stacked_saved[tuple(family.group_indices)] = (saved_3d, all_lens)
+        return ParkedRows(groups, stacked_saved)
 
     def restore_rows(
         self,
@@ -816,12 +1035,48 @@ class MultiGroupBlockTable:
     ) -> None:
         """Restore ``parked`` rows ``picks`` into ``rows``; see ``park_rows``."""
         index = np.asarray(rows, dtype=np.int64)
+        if len(index) == 0:
+            return
         pick = np.asarray(picks, dtype=np.int64)
-        for group_idx, table in enumerate(self.block_tables):
+        for group_idx, table in self._standalone_active_pairs:
             saved, lens = parked.groups[group_idx]
             table.restore_rows(
                 index, saved[pick], lens[pick], [ids[group_idx] for ids in block_ids]
             )
+        r_min, r_max = int(index.min()), int(index.max()) + 1
+        row_list = index.tolist()
+        for family, tables in self._stacked_commit_tables:
+            key = tuple(family.group_indices)
+            if key in parked.stacked_saved and not tables[0].use_hybrid_blocks:
+                assert family.block_buffer is not None
+                saved_3d, all_lens = parked.stacked_saved[key]
+                width = saved_3d.shape[2]
+                if width > 0:
+                    family.block_buffer.np[:, index, :width] = saved_3d[:, pick]
+                picked_lens = all_lens[:, pick]
+                for k, (g, t) in enumerate(
+                    zip(family.group_indices, tables, strict=True)
+                ):
+                    lens_k = picked_lens[k]
+                    t.num_blocks_per_row[index] = lens_k
+                    if t._appended:
+                        for r in row_list:
+                            t._appended.pop(r, None)
+                    b_ids_g = [ids[g] for ids in block_ids]
+                    num_ids = np.fromiter(
+                        map(len, b_ids_g), dtype=lens_k.dtype, count=len(index)
+                    )
+                    for idx_i in np.flatnonzero(num_ids > lens_k).tolist():
+                        t._write_blocks(
+                            b_ids_g[idx_i][lens_k[idx_i] :], int(index[idx_i])
+                        )
+                    t.mark_dirty(r_min, r_max)
+            else:
+                for g, t in zip(family.group_indices, tables, strict=True):
+                    saved, lens = parked.groups[g]
+                    t.restore_rows(
+                        index, saved[pick], lens[pick], [ids[g] for ids in block_ids]
+                    )
 
     def set_entries(
         self,
@@ -839,19 +1094,26 @@ class MultiGroupBlockTable:
                 f"{len(block_ids)}."
             )
         for i, block_table in enumerate(self.block_tables):
-            block_table.set_entries(row_idx, cols[i], block_ids[i])
+            if not block_table.is_inactive:
+                block_table.set_entries(row_idx, cols[i], block_ids[i])
 
     def clear_row(self, row_idx: int) -> None:
-        for block_table in self.block_tables:
+        for _, block_table in self._standalone_active_pairs:
             block_table.clear_row(row_idx)
+        for family, tables in self._stacked_commit_tables:
+            family.clear_stacked_row(tables, row_idx)
 
     def move_row(self, src: int, tgt: int) -> None:
-        for block_table in self.block_tables:
+        for _, block_table in self._standalone_active_pairs:
             block_table.move_row(src, tgt)
+        for family, tables in self._stacked_commit_tables:
+            family.move_stacked_row(tables, src, tgt)
 
     def swap_row(self, src: int, tgt: int) -> None:
-        for block_table in self.block_tables:
+        for _, block_table in self._standalone_active_pairs:
             block_table.swap_row(src, tgt)
+        for family, tables in self._stacked_commit_tables:
+            family.swap_stacked_row(tables, src, tgt)
 
     def compute_slot_mapping(
         self,
@@ -861,11 +1123,11 @@ class MultiGroupBlockTable:
         query_start_loc_cpu: np.ndarray | None = None,
         positions_cpu: np.ndarray | None = None,
     ) -> None:
-        if not self.block_tables:
+        if not self._active_slot_tables:
             return
         if self._slot_mapping_metadata is None:
-            # CPU runners replace the single-group kernel with a C++ fallback.
-            for table in self.block_tables:
+            # Single active group or CPU fallback.
+            for table in self._active_slot_tables:
                 table.compute_slot_mapping(
                     num_reqs,
                     query_start_loc,
@@ -875,17 +1137,18 @@ class MultiGroupBlockTable:
                 )
             return
         diag_enabled = _lserve_hang_diag_enabled()
+        num_active = len(self._active_slot_tables)
         if diag_enabled:
             logger.warning(
                 "[LSERVE_HANG_DIAG] MultiGroupBlockTable compute_slot_mapping "
                 "all groups begin num_groups=%d num_reqs=%d",
-                len(self.block_tables),
+                num_active,
                 num_reqs,
             )
         assert self._slot_mapping_metadata is not None
-        _compute_slot_mapping_all_groups_kernel[(num_reqs + 1, len(self.block_tables))](
+        _compute_slot_mapping_all_groups_kernel[(num_reqs + 1, num_active)](
             positions.shape[0],
-            self.block_tables[0].max_num_batched_tokens,
+            self._active_slot_tables[0].max_num_batched_tokens,
             query_start_loc,
             positions,
             self._slot_mapping_metadata.gpu,
@@ -899,7 +1162,7 @@ class MultiGroupBlockTable:
             logger.warning(
                 "[LSERVE_HANG_DIAG] MultiGroupBlockTable compute_slot_mapping "
                 "all groups done num_groups=%d",
-                len(self.block_tables),
+                num_active,
             )
 
     def _compute_stacked_slot_mapping(
@@ -948,7 +1211,7 @@ class MultiGroupBlockTable:
 
     def prewarm_compute_slot_mapping(self) -> None:
         """Preload the runtime kernel with one startup-only synchronization."""
-        if not self.block_tables:
+        if not self._active_slot_tables:
             return
         # Dirty-row commits can be the first strided int32 copy after warmup.
         # Load its CUDA kernel before persistent peer-fetch kernels are live.
@@ -957,12 +1220,15 @@ class MultiGroupBlockTable:
             family.block_buffer.gpu[:, :1].copy_(
                 family.block_buffer.cpu[:, :1], non_blocking=True
             )
-        for table in self.block_tables:
+            if family.block_buffer.gpu.shape[2] > 64:
+                family.commit_rows(0, 1, active_cols=64)
+                family._gpu_clean_cols_state[0] = 0
+        for table in self._active_slot_tables:
             if table.incremental_commit:
                 table.prewarm_cell_upload()
                 break
-        head = self.block_tables[0]
-        if len(self.block_tables) == 1:
+        head = self._active_slot_tables[0]
+        if len(self._active_slot_tables) == 1:
             head.prewarm_compute_slot_mapping()
             return
         query_start_loc = torch.tensor([0, 1], dtype=torch.int32, device=head.device)
@@ -1010,8 +1276,16 @@ class MultiGroupBlockTable:
             assert family.block_buffer is not None
             gpu = family.block_buffer.gpu
             if start < end:
-                # Keep a single family copy, including unchanged intervening rows.
-                family.commit_rows(start, end)
+                # Keep a single family copy, trimmed to active columns when wide.
+                active_cols = (
+                    max(
+                        int(table.num_blocks_per_row[:end].max(initial=0))
+                        for table in tables
+                    )
+                    if gpu.shape[2] > 64
+                    else None
+                )
+                family.commit_rows(start, end, active_cols=active_cols)
             offsets: list[np.ndarray] = []
             values: list[np.ndarray] = []
             for table in tables:
@@ -1059,6 +1333,7 @@ class MultiGroupBlockTable:
             copies(table)
             for group_idx, table in enumerate(self.block_tables)
             if table.stack_family is None
+            and not table.is_inactive
             and (group_indices is None or group_idx in group_indices)
         )
 

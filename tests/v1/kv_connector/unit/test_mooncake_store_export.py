@@ -165,7 +165,7 @@ class _Lease:
 
 
 class _Prefix:
-    def __init__(self, num_tokens, error=None, dead=()):
+    def __init__(self, num_tokens, error=None, dead=(), block_sizes=None):
         self.request_id = "p-request"
         self.num_tokens = num_tokens
         self.num_prompt_tokens = num_tokens
@@ -173,6 +173,7 @@ class _Prefix:
         self.error = error
         # (group, page) pairs that no stable keyed block can serve.
         self.dead = set(dead)
+        self.block_sizes = block_sizes
         self.masks = None
         self.lease = None
 
@@ -182,8 +183,9 @@ class _Prefix:
         self.masks = masks
         ids = []
         for group, mask in enumerate(masks):
+            bsize = self.block_sizes[group] if self.block_sizes else 16
             row = []
-            for page in range(num_tokens // 16):
+            for page in range(num_tokens // bsize):
                 selected = mask is None or mask[page]
                 if not selected:
                     row.append(0)
@@ -952,3 +954,57 @@ def test_multiconnector_gives_a_checkpoint_tail_to_one_taker():
     other.on_unified_kv_checkpoint_tail.assert_not_called()
     multi._connectors = [nixl]
     assert not multi.on_unified_kv_checkpoint_tail("tail")
+
+
+def test_handoff_export_skips_pinning_and_saving_externally_loaded_prefix():
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
+        LoadSpec,
+    )
+
+    sched = _export_scheduler(c4a=True)
+    req = SimpleNamespace(
+        request_id="p-request",
+        all_token_ids=list(range(200)),
+        block_hashes=[f"h{i}".encode() for i in range(16)],
+        _had_kv_load_failure=False,
+    )
+    blocks = SimpleNamespace(get_block_ids=lambda: ([], [], []))
+    sched.load_specs["p-request"] = LoadSpec(
+        vllm_cached_tokens=0, kvpool_cached_tokens=128, can_load=False
+    )
+    sched.update_state_after_alloc(req, blocks, num_external_tokens=128)
+    assert sched._ext_loaded_tokens["p-request"] == 128
+
+    prefix = _Prefix(num_tokens=200, block_sizes=(64, 64, 16))
+    prefix.request = req
+    assert sched.on_unified_kv_handoff(prefix)
+    [meta] = sched.pop_pending_handoff_exports()
+    # 200 aligned to lcm=64 -> 192 tokens (3 pages of 64); first 128 tokens
+    # (2 pages) were just loaded from external store, so only page 2 is pinned!
+    assert meta.token_len_chunk == 192
+    assert meta.page_masks[0] == [False, False, True]
+    assert meta.page_masks[1] == [False, False, True]
+    assert meta.block_ids[0] == [0, 0, 1]
+    assert meta.block_ids[1] == [0, 0, 1]
+    # Window group is untouched by prefix skipping (matches full export mask).
+    assert meta.page_masks[2][-1] is True
+
+    # When a load failure occurred on the request, fallback pins all 3 pages.
+    req_fail = SimpleNamespace(
+        request_id="p-request",
+        all_token_ids=list(range(200)),
+        block_hashes=[f"h{i}".encode() for i in range(16)],
+        _had_kv_load_failure=True,
+    )
+    sched.load_specs["p-request"] = LoadSpec(
+        vllm_cached_tokens=0, kvpool_cached_tokens=128, can_load=False
+    )
+    sched.update_state_after_alloc(req_fail, blocks, num_external_tokens=128)
+    prefix_fail = _Prefix(num_tokens=200, block_sizes=(64, 64, 16))
+    prefix_fail.request = req_fail
+    assert sched.on_unified_kv_handoff(prefix_fail)
+    [meta_fail] = sched.pop_pending_handoff_exports()
+    assert meta_fail.block_ids[0] == [1, 1, 1]
+    assert meta_fail.block_ids[1] == [1, 1, 1]
+    assert meta.page_masks[2] == meta_fail.page_masks[2]
+

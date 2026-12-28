@@ -1335,6 +1335,8 @@ struct UkvFusedPublishArgs {
   unsigned long long* masks_out;        // [mask_capacity] or null
   uint8_t* whole_out;                   // [mask_capacity]
   int64_t mask_capacity;
+  int32_t* rows_out;                    // [mask_capacity] or null (token_rows)
+  int64_t max_staging_rows;
   // the wire
   const uint64_t* prefill_request_ids;  // [requests]
   FetchRequest* request;
@@ -1894,6 +1896,725 @@ __global__ void __launch_bounds__(kFusedPublishThreads)
                   f.staging_token_indices, f.staging_token_counts, f.control,
                   request_masks, s_warp_totals);
       __syncthreads();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Token-addressed fused publish + admission grouping
+// (ukv_publish_and_group_token_rows_kernel), single 1024-thread CTA.
+//
+// Token-addressed staging assigns each page's first staged row from a global
+// prefix scan over every request's whole_out and partial-page popcounts
+// (ukv_emit_staging_rows), so per-request CTAs cannot map independently
+// without a grid barrier. Instead, one 32-warp CTA emits the compact plan,
+// widens the full_pages most-selected pages per request, scans staging_rows,
+// publishes the FetchRequest immediately so the producer copy engine starts,
+// and then writes the packed admission grouping (selected CSR + miss CSR +
+// whole flags) while cleaning all detect_mark accumulators for the next layer.
+// The subsequent ukv_map_staging_token_indices_row_kernel maps the token rows
+// using the emitted staging_rows. Both kernels capture cleanly into LayoutGraph.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void ukv_emit_row_masks_untagged(
+    const UkvFusedPublishArgs& f, int lane, int32_t begin, int32_t end,
+    const int32_t* __restrict__ page_ids, int request, bool wire) {
+  const int64_t row = static_cast<int64_t>(request) * f.page_stride;
+  if (end > f.mask_capacity && lane == 0) {
+    ukv_raise_fault(f.control, UKV_FAULT_CAPACITY_OVERFLOW, end);
+  }
+  const int32_t stop =
+      static_cast<int32_t>(min(static_cast<int64_t>(end), f.mask_capacity));
+  const unsigned long long full = f.full_mask;
+  const bool widen = f.full_pages > 0 && f.selected_counts != nullptr;
+  const bool widen_local = widen && f.full_pages <= kUkvWidenLocal;
+  uint32_t candidates[kUkvWidenLocal];
+#pragma unroll
+  for (int i = 0; i < kUkvWidenLocal; ++i) {
+    candidates[i] = 0u;
+  }
+  for (int32_t p = begin + lane; p < end; p += 32) {
+    const int32_t page = page_ids[p];
+    unsigned long long* cell = f.row_mask_acc + row + page;
+    const unsigned long long rows = *cell;
+    *cell = 0ull;
+    if (p < stop) {
+      const unsigned long long mask = f.full_pages < 0 ? full : rows;
+      f.masks_out[p] = mask;
+      if (widen_local && mask != full) {
+        uint32_t key = ukv_widen_key(f.selected_counts[row + page], p);
+#pragma unroll
+        for (int i = 0; i < kUkvWidenLocal; ++i) {
+          if (i < f.full_pages && key > candidates[i]) {
+            const uint32_t displaced = candidates[i];
+            candidates[i] = key;
+            key = displaced;
+          }
+        }
+      }
+    }
+  }
+  __syncwarp();
+  for (int k = 0; widen_local && k < f.full_pages; ++k) {
+    const uint32_t top = __reduce_max_sync(0xffffffffu, candidates[0]);
+    if (top == 0u) {
+      break;
+    }
+    if (candidates[0] == top) {
+#pragma unroll
+      for (int i = 0; i + 1 < kUkvWidenLocal; ++i) {
+        candidates[i] = candidates[i + 1];
+      }
+      candidates[kUkvWidenLocal - 1] = 0u;
+    }
+    if (lane == 0) {
+      f.masks_out[ukv_widen_position(top)] = full;
+    }
+  }
+  __syncwarp();
+  for (int k = 0; widen && !widen_local && k < f.full_pages; ++k) {
+    int32_t best = -1;
+    uint32_t best_count = 0;
+    for (int32_t p = begin + lane; p < stop; p += 32) {
+      if (f.masks_out[p] == full) {
+        continue;
+      }
+      const uint32_t count = f.selected_counts[row + page_ids[p]];
+      if (best < 0 || count > best_count) {
+        best = p;
+        best_count = count;
+      }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const int32_t other = __shfl_xor_sync(0xffffffffu, best, offset);
+      const uint32_t other_count =
+          __shfl_xor_sync(0xffffffffu, best_count, offset);
+      if (other >= 0 &&
+          (best < 0 || other_count > best_count ||
+           (other_count == best_count && other < best))) {
+        best = other;
+        best_count = other_count;
+      }
+    }
+    if (best < 0) {
+      break;
+    }
+    if (lane == 0) {
+      f.masks_out[best] = full;
+    }
+    __syncwarp();
+  }
+  const bool grouping = f.packed != nullptr && f.selected != nullptr;
+  const int32_t cap = f.packed_pages_cap;
+  uint8_t* const pk_flags =
+      grouping
+          ? reinterpret_cast<uint8_t*>(f.packed + 2 + 2 * (f.num_requests + 1) +
+                                       (f.packed_counts ? 3 : 2) * cap)
+          : nullptr;
+  for (int32_t p = begin + lane; p < stop; p += 32) {
+    const unsigned long long mask = f.masks_out[p];
+    const uint8_t is_whole = mask == full ? 1 : 0;
+    f.whole_out[p] = is_whole;
+    if (grouping && p < f.packed_flag_len) {
+      pk_flags[p] = is_whole;
+    }
+    if (wire) {
+      f.request->row_masks[p] = mask;
+    }
+  }
+}
+
+__device__ __forceinline__ void ukv_emit_row_masks_untagged_multiwarp(
+    const UkvFusedPublishArgs& f, int warp, int lane, bool active, int request,
+    int sub, int W, int32_t begin, int32_t end,
+    const int32_t* __restrict__ page_ids, bool wire) {
+  __shared__ uint32_t s_widen[2][32];
+  __shared__ int32_t s_widen_best[2][32];
+  __shared__ uint32_t s_widen_cnt[2][32];
+  const int64_t row = static_cast<int64_t>(request) * f.page_stride;
+  if (active && sub == 0 && lane == 0 && end > f.mask_capacity) {
+    ukv_raise_fault(f.control, UKV_FAULT_CAPACITY_OVERFLOW, end);
+  }
+  const int32_t stop =
+      static_cast<int32_t>(min(static_cast<int64_t>(end), f.mask_capacity));
+  const unsigned long long full = f.full_mask;
+  const bool widen = f.full_pages > 0 && f.selected_counts != nullptr;
+  const bool widen_local = widen && f.full_pages <= kUkvWidenLocal;
+  const int tid_req = sub * 32 + lane;
+  const int threads_req = W * 32;
+
+  uint32_t candidates[kUkvWidenLocal];
+#pragma unroll
+  for (int i = 0; i < kUkvWidenLocal; ++i) {
+    candidates[i] = 0u;
+  }
+  if (active) {
+    for (int32_t p = begin + tid_req; p < end; p += threads_req) {
+      const int32_t page = page_ids[p];
+      unsigned long long* cell = f.row_mask_acc + row + page;
+      const unsigned long long rows = *cell;
+      *cell = 0ull;
+      if (p < stop) {
+        const unsigned long long mask = f.full_pages < 0 ? full : rows;
+        f.masks_out[p] = mask;
+        if (widen_local && mask != full) {
+          uint32_t key = ukv_widen_key(f.selected_counts[row + page], p);
+#pragma unroll
+          for (int i = 0; i < kUkvWidenLocal; ++i) {
+            if (i < f.full_pages && key > candidates[i]) {
+              const uint32_t displaced = candidates[i];
+              candidates[i] = key;
+              key = displaced;
+            }
+          }
+        }
+      }
+    }
+  }
+  for (int k = 0; widen_local && k < f.full_pages; ++k) {
+    const uint32_t warp_top =
+        active ? __reduce_max_sync(0xffffffffu, candidates[0]) : 0u;
+    if (lane == 0) {
+      s_widen[k & 1][warp] = warp_top;
+    }
+    __syncthreads();
+    if (active) {
+      uint32_t top = 0u;
+      const int base_w = request * W;
+      for (int j = 0; j < W; ++j) {
+        top = max(top, s_widen[k & 1][base_w + j]);
+      }
+      if (top != 0u) {
+        if (candidates[0] == top) {
+#pragma unroll
+          for (int i = 0; i + 1 < kUkvWidenLocal; ++i) {
+            candidates[i] = candidates[i + 1];
+          }
+          candidates[kUkvWidenLocal - 1] = 0u;
+        }
+        if (sub == 0 && lane == 0) {
+          f.masks_out[ukv_widen_position(top)] = full;
+        }
+      }
+    }
+  }
+  for (int k = 0; widen && !widen_local && k < f.full_pages; ++k) {
+    if (k > 0) {
+      __syncthreads();
+    }
+    int32_t best = -1;
+    uint32_t best_count = 0;
+    if (active) {
+      for (int32_t p = begin + tid_req; p < stop; p += threads_req) {
+        if (f.masks_out[p] == full) {
+          continue;
+        }
+        const uint32_t count = f.selected_counts[row + page_ids[p]];
+        if (best < 0 || count > best_count) {
+          best = p;
+          best_count = count;
+        }
+      }
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        const int32_t other = __shfl_xor_sync(0xffffffffu, best, offset);
+        const uint32_t other_count =
+            __shfl_xor_sync(0xffffffffu, best_count, offset);
+        if (other >= 0 &&
+            (best < 0 || other_count > best_count ||
+             (other_count == best_count && other < best))) {
+          best = other;
+          best_count = other_count;
+        }
+      }
+    }
+    if (lane == 0) {
+      s_widen_best[k & 1][warp] = best;
+      s_widen_cnt[k & 1][warp] = best_count;
+    }
+    __syncthreads();
+    if (active && sub == 0 && lane == 0) {
+      int32_t g_best = -1;
+      uint32_t g_cnt = 0;
+      const int base_w = request * W;
+      for (int j = 0; j < W; ++j) {
+        const int32_t b = s_widen_best[k & 1][base_w + j];
+        const uint32_t c = s_widen_cnt[k & 1][base_w + j];
+        if (b >= 0 &&
+            (g_best < 0 || c > g_cnt || (c == g_cnt && b < g_best))) {
+          g_best = b;
+          g_cnt = c;
+        }
+      }
+      if (g_best >= 0) {
+        f.masks_out[g_best] = full;
+      }
+    }
+  }
+  if (widen) {
+    __syncthreads();
+  }
+  if (active) {
+    const bool grouping = f.packed != nullptr && f.selected != nullptr;
+    const int32_t cap = f.packed_pages_cap;
+    uint8_t* const pk_flags =
+        grouping
+            ? reinterpret_cast<uint8_t*>(f.packed + 2 +
+                                         2 * (f.num_requests + 1) +
+                                         (f.packed_counts ? 3 : 2) * cap)
+            : nullptr;
+    for (int32_t p = begin + tid_req; p < stop; p += threads_req) {
+      const unsigned long long mask = f.masks_out[p];
+      const uint8_t is_whole = mask == full ? 1 : 0;
+      f.whole_out[p] = is_whole;
+      if (grouping && p < f.packed_flag_len) {
+        pk_flags[p] = is_whole;
+      }
+      if (wire) {
+        f.request->row_masks[p] = mask;
+      }
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kPublishThreads)
+    ukv_publish_and_group_token_rows_kernel(UkvFusedPublishArgs f) {
+  __shared__ int32_t s_offsets[UKV_MAX_BATCH_REQUESTS + 1];
+  __shared__ int32_t s_sel_offsets[UKV_MAX_BATCH_REQUESTS + 1];
+  __shared__ int32_t s_warp_miss[32];
+  __shared__ int32_t s_warp_sel[32];
+  __shared__ int s_skip_wire;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int num_warps = static_cast<int>(blockDim.x) >> 5;
+  const int num_requests = f.num_requests;
+  const int words = f.page_stride / 32;
+  const int words_per_lane = (words + 31) / 32;
+  const bool publish = f.request != nullptr && f.control != nullptr;
+  const bool grouping = f.packed != nullptr && f.selected != nullptr;
+
+  const int W =
+      (num_requests > 0 && num_requests <= 16) ? (num_warps / num_requests) : 1;
+  const int active_warps = num_requests * W;
+  const bool multi_active = (W > 1) && (warp < active_warps);
+  const int mw_r = multi_active ? (warp / W) : 0;
+  const int mw_sub = multi_active ? (warp % W) : 0;
+  const int mw_tid = mw_sub * 32 + lane;
+  const int mw_per = (words + W * 32 - 1) / (W * 32);
+  const int mw_lo = min(words, mw_tid * mw_per);
+  const int mw_hi = min(words, mw_lo + mw_per);
+
+  if (W > 1) {
+    if (multi_active) {
+      const uint32_t* req_words = f.bitmap + static_cast<int64_t>(mw_r) * words;
+      int32_t count = 0;
+      for (int w = mw_lo; w < mw_hi; ++w) {
+        count += __popc(req_words[w]);
+      }
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        count += __shfl_down_sync(0xffffffffu, count, offset);
+      }
+      if (lane == 0) {
+        s_warp_miss[warp] = count;
+      }
+      if (grouping) {
+        const uint32_t* sel_words =
+            f.selected + static_cast<int64_t>(mw_r) * words;
+        int32_t sel_count = 0;
+        for (int w = mw_lo; w < mw_hi; ++w) {
+          sel_count += __popc(sel_words[w]);
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+          sel_count += __shfl_down_sync(0xffffffffu, sel_count, offset);
+        }
+        if (lane == 0) {
+          s_warp_sel[warp] = sel_count;
+        }
+      }
+    }
+  } else {
+    for (int r = warp; r < num_requests; r += num_warps) {
+      const uint32_t* req_words = f.bitmap + static_cast<int64_t>(r) * words;
+      const int w_lo = min(words, lane * words_per_lane);
+      const int w_hi = min(words, w_lo + words_per_lane);
+      int32_t count = 0;
+      for (int w = w_lo; w < w_hi; ++w) {
+        count += __popc(req_words[w]);
+      }
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        count += __shfl_down_sync(0xffffffffu, count, offset);
+      }
+      if (lane == 0) {
+        s_offsets[r] = count;
+      }
+      if (grouping) {
+        const uint32_t* sel_words =
+            f.selected + static_cast<int64_t>(r) * words;
+        int32_t sel_count = 0;
+        for (int w = w_lo; w < w_hi; ++w) {
+          sel_count += __popc(sel_words[w]);
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+          sel_count += __shfl_down_sync(0xffffffffu, sel_count, offset);
+        }
+        if (lane == 0) {
+          s_sel_offsets[r] = sel_count;
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    if (W > 1) {
+      int32_t running = 0;
+      for (int r = 0; r < num_requests; ++r) {
+        s_offsets[r] = running;
+        for (int j = 0; j < W; ++j) {
+          const int32_t c = s_warp_miss[r * W + j];
+          s_warp_miss[r * W + j] = running;
+          running += c;
+        }
+      }
+      s_offsets[num_requests] = running;
+    } else {
+      int32_t running = 0;
+      for (int r = 0; r < num_requests; ++r) {
+        const int32_t count = s_offsets[r];
+        s_offsets[r] = running;
+        running += count;
+      }
+      s_offsets[num_requests] = running;
+    }
+    int32_t running = s_offsets[num_requests];
+    const bool overflow = running > f.max_miss_pages;
+    s_skip_wire = overflow ? 1 : 0;
+    if (overflow) {
+      ukv_raise_fault(f.control, UKV_FAULT_CAPACITY_OVERFLOW, running);
+      running = 0;
+      for (int r = 0; r <= num_requests; ++r) {
+        s_offsets[r] = 0;
+      }
+      if (W > 1) {
+        for (int w = 0; w < active_warps; ++w) {
+          s_warp_miss[w] = 0;
+        }
+      }
+    }
+    if (f.total_out != nullptr) {
+      *f.total_out = running;
+    }
+    if (grouping) {
+      int32_t sel_running = 0;
+      if (W > 1) {
+        for (int r = 0; r < num_requests; ++r) {
+          s_sel_offsets[r] = sel_running;
+          for (int j = 0; j < W; ++j) {
+            const int32_t c = s_warp_sel[r * W + j];
+            s_warp_sel[r * W + j] = sel_running;
+            sel_running += c;
+          }
+        }
+      } else {
+        for (int r = 0; r < num_requests; ++r) {
+          const int32_t sel_c = s_sel_offsets[r];
+          s_sel_offsets[r] = sel_running;
+          sel_running += sel_c;
+        }
+      }
+      s_sel_offsets[num_requests] = sel_running;
+      const bool sel_overflow = sel_running > f.packed_pages_cap;
+      f.packed[0] = sel_overflow ? 1 : 0;
+      f.packed[1] = (overflow || running > f.packed_pages_cap) ? 1 : 0;
+      if (sel_overflow) {
+        for (int r = 0; r <= num_requests; ++r) {
+          s_sel_offsets[r] = 0;
+        }
+        if (W > 1) {
+          for (int w = 0; w < active_warps; ++w) {
+            s_warp_sel[w] = 0;
+          }
+        }
+      }
+    }
+    if (publish && !overflow) {
+      int iters = 0;
+      while (ukv_acquire_load_u32(&f.control->request_ready) != 0u) {
+        if (f.slot_wait_iters > 0 && ++iters > f.slot_wait_iters) {
+          ukv_raise_fault(f.control, UKV_FAULT_DECODE_SLOT_TIMEOUT, iters);
+          s_skip_wire = 1;
+          break;
+        }
+        __nanosleep(64);
+      }
+    }
+  }
+  __syncthreads();
+  const bool publish_wire = publish && (s_skip_wire == 0);
+
+  const int32_t cap = f.packed_pages_cap;
+  int32_t* const pk_sel_off = grouping ? f.packed + 2 : nullptr;
+  int32_t* const pk_mis_off = grouping ? pk_sel_off + num_requests + 1 : nullptr;
+  int32_t* const pk_sel_pages = grouping ? pk_mis_off + num_requests + 1 : nullptr;
+  int32_t* const pk_mis_pages = grouping ? pk_sel_pages + cap : nullptr;
+  int32_t* const pk_counts =
+      grouping && f.packed_counts ? pk_mis_pages + cap : nullptr;
+
+  for (int r = threadIdx.x; r <= num_requests; r += blockDim.x) {
+    f.offsets_out[r] = s_offsets[r];
+    if (grouping) {
+      pk_sel_off[r] = s_sel_offsets[r];
+      pk_mis_off[r] = s_offsets[r];
+    }
+    if (publish_wire) {
+      f.request->request_page_offsets[r] = static_cast<uint32_t>(s_offsets[r]);
+    }
+  }
+  if (publish_wire) {
+    for (int r = threadIdx.x; r < num_requests; r += blockDim.x) {
+      f.request->prefill_request_ids[r] = f.prefill_request_ids[r];
+    }
+  }
+
+  // Emit miss pages in ascending order per request, clean bitmap (and clean
+  // row_mask_acc on overflow where ukv_emit_row_masks_untagged emits 0 pages).
+  if (W > 1) {
+    if (multi_active) {
+      uint32_t* req_words = f.bitmap + static_cast<int64_t>(mw_r) * words;
+      int32_t count = 0;
+      for (int w = mw_lo; w < mw_hi; ++w) {
+        count += __popc(req_words[w]);
+      }
+      int32_t inclusive = count;
+#pragma unroll
+      for (int offset = 1; offset < 32; offset <<= 1) {
+        const int32_t up = __shfl_up_sync(0xffffffffu, inclusive, offset);
+        if (lane >= offset) {
+          inclusive += up;
+        }
+      }
+      const int32_t begin = s_offsets[mw_r];
+      const int32_t end = s_offsets[mw_r + 1];
+      int32_t cursor = s_warp_miss[warp] + inclusive - count;
+      const int64_t acc_row = static_cast<int64_t>(mw_r) * f.page_stride;
+      for (int w = mw_lo; w < mw_hi; ++w) {
+        uint32_t word = req_words[w];
+        req_words[w] = 0u;
+        if (end == begin && word != 0u && f.row_mask_acc != nullptr) {
+          while (word != 0u) {
+            const int bit = __ffs(static_cast<int>(word)) - 1;
+            word &= word - 1u;
+            f.row_mask_acc[acc_row + w * 32 + bit] = 0ull;
+          }
+          continue;
+        }
+        while (word != 0u && cursor < end) {
+          const int bit = __ffs(static_cast<int>(word)) - 1;
+          word &= word - 1u;
+          const int32_t page_id = w * 32 + bit;
+          f.page_ids_out[cursor] = page_id;
+          if (grouping && cursor < cap) {
+            pk_mis_pages[cursor] = page_id;
+          }
+          if (publish_wire) {
+            f.request->logical_page_ids[cursor] =
+                static_cast<uint32_t>(page_id);
+          }
+          ++cursor;
+        }
+      }
+    }
+    if (f.masks_out != nullptr) {
+      __syncthreads();
+      const int32_t begin = multi_active ? s_offsets[mw_r] : 0;
+      const int32_t end = multi_active ? s_offsets[mw_r + 1] : 0;
+      ukv_emit_row_masks_untagged_multiwarp(f, warp, lane, multi_active, mw_r,
+                                            mw_sub, W, begin, end,
+                                            f.page_ids_out, publish_wire);
+    }
+  } else {
+    for (int r = warp; r < num_requests; r += num_warps) {
+      uint32_t* req_words = f.bitmap + static_cast<int64_t>(r) * words;
+      const int w_lo = min(words, lane * words_per_lane);
+      const int w_hi = min(words, w_lo + words_per_lane);
+      int32_t count = 0;
+      for (int w = w_lo; w < w_hi; ++w) {
+        count += __popc(req_words[w]);
+      }
+      int32_t inclusive = count;
+#pragma unroll
+      for (int offset = 1; offset < 32; offset <<= 1) {
+        const int32_t up = __shfl_up_sync(0xffffffffu, inclusive, offset);
+        if (lane >= offset) {
+          inclusive += up;
+        }
+      }
+      const int32_t begin = s_offsets[r];
+      const int32_t end = s_offsets[r + 1];
+      int32_t cursor = begin + inclusive - count;
+      const int64_t acc_row = static_cast<int64_t>(r) * f.page_stride;
+      for (int w = w_lo; w < w_hi; ++w) {
+        uint32_t word = req_words[w];
+        req_words[w] = 0u;
+        if (end == begin && word != 0u && f.row_mask_acc != nullptr) {
+          while (word != 0u) {
+            const int bit = __ffs(static_cast<int>(word)) - 1;
+            word &= word - 1u;
+            f.row_mask_acc[acc_row + w * 32 + bit] = 0ull;
+          }
+          continue;
+        }
+        while (word != 0u && cursor < end) {
+          const int bit = __ffs(static_cast<int>(word)) - 1;
+          word &= word - 1u;
+          const int32_t page_id = w * 32 + bit;
+          f.page_ids_out[cursor] = page_id;
+          if (grouping && cursor < cap) {
+            pk_mis_pages[cursor] = page_id;
+          }
+          if (publish_wire) {
+            f.request->logical_page_ids[cursor] =
+                static_cast<uint32_t>(page_id);
+          }
+          ++cursor;
+        }
+      }
+      if (f.masks_out != nullptr) {
+        __syncwarp();
+        ukv_emit_row_masks_untagged(f, lane, begin, end, f.page_ids_out, r,
+                                    publish_wire);
+      }
+    }
+  }
+  __syncthreads();
+
+  if (f.rows_out != nullptr) {
+    UkvMaskEmit emit{};
+    emit.masks_out = f.masks_out;
+    emit.whole_out = f.whole_out;
+    emit.capacity = f.mask_capacity;
+    emit.rows_out = f.rows_out;
+    emit.page_rows = f.storage_block_size;
+    emit.row_capacity = f.max_staging_rows;
+    const int32_t pages = static_cast<int32_t>(
+        min(static_cast<int64_t>(s_offsets[num_requests]), f.mask_capacity));
+    const int64_t rows =
+        ukv_emit_staging_rows(emit, pages, publish_wire, f.request);
+    if (threadIdx.x == 0 && rows > f.max_staging_rows) {
+      ukv_raise_fault(f.control, UKV_FAULT_CAPACITY_OVERFLOW,
+                      static_cast<int32_t>(min(rows, int64_t{INT32_MAX})));
+      s_skip_wire = 1;
+    }
+    __syncthreads();
+  }
+
+  // Publish immediately so the producer copy engine starts while this CTA
+  // finishes admission grouping and accumulator cleanup below!
+  if (threadIdx.x == 0 && publish_wire && s_skip_wire == 0) {
+    f.request->request_count = static_cast<uint32_t>(num_requests);
+    f.request->layer_index = f.layer_index;
+    f.request->fetch_seq = f.fetch_seq;
+    f.request->staging_slot_base = f.staging_slot_base;
+    __threadfence_system();
+    ukv_release_store_u32(&f.control->request_ready, 1u);
+    ukv_debug_stamp(f.debug_ts, 9);
+  }
+
+  // Selected CSR emission for FUSED_GROUPING + clean selected & selected_counts.
+  if (grouping) {
+    if (W > 1) {
+      if (multi_active) {
+        uint32_t* sel_words = f.selected + static_cast<int64_t>(mw_r) * words;
+        int32_t sel_count = 0;
+        for (int w = mw_lo; w < mw_hi; ++w) {
+          sel_count += __popc(sel_words[w]);
+        }
+        int32_t sel_incl = sel_count;
+#pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1) {
+          const int32_t up = __shfl_up_sync(0xffffffffu, sel_incl, offset);
+          if (lane >= offset) {
+            sel_incl += up;
+          }
+        }
+        const int32_t sel_end = s_sel_offsets[mw_r + 1];
+        int32_t sel_cursor = s_warp_sel[warp] + sel_incl - sel_count;
+        const int64_t counts_row = static_cast<int64_t>(mw_r) * f.page_stride;
+        for (int w = mw_lo; w < mw_hi; ++w) {
+          uint32_t word = sel_words[w];
+          sel_words[w] = 0u;
+          while (word != 0u) {
+            const int bit = __ffs(static_cast<int>(word)) - 1;
+            word &= word - 1u;
+            const int32_t page_id = w * 32 + bit;
+            if (sel_cursor < sel_end && sel_cursor < cap) {
+              pk_sel_pages[sel_cursor] = page_id;
+              if (pk_counts != nullptr) {
+                pk_counts[sel_cursor] = static_cast<int32_t>(
+                    f.selected_counts[counts_row + page_id]);
+              }
+            }
+            if (f.selected_counts != nullptr) {
+              f.selected_counts[counts_row + page_id] = 0u;
+            }
+            ++sel_cursor;
+          }
+        }
+      }
+    } else {
+      for (int r = warp; r < num_requests; r += num_warps) {
+        uint32_t* sel_words = f.selected + static_cast<int64_t>(r) * words;
+        const int w_lo = min(words, lane * words_per_lane);
+        const int w_hi = min(words, w_lo + words_per_lane);
+        int32_t sel_count = 0;
+        for (int w = w_lo; w < w_hi; ++w) {
+          sel_count += __popc(sel_words[w]);
+        }
+        int32_t sel_incl = sel_count;
+#pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1) {
+          const int32_t up = __shfl_up_sync(0xffffffffu, sel_incl, offset);
+          if (lane >= offset) {
+            sel_incl += up;
+          }
+        }
+        const int32_t sel_begin = s_sel_offsets[r];
+        const int32_t sel_end = s_sel_offsets[r + 1];
+        int32_t sel_cursor = sel_begin + sel_incl - sel_count;
+        const int64_t counts_row = static_cast<int64_t>(r) * f.page_stride;
+        for (int w = w_lo; w < w_hi; ++w) {
+          uint32_t word = sel_words[w];
+          sel_words[w] = 0u;
+          while (word != 0u) {
+            const int bit = __ffs(static_cast<int>(word)) - 1;
+            word &= word - 1u;
+            const int32_t page_id = w * 32 + bit;
+            if (sel_cursor < sel_end && sel_cursor < cap) {
+              pk_sel_pages[sel_cursor] = page_id;
+              if (pk_counts != nullptr) {
+                pk_counts[sel_cursor] = static_cast<int32_t>(
+                    f.selected_counts[counts_row + page_id]);
+              }
+            }
+            if (f.selected_counts != nullptr) {
+              f.selected_counts[counts_row + page_id] = 0u;
+            }
+            ++sel_cursor;
+          }
+        }
+      }
+    }
+  } else if (f.selected_counts != nullptr) {
+    __syncthreads();
+    const int64_t total_counts =
+        static_cast<int64_t>(num_requests) * f.page_stride;
+    for (int64_t i = threadIdx.x; i < total_counts; i += blockDim.x) {
+      f.selected_counts[i] = 0u;
     }
   }
 }
@@ -6598,14 +7319,19 @@ void ukv_publish_and_map(
     const torch::Tensor& staging_token_counts,
     const c10::optional<torch::Tensor>& selected,
     const c10::optional<torch::Tensor>& packed, int64_t packed_pages_cap,
-    int64_t packed_flag_len, bool packed_counts) {
+    int64_t packed_flag_len, bool packed_counts,
+    const c10::optional<torch::Tensor>& staging_rows_out = c10::nullopt,
+    int64_t max_staging_rows = 0) {
   TORCH_CHECK(num_requests > 0 && num_requests <= UKV_MAX_BATCH_REQUESTS,
               "num_requests must be in (0, ", UKV_MAX_BATCH_REQUESTS, "]");
+  const bool token_rows = staging_rows_out.has_value();
+  const int64_t max_stride =
+      token_rows ? int64_t{UKV_MAX_PAGES_PER_REQUEST}
+                 : std::min<int64_t>(UKV_MAX_PAGES_PER_REQUEST,
+                                     kFusedPublishThreads * 32);
   TORCH_CHECK(page_stride >= 32 && page_stride % 32 == 0 &&
-                  page_stride <= UKV_MAX_PAGES_PER_REQUEST &&
-                  page_stride <= kFusedPublishThreads * 32,
-              "page_stride must be a multiple of 32 in [32, ",
-              std::min(UKV_MAX_PAGES_PER_REQUEST, kFusedPublishThreads * 32),
+                  page_stride <= max_stride,
+              "page_stride must be a multiple of 32 in [32, ", max_stride,
               "]");
   TORCH_CHECK(max_miss_pages >= 0, "max_miss_pages must be non-negative");
   TORCH_CHECK(storage_block_size > 0, "storage_block_size must be positive");
@@ -6643,6 +7369,16 @@ void ukv_publish_and_map(
     whole_out = whole_pages_out->data_ptr<uint8_t>();
     acc = reinterpret_cast<unsigned long long*>(
         row_mask_acc->data_ptr<int64_t>());
+  }
+  int32_t* rows_out_ptr = nullptr;
+  if (token_rows) {
+    TORCH_CHECK(masks_out != nullptr,
+                "staging_rows_out requires row_masks_out");
+    ukv_check_int32(*staging_rows_out, "staging_rows_out");
+    TORCH_CHECK(staging_rows_out->numel() == row_masks_out->numel(),
+                "staging_rows_out must be shaped like row_masks_out");
+    TORCH_CHECK(max_staging_rows > 0, "max_staging_rows must be positive");
+    rows_out_ptr = staging_rows_out->data_ptr<int32_t>();
   }
   if (selected_counts.has_value()) {
     ukv_check_int32(*selected_counts, "selected_counts");
@@ -6718,6 +7454,8 @@ void ukv_publish_and_map(
   f.masks_out = masks_out;
   f.whole_out = whole_out;
   f.mask_capacity = masks_out != nullptr ? row_masks_out->numel() : 0;
+  f.rows_out = rows_out_ptr;
+  f.max_staging_rows = max_staging_rows;
   f.prefill_request_ids =
       reinterpret_cast<const uint64_t*>(prefill_request_ids.const_data_ptr());
   f.request = reinterpret_cast<FetchRequest*>(request_ptr);
@@ -6746,9 +7484,21 @@ void ukv_publish_and_map(
   f.packed_flag_len = static_cast<int>(packed_flag_len);
   f.packed_counts = packed_counts;
   f.full_mask = ukv_full_row_mask(static_cast<int>(storage_block_size));
-  ukv_publish_and_map_kernel<<<static_cast<int>(num_requests),
-                               kFusedPublishThreads, 0,
-                               at::cuda::getCurrentCUDAStream()>>>(f);
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  if (token_rows) {
+    ukv_publish_and_group_token_rows_kernel<<<1, kPublishThreads, 0, stream>>>(
+        f);
+    if (num_tokens > 0) {
+      ukv_launch_map_staging_token_indices(
+          f.topk, f.is_remote, f.is_valid, f.token_to_request, f.offsets_out,
+          f.page_ids_out, num_tokens, topk, f.storage_block_size,
+          static_cast<int32_t>(f.staging_slot_base), f.staging_token_indices,
+          f.staging_token_counts, f.control, stream, f.masks_out, f.rows_out);
+    }
+  } else {
+    ukv_publish_and_map_kernel<<<static_cast<int>(num_requests),
+                                 kFusedPublishThreads, 0, stream>>>(f);
+  }
   CHECK_CUDA(cudaGetLastError());
 }
 
@@ -6770,6 +7520,30 @@ CUfunction ukv_publish_and_map_function() {
   return function;
 }
 
+CUfunction ukv_publish_token_rows_function() {
+  static CUfunction function = nullptr;
+  if (function == nullptr) {
+    cudaFunction_t handle = nullptr;
+    CHECK_CUDA(cudaGetFuncBySymbol(
+        &handle, reinterpret_cast<const void*>(
+                     ukv_publish_and_group_token_rows_kernel)));
+    function = reinterpret_cast<CUfunction>(handle);
+  }
+  return function;
+}
+
+CUfunction ukv_map_row_function() {
+  static CUfunction function = nullptr;
+  if (function == nullptr) {
+    cudaFunction_t handle = nullptr;
+    CHECK_CUDA(cudaGetFuncBySymbol(
+        &handle, reinterpret_cast<const void*>(
+                     ukv_map_staging_token_indices_row_kernel)));
+    function = reinterpret_cast<CUfunction>(handle);
+  }
+  return function;
+}
+
 // The publish_and_map kernel node of a captured graph, or 0.
 int64_t ukv_fused_publish_node(int64_t graph) {
   size_t count = 0;
@@ -6778,7 +7552,8 @@ int64_t ukv_fused_publish_node(int64_t graph) {
   std::vector<cudaGraphNode_t> nodes(count);
   CHECK_CUDA(cudaGraphGetNodes(reinterpret_cast<cudaGraph_t>(graph),
                                nodes.data(), &count));
-  const CUfunction target = ukv_publish_and_map_function();
+  const CUfunction target_page = ukv_publish_and_map_function();
+  const CUfunction target_tok = ukv_publish_token_rows_function();
   int64_t found = 0;
   for (cudaGraphNode_t node : nodes) {
     cudaGraphNodeType type;
@@ -6789,8 +7564,36 @@ int64_t ukv_fused_publish_node(int64_t graph) {
     CUDA_KERNEL_NODE_PARAMS params{};
     CHECK_CU(cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node),
                                         &params));
-    if (params.func == target) {
+    if (params.func == target_page || params.func == target_tok) {
       TORCH_CHECK(found == 0, "the graph holds several publish_and_map nodes");
+      found = reinterpret_cast<int64_t>(node);
+    }
+  }
+  return found;
+}
+
+// The map kernel node paired with ukv_publish_and_group_token_rows_kernel in a
+// captured graph, or 0 for the single-node publish_and_map path.
+int64_t ukv_fused_map_node(int64_t graph) {
+  size_t count = 0;
+  CHECK_CUDA(cudaGraphGetNodes(reinterpret_cast<cudaGraph_t>(graph), nullptr,
+                               &count));
+  std::vector<cudaGraphNode_t> nodes(count);
+  CHECK_CUDA(cudaGraphGetNodes(reinterpret_cast<cudaGraph_t>(graph),
+                               nodes.data(), &count));
+  const CUfunction target_map = ukv_map_row_function();
+  int64_t found = 0;
+  for (cudaGraphNode_t node : nodes) {
+    cudaGraphNodeType type;
+    CHECK_CUDA(cudaGraphNodeGetType(node, &type));
+    if (type != cudaGraphNodeTypeKernel) {
+      continue;
+    }
+    CUDA_KERNEL_NODE_PARAMS params{};
+    CHECK_CU(cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node),
+                                        &params));
+    if (params.func == target_map) {
+      TORCH_CHECK(found == 0, "the graph holds several fused map nodes");
       found = reinterpret_cast<int64_t>(node);
     }
   }
@@ -6801,18 +7604,23 @@ void ukv_update_fused_publish(int64_t graph_exec, int64_t node,
                               int64_t fetch_seq, int64_t staging_slot_base,
                               int64_t max_miss_pages, int64_t page_ids_capacity,
                               int64_t masks_ptr, int64_t whole_ptr,
-                              int64_t mask_capacity, int64_t packed_flag_len) {
+                              int64_t mask_capacity, int64_t packed_flag_len,
+                              int64_t map_node = 0, int64_t rows_ptr = 0,
+                              int64_t max_staging_rows = 0) {
   TORCH_CHECK(graph_exec != 0 && node != 0, "no publish_and_map node");
   CUDA_KERNEL_NODE_PARAMS params{};
   CHECK_CU(cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node),
                                       &params));
-  TORCH_CHECK(params.kernelParams != nullptr &&
-                  params.func == ukv_publish_and_map_function(),
+  const bool is_page = params.func == ukv_publish_and_map_function();
+  const bool is_tok = params.func == ukv_publish_token_rows_function();
+  TORCH_CHECK(params.kernelParams != nullptr && (is_page || is_tok),
               "node is not a publish_and_map launch");
   UkvFusedPublishArgs args =
       *static_cast<const UkvFusedPublishArgs*>(params.kernelParams[0]);
   TORCH_CHECK((args.masks_out != nullptr) == (masks_ptr != 0),
               "the row-mask mode differs from the captured launch");
+  TORCH_CHECK((args.rows_out != nullptr) == (rows_ptr != 0),
+              "the token-rows mode differs from the captured launch");
   args.fetch_seq = static_cast<uint32_t>(fetch_seq);
   args.staging_slot_base = static_cast<uint32_t>(staging_slot_base);
   args.max_miss_pages = static_cast<int>(std::min<int64_t>(
@@ -6821,6 +7629,8 @@ void ukv_update_fused_publish(int64_t graph_exec, int64_t node,
   args.masks_out = reinterpret_cast<unsigned long long*>(masks_ptr);
   args.whole_out = reinterpret_cast<uint8_t*>(whole_ptr);
   args.mask_capacity = masks_ptr != 0 ? mask_capacity : 0;
+  args.rows_out = reinterpret_cast<int32_t*>(rows_ptr);
+  args.max_staging_rows = rows_ptr != 0 ? max_staging_rows : 0;
   if (args.packed != nullptr) {
     TORCH_CHECK(packed_flag_len >= 0 && packed_flag_len <= args.packed_pages_cap,
                 "invalid packed flag length");
@@ -6832,6 +7642,43 @@ void ukv_update_fused_publish(int64_t graph_exec, int64_t node,
   CHECK_CU(cuGraphExecKernelNodeSetParams(
       reinterpret_cast<CUgraphExec>(graph_exec),
       reinterpret_cast<CUgraphNode>(node), &params));
+  if (is_tok && map_node != 0) {
+    CUDA_KERNEL_NODE_PARAMS map_params{};
+    CHECK_CU(cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(map_node),
+                                        &map_params));
+    TORCH_CHECK(map_params.kernelParams != nullptr &&
+                    map_params.func == ukv_map_row_function(),
+                "map_node is not a ukv_map_staging_token_indices_row_kernel");
+    const int32_t* p0 =
+        *static_cast<const int32_t* const*>(map_params.kernelParams[0]);
+    const bool* p1 =
+        *static_cast<const bool* const*>(map_params.kernelParams[1]);
+    const bool* p2 =
+        *static_cast<const bool* const*>(map_params.kernelParams[2]);
+    const int32_t* p3 =
+        *static_cast<const int32_t* const*>(map_params.kernelParams[3]);
+    const int32_t* p4 =
+        *static_cast<const int32_t* const*>(map_params.kernelParams[4]);
+    const int32_t* p5 =
+        *static_cast<const int32_t* const*>(map_params.kernelParams[5]);
+    int p6 = *static_cast<const int*>(map_params.kernelParams[6]);
+    int p7 = *static_cast<const int*>(map_params.kernelParams[7]);
+    int32_t p8 = static_cast<int32_t>(staging_slot_base);
+    int32_t* p9 = *static_cast<int32_t* const*>(map_params.kernelParams[9]);
+    int32_t* p10 = *static_cast<int32_t* const*>(map_params.kernelParams[10]);
+    FetchControl* p11 =
+        *static_cast<FetchControl* const*>(map_params.kernelParams[11]);
+    const unsigned long long* p12 =
+        reinterpret_cast<const unsigned long long*>(masks_ptr);
+    const int32_t* p13 = reinterpret_cast<const int32_t*>(rows_ptr);
+    void* map_args[] = {&p0, &p1, &p2, &p3,  &p4,  &p5,  &p6,
+                        &p7, &p8, &p9, &p10, &p11, &p12, &p13};
+    map_params.kernelParams = map_args;
+    map_params.extra = nullptr;
+    CHECK_CU(cuGraphExecKernelNodeSetParams(
+        reinterpret_cast<CUgraphExec>(graph_exec),
+        reinterpret_cast<CUgraphNode>(map_node), &map_params));
+  }
 }
 
 void ukv_wait_request_slot(int64_t control_ptr, int64_t timeout_iters) {
@@ -9108,14 +9955,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("staging_token_indices"), py::arg("staging_token_counts"),
         py::arg("selected") = py::none(), py::arg("packed") = py::none(),
         py::arg("packed_pages_cap") = 0, py::arg("packed_flag_len") = 0,
-        py::arg("packed_counts") = false);
+        py::arg("packed_counts") = false,
+        py::arg("staging_rows_out") = py::none(),
+        py::arg("max_staging_rows") = 0);
   m.def("fused_publish_node", &ukv_fused_publish_node, py::arg("graph"));
+  m.def("fused_map_node", &ukv_fused_map_node, py::arg("graph"));
   m.def("update_fused_publish", &ukv_update_fused_publish,
         py::arg("graph_exec"), py::arg("node"), py::arg("fetch_seq"),
         py::arg("staging_slot_base"), py::arg("max_miss_pages"),
         py::arg("page_ids_capacity"), py::arg("masks_ptr"),
         py::arg("whole_ptr"), py::arg("mask_capacity"),
-        py::arg("packed_flag_len") = 0);
+        py::arg("packed_flag_len") = 0, py::arg("map_node") = 0,
+        py::arg("rows_ptr") = 0, py::arg("max_staging_rows") = 0);
 
   py::class_<UkvPublishTask>(m, "PublishTask")
       .def(py::init<>())

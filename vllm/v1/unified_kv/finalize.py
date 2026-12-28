@@ -61,9 +61,15 @@ def _pin_export(
     page_masks: Sequence[Sequence[bool] | None],
     allow_missing: bool,
     co_owner: Request | None = None,
+    trust_own_table: bool = False,
 ) -> UnifiedKVExportLease:
     block_ids, pins, relocated = kv_cache_manager.pin_export_blocks(
-        request, num_tokens, page_masks, allow_missing, co_owner
+        request,
+        num_tokens,
+        page_masks,
+        allow_missing,
+        co_owner,
+        trust_own_table=trust_own_table,
     )
     return UnifiedKVExportLease(block_ids, relocated, kv_cache_manager, pins)
 
@@ -168,7 +174,12 @@ class UnifiedKVHandoffPrefix:
         if not 0 < num_tokens <= self.num_tokens:
             raise ValueError("beyond_handoff_prefix")
         return _pin_export(
-            self.kv_cache_manager, self.request, num_tokens, page_masks, allow_missing
+            self.kv_cache_manager,
+            self.request,
+            num_tokens,
+            page_masks,
+            allow_missing,
+            trust_own_table=True,
         )
 
 

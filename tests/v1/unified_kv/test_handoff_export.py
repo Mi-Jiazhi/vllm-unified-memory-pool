@@ -128,6 +128,55 @@ def test_handoff_pins_survive_warm_release(monkeypatch):
     assert hit_tokens == num_pages * BLOCK_SIZE
 
 
+def test_handoff_export_resolves_permuted_rows_when_keys_evicted_or_deferred(
+    monkeypatch,
+):
+    """Under C4A_PERMUTE + C4A_PERMUTE_KEYS=evict (or deferred post_dispatch),
+    UnifiedKVHandoffPrefix.pin must resolve the post-permutation row[page]
+    blocks directly instead of reading stale pre-permutation APC keys!"""
+    import numpy as np
+    from tests.v1.unified_kv.test_c4a_permutation_manager import (
+        NUM_LAYERS,
+        SlotBytes,
+        _random_warm,
+    )
+    from vllm.v1.unified_kv.c4a_permutation import plan_c4a_permutation
+
+    manager = _manager(monkeypatch, caching=True, permute=True)
+    num_pages = 8
+    request = _request("P", num_pages * BLOCK_SIZE + 5)
+    _admit(manager, request)
+    slots = SlotBytes()
+    slots.write_prompt(manager, "P")
+
+    layout = manager.get_unified_kv_c4a_layout("P", request.num_prompt_tokens)
+    assert layout is not None
+    first, total_pages, block_ids = layout
+    warm = _random_warm(np.random.default_rng(11), total_pages)
+    plan = plan_c4a_permutation(warm, total_pages, first)
+    slots.permute(plan, block_ids, first)
+
+    # Settle row tables ONLY, deferring key eviction (so stale pre-permute keys
+    # still sit in cached_block_hash_to_block!)
+    key_work = manager.permute_unified_kv_pages(
+        request, plan, key_mode="evict", defer_keys=True
+    )
+    assert key_work is not None
+
+    prefix = UnifiedKVHandoffPrefix(
+        request, request.num_prompt_tokens, manager, handoff=None
+    )
+    lease = prefix.pin(num_pages * BLOCK_SIZE, [None] * (INDEXER_GROUP + 1))
+    assert lease.relocated_pages == 0
+    for group in range(NUM_LAYERS):
+        for page in range(num_pages):
+            exported_blk = lease.block_ids[group][page]
+            assert slots.page[(group, exported_blk)] == page
+    key_work()
+    lease.release()
+    manager.free(request)
+
+
 def test_handoff_prefix_refuses_pins_beyond_the_prompt(monkeypatch):
     manager = _manager(monkeypatch, caching=True, permute=False)
     request = _request("A", 4 * BLOCK_SIZE)
