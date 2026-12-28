@@ -172,10 +172,12 @@ def _setup_nvls_payload(
 
         # Barrier: ALL world_size Decode GPUs have called AddDevice.
         dist.barrier(group=tp_group.cpu_group)
-        # All members (including TP0!) bind local VMM physical memory.
+        # All members (including TP0!) bind local VMM physical memory and map
+        # the multicast VA so every rank can issue NVLS multimem.st for
+        # symmetric AllGather (not only rank 0 for broadcast).
         ext.nvls_bind_staging(mc_obj_id, local_payload_ptr)
-        if rank == 0:
-            mc_payload_ptr = int(ext.nvls_map_multicast(mc_obj_id, device))
+        dist.barrier(group=tp_group.cpu_group)
+        mc_payload_ptr = int(ext.nvls_map_multicast(mc_obj_id, device))
         dist.barrier(group=tp_group.cpu_group)
         return vmm_tensor, mc_obj_id, mc_payload_ptr, local_payload_ptr
     except Exception:
@@ -256,18 +258,15 @@ def ensure_nvls_p2p_bcast(tp_group: Any) -> _P2pBcastChannel | None:
 
         peer_ptrs: list[int] = [0] * world_size
         peer_ptrs[rank] = local_ptr
-        if rank == 0:
-            for r in range(1, world_size):
-                info = gathered[r]
-                assert info is not None
-                peer_ptrs[r] = int(
-                    ext.open_region(info["handle"], int(info["offset"]), device)
-                )
-        else:
-            info0 = gathered[0]
-            assert info0 is not None
-            peer_ptrs[0] = int(
-                ext.open_region(info0["handle"], int(info0["offset"]), device)
+        # Full mesh: every rank opens every peer's control/fallback region to
+        # support both rank-0 broadcast and symmetric all-to-all AllGather.
+        for r in range(world_size):
+            if r == rank:
+                continue
+            info = gathered[r]
+            assert info is not None
+            peer_ptrs[r] = int(
+                ext.open_region(info["handle"], int(info["offset"]), device)
             )
 
         vmm_tensor, mc_obj_id, mc_payload_ptr, local_payload_ptr = _setup_nvls_payload(
@@ -299,12 +298,13 @@ def ensure_nvls_p2p_bcast(tp_group: Any) -> _P2pBcastChannel | None:
         _CHANNELS[key] = chan
         _CHANNEL_BY_DEVICE[device] = chan
         logger.info(
-            "Unified KV NVLS P2P topk broadcast ready: rank=%d/%d device=%d "
-            "nvls_multimem=%s region=%dB max_elems=%d",
+            "Unified KV NVLS P2P topk channel ready: rank=%d/%d device=%d "
+            "nvls_multimem=%s allgather=%s region=%dB max_elems=%d",
             rank,
             world_size,
             device,
-            bool(mc_payload_ptr or local_payload_ptr),
+            bool(mc_payload_ptr and local_payload_ptr),
+            hasattr(ext, "p2p_allgather_i32"),
             region_bytes,
             max_elems,
         )
@@ -399,3 +399,146 @@ def p2p_broadcast_topk(tensor: torch.Tensor, tp_group: Any) -> bool:
         True,
     )
     return True
+
+
+def compute_decode_tp_shard(
+    batch_size: int,
+    rank: int,
+    world_size: int,
+    min_reqs: int,
+    enabled: bool = True,
+) -> tuple[int, int, bool]:
+    """Compute static request shard ``[req_start, req_end)`` for TP batch-split.
+
+    The first ``batch_size % world_size`` ranks receive ``base + 1`` requests;
+    the remaining ranks receive ``base`` requests (possibly 0 when
+    ``min_reqs <= batch_size < world_size``). Returns ``(0, batch_size, False)``
+    whenever batch-split is inactive.
+    """
+    if (
+        not enabled
+        or world_size <= 1
+        or batch_size < min_reqs
+        or os.getenv("DSV4_PER_HEAD_TOPK_TRACE_PATH")
+    ):
+        return 0, batch_size, False
+    base, rem = divmod(batch_size, world_size)
+    if rank < rem:
+        start = rank * (base + 1)
+        end = start + base + 1
+    else:
+        start = rem * (base + 1) + (rank - rem) * base
+        end = start + base
+    return start, end, True
+
+
+def has_p2p_allgather_channel(tp_group: Any) -> bool:
+    """Return True iff the P2P/NVLS channel with ``p2p_allgather_i32`` is ready."""
+    chan = _CHANNELS.get(id(tp_group))
+    return chan is not None and hasattr(chan.ext, "p2p_allgather_i32")
+
+
+def p2p_allgather_topk(
+    tensor: torch.Tensor,
+    local_elem_offset: int,
+    local_elem_count: int,
+    tp_group: Any,
+    *,
+    use_pdl: bool = False,
+) -> bool:
+    """Symmetrically AllGather contiguous int32 ``tensor`` across Decode TP ranks.
+
+    Each rank publishes ``tensor.view(-1)[local_elem_offset : +local_elem_count]``
+    and receives all peers' shards in-place so all TP ranks observe bitwise-
+    identical ``tensor``. Returns ``False`` if the P2P/NVLS channel is
+    unavailable (caller should fall back to NCCL).
+    """
+    chan = _CHANNELS.get(id(tp_group))
+    if chan is None:
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        chan = ensure_nvls_p2p_bcast(tp_group)
+        if chan is None:
+            return False
+    if (
+        not hasattr(chan.ext, "p2p_allgather_i32")
+        or not tensor.is_cuda
+        or not tensor.is_contiguous()
+        or tensor.dtype != torch.int32
+        or tensor.numel() > chan.max_elems
+    ):
+        return False
+
+    chan.ext.p2p_allgather_i32(
+        tensor,
+        int(local_elem_offset),
+        int(local_elem_count),
+        chan.rank,
+        chan.world_size,
+        chan.local_ptr,
+        chan.peer_ptrs,
+        chan.mc_payload_ptr,
+        chan.local_payload_ptr,
+        bool(use_pdl),
+    )
+    return True
+
+
+def allgather_topk_with_fallback(
+    bcast_buf: torch.Tensor,
+    *,
+    batch_size: int,
+    next_n: int,
+    req_start: int,
+    req_end: int,
+    tp_group: Any,
+    use_p2p: bool = True,
+    use_pdl: bool = False,
+) -> None:
+    """AllGather sharded decode ``topk_indices`` into ``bcast_buf`` in-place.
+
+    Uses the ultra-low-latency NVLS/P2P kernel when available and falls back to
+    a CUDA-Graph-safe padded ``tp_group.all_gather`` otherwise.
+    """
+    row_width = int(bcast_buf.shape[1])
+    tok_start = req_start * next_n
+    tok_end = req_end * next_n
+    local_rows = tok_end - tok_start
+
+    if use_p2p and p2p_allgather_topk(
+        bcast_buf,
+        tok_start * row_width,
+        local_rows * row_width,
+        tp_group,
+        use_pdl=use_pdl,
+    ):
+        return
+
+    world_size = int(tp_group.world_size)
+    rank = int(tp_group.rank_in_group)
+    if batch_size % world_size == 0:
+        gathered = tp_group.all_gather(
+            bcast_buf[tok_start:tok_end].contiguous(), dim=0
+        )
+        bcast_buf.copy_(gathered)
+        return
+
+    max_local_reqs = (batch_size + world_size - 1) // world_size
+    max_local_rows = max_local_reqs * next_n
+    send_buf = bcast_buf.new_empty((max_local_rows, row_width))
+    if local_rows > 0:
+        send_buf[:local_rows].copy_(bcast_buf[tok_start:tok_end])
+    gathered = tp_group.all_gather(send_buf, dim=0)
+    for r in range(world_size):
+        if r == rank:
+            continue
+        r_start, r_end, _ = compute_decode_tp_shard(
+            batch_size, r, world_size, min_reqs=1, enabled=True
+        )
+        r_rows = (r_end - r_start) * next_n
+        if r_rows > 0:
+            src_off = r * max_local_rows
+            dst_off = r_start * next_n
+            bcast_buf[dst_off : dst_off + r_rows].copy_(
+                gathered[src_off : src_off + r_rows]
+            )

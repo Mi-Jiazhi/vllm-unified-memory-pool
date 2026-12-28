@@ -778,9 +778,27 @@ def sparse_attn_indexer(
 
         from vllm.distributed.parallel_state import get_tp_group
         from vllm.v1.unified_kv.config import get_unified_kv_config
+        from vllm.v1.unified_kv.nvls_p2p_bcast import (
+            allgather_topk_with_fallback,
+            compute_decode_tp_shard,
+            has_p2p_allgather_channel,
+        )
 
         ukv_cfg = get_unified_kv_config()
         tp_group = get_tp_group()
+        if decode_metadata.shard_req_end >= 0:
+            req_start = decode_metadata.shard_req_start
+            req_end = decode_metadata.shard_req_end
+            batch_split_active = decode_metadata.shard_active
+        else:
+            req_start, req_end, batch_split_active = compute_decode_tp_shard(
+                batch_size,
+                tp_group.rank_in_group,
+                tp_group.world_size,
+                ukv_cfg.indexer_batch_split_min_reqs,
+                enabled=ukv_cfg.indexer_batch_split,
+            )
+
         nvls_sync_topk = (
             ukv_cfg.nvls_multicast
             and ukv_cfg.nvls_sync_topk
@@ -788,37 +806,66 @@ def sparse_attn_indexer(
         )
         nvls_skip_slave = (
             nvls_sync_topk
+            and not batch_split_active
             and ukv_cfg.nvls_skip_slave_indexer
             and tp_group.rank_in_group != 0
             and not os.getenv("DSV4_PER_HEAD_TOPK_TRACE_PATH")
         )
 
+        tok_start = req_start * next_n
+        tok_end = req_end * next_n
+        local_rows = tok_end - tok_start
+        run_local_indexer = (
+            (local_rows > 0) if batch_split_active else (not nvls_skip_slave)
+        )
+
         def decode_topk() -> None:
-            if not nvls_skip_slave:
+            if run_local_indexer:
+                if batch_split_active:
+                    local_q_quant = padded_q_quant_cast[req_start:req_end]
+                    local_q_scale = (
+                        padded_q_scale[req_start:req_end]
+                        if padded_q_scale is not None
+                        else None
+                    )
+                    local_weights = weights[tok_start:tok_end]
+                    local_seq_lens = seq_lens[req_start:req_end]
+                    local_block_table = decode_metadata.block_table[req_start:req_end]
+                    local_topk_indices = topk_indices[tok_start:tok_end]
+                else:
+                    local_q_quant = padded_q_quant_cast
+                    local_q_scale = padded_q_scale
+                    local_weights = weights[:num_padded_tokens]
+                    local_seq_lens = seq_lens
+                    local_block_table = decode_metadata.block_table
+                    local_topk_indices = topk_indices
+
                 if current_platform.is_xpu():
-                    if padded_q_scale is not None:
+                    if local_q_scale is not None:
                         raise RuntimeError(
                             "XPU fp8_paged_mqa_logits does not support FP4 Q"
                         )
                     seq_lens_xpu = (
-                        seq_lens[:, -1].contiguous() if seq_lens.ndim == 2 else seq_lens
+                        local_seq_lens[:, -1].contiguous()
+                        if local_seq_lens.ndim == 2
+                        else local_seq_lens
                     )
                     logits = torch.ops.vllm.xpu_fp8_paged_mqa_logits(
-                        padded_q_quant_cast,
+                        local_q_quant,
                         kv_cache,
-                        weights[:num_padded_tokens],
+                        local_weights,
                         seq_lens_xpu,
-                        decode_metadata.block_table,
+                        local_block_table,
                         decode_metadata.schedule_metadata,
                         max_model_len,
                     )
                 else:
                     logits = fp8_fp4_paged_mqa_logits(
-                        (padded_q_quant_cast, padded_q_scale),
+                        (local_q_quant, local_q_scale),
                         kv_cache,
-                        weights[:num_padded_tokens],
-                        seq_lens,
-                        decode_metadata.block_table,
+                        local_weights,
+                        local_seq_lens,
+                        local_block_table,
                         decode_metadata.schedule_metadata,
                         max_model_len=max_model_len,
                         clean_logits=False,
@@ -838,8 +885,13 @@ def sparse_attn_indexer(
                     )
 
                     used_pdl_topk = False
+                    pdl_comm_ok = (
+                        (ukv_cfg.nvls_p2p_topk and has_p2p_allgather_channel(tp_group))
+                        if batch_split_active
+                        else (not nvls_sync_topk or ukv_cfg.nvls_p2p_topk)
+                    )
                     if (
-                        (not nvls_sync_topk or ukv_cfg.nvls_p2p_topk)
+                        pdl_comm_ok
                         and is_full_step_capturing()
                         and is_topk_dpm_pdl_enabled()
                     ):
@@ -853,8 +905,8 @@ def sparse_attn_indexer(
                         ):
                             det_ext.cooperative_topk_pdl(
                                 logits,
-                                seq_lens,
-                                topk_indices,
+                                local_seq_lens,
+                                local_topk_indices,
                                 topk_workspace,
                                 topk_tokens,
                             )
@@ -862,8 +914,8 @@ def sparse_attn_indexer(
                     if not used_pdl_topk:
                         torch.ops._C.cooperative_topk(
                             logits,
-                            seq_lens,
-                            topk_indices,
+                            local_seq_lens,
+                            local_topk_indices,
                             topk_workspace,
                             topk_tokens,
                             max_model_len
@@ -873,8 +925,8 @@ def sparse_attn_indexer(
                 elif topk_workspace is not None:
                     torch.ops._C.persistent_topk(
                         logits,
-                        seq_lens,
-                        topk_indices,
+                        local_seq_lens,
+                        local_topk_indices,
                         topk_workspace,
                         topk_tokens,
                         max_model_len
@@ -887,15 +939,44 @@ def sparse_attn_indexer(
                     ops.top_k_per_row_decode(
                         logits,
                         next_n,
-                        seq_lens,
-                        topk_indices,
+                        local_seq_lens,
+                        local_topk_indices,
                         num_rows,
                         logits.stride(0),
                         logits.stride(1),
                         topk_tokens,
                     )
 
-            if nvls_sync_topk:
+            if batch_split_active:
+                # Decode TP Batch-Split Indexer: symmetrically AllGather each
+                # rank's disjoint topk shard so all TP ranks obtain bitwise-
+                # identical topk_indices (preserving Route 2 NVLS multicast).
+                bcast_buf = (
+                    topk_indices
+                    if topk_indices.is_contiguous()
+                    else topk_indices_buffer[:num_padded_tokens]
+                )
+                from vllm.v1.unified_kv.full_step_graph import (
+                    is_full_step_capturing,
+                    is_topk_dpm_pdl_enabled,
+                )
+
+                use_pdl_ag = (
+                    ukv_cfg.nvls_p2p_topk
+                    and is_full_step_capturing()
+                    and is_topk_dpm_pdl_enabled()
+                )
+                allgather_topk_with_fallback(
+                    bcast_buf,
+                    batch_size=batch_size,
+                    next_n=next_n,
+                    req_start=req_start,
+                    req_end=req_end,
+                    tp_group=tp_group,
+                    use_p2p=ukv_cfg.nvls_p2p_topk,
+                    use_pdl=use_pdl_ag,
+                )
+            elif nvls_sync_topk:
                 # Route 2 NVLS: align topk_indices across Decode TP ranks so
                 # every rank publishes a bitwise-identical FetchRequest (no
                 # 1-ULP top-k tie divergence -> ~100% hardware multicast hit).
@@ -937,7 +1018,15 @@ def sparse_attn_indexer(
                 topk_indices,
                 topk_workspace,
             )
-            scalars = (max_model_len, topk_tokens, next_n, padded_q_scale is None)
+            scalars = (
+                max_model_len,
+                topk_tokens,
+                next_n,
+                padded_q_scale is None,
+                batch_split_active,
+                req_start,
+                req_end,
+            )
             if fuse_decode_step:
 
                 def decode_step() -> None:

@@ -2083,6 +2083,7 @@ class GPUModelRunner(
                 prompt_token_ids_offset=new_req_data.prompt_token_ids_offset,
                 lora_request=new_req_data.lora_request,
             )
+            req_state._block_ids_np = getattr(new_req_data, "_block_ids_np", None)
             self.requests[req_id] = req_state
             self.late_interaction_runner.register_request(req_id, pooling_params)
 
@@ -6991,7 +6992,7 @@ class GPUModelRunner(
             )
         if not rows:
             if entry is not None and entry.ready is not None:
-                ring.recycle(entry.ready)
+                ring.discard_ready(entry.ready)
             input_batch.prev_sampled_token_ids = None
             input_batch.prev_req_id_to_index = None
             input_batch.sampled_token_ids_cpu = None
@@ -6999,12 +7000,15 @@ class GPUModelRunner(
             return
         assert entry is not None
         if entry.ready is not None:
-            torch.cuda.current_stream().wait_event(entry.ready)
-            ring.recycle(entry.ready)
+            ring.wait_ready(entry.ready)
         input_batch.prev_sampled_token_ids = entry.token_ids
         input_batch.prev_req_id_to_index = rows
         input_batch.sampled_token_ids_cpu = entry.token_ids_cpu
         input_batch.async_copy_ready_event = entry.token_ids_cpu_ready
+
+    def flush_pp_token_ring(self) -> None:
+        if self._pp_token_ring is not None:
+            self._pp_token_ring.flush_all()
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         if not self.num_spec_tokens or not self._draft_token_req_ids:

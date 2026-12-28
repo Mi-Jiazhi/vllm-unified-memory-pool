@@ -1513,10 +1513,17 @@ class SparseMLAUnifiedKVDecoder:
                 )
                 # Route A: single-kernel cooperative detect + publish + O(1) map.
                 # Eligible when page_block == 16, bitmask_only (no grouping,
-                # no selected_counts/widening), 1 row per request with
-                # row == request ordinal, token-addressed staging, no page_out
-                # consumers, and cooperative launch occupancy allows num_requests.
+                # no selected_counts/widening), uniform rows_per_req in {1,2,3}
+                # with request r owning rows [r*k, (r+1)*k), token-addressed
+                # staging, no page_out consumers, and cooperative launch
+                # occupancy allows num_requests.
                 use_dpm = False
+                dpm_rows_per_req = (
+                    num_tokens // reservation.num_requests
+                    if reservation.num_requests > 0
+                    and num_tokens % reservation.num_requests == 0
+                    else 0
+                )
                 if (
                     DETECT_PUBLISH_MAP
                     and page_block == 16
@@ -1525,10 +1532,12 @@ class SparseMLAUnifiedKVDecoder:
                     and not reservation.counts
                     and reservation.grouping_pages_cap == 0
                     and reservation.full_pages_per_request <= 0
-                    and num_tokens == reservation.num_requests
+                    and dpm_rows_per_req in (1, 2, 3)
                     and getattr(reservation.session, "token_rows", False)
                     and hasattr(reservation.session._ext, "can_detect_publish_map")
-                    and provider._rows_are_ordinals(reservation.identity)
+                    and provider._rows_are_uniform_ordinals(
+                        reservation.identity, dpm_rows_per_req
+                    )
                 ):
                     raw_active_pages = (
                         reservation.active_words * 32
@@ -1547,12 +1556,23 @@ class SparseMLAUnifiedKVDecoder:
                         if token_buffer_args is not None
                         else 0
                     )
-                    if reservation.session._ext.can_detect_publish_map(
-                        reservation.num_requests,
-                        dpm_active_pages,
-                        token_buffer_args is not None,
-                        tb_slots,
-                    ):
+                    can_dpm = (
+                        reservation.session._ext.can_detect_publish_map(
+                            reservation.num_requests,
+                            dpm_active_pages,
+                            token_buffer_args is not None,
+                            tb_slots,
+                            dpm_rows_per_req,
+                        )
+                        if dpm_rows_per_req > 1
+                        else reservation.session._ext.can_detect_publish_map(
+                            reservation.num_requests,
+                            dpm_active_pages,
+                            token_buffer_args is not None,
+                            tb_slots,
+                        )
+                    )
+                    if can_dpm:
                         dpm_flags = 0
                         if (
                             _DPM_DEAD_STORE_PRUNE

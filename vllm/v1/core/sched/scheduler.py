@@ -417,6 +417,19 @@ class Scheduler(SchedulerInterface):
         self._producer_sjf_aging_tok_s = float(
             os.environ.get("UNIFIED_KV_PRODUCER_SJF_AGING_TOK_S", "4096.0")
         )
+        self._producer_sjf_running_aging_tok_s = float(
+            os.environ.get("UNIFIED_KV_PRODUCER_SJF_RUNNING_AGING_TOK_S", "0.0")
+        )
+        self._producer_sjf_starve_after_s = float(
+            os.environ.get("UNIFIED_KV_PRODUCER_SJF_STARVE_AFTER_S", "0.0")
+        )
+        self._producer_sjf_starve_aging_tok_s = float(
+            os.environ.get("UNIFIED_KV_PRODUCER_SJF_STARVE_AGING_TOK_S", "4096.0")
+        )
+        self._producer_sjf_max_kv_usage = float(
+            os.environ.get("UNIFIED_KV_PRODUCER_SJF_MAX_KV_USAGE", "0.0")
+        )
+        self._producer_sjf_stalled_prev_step = False
         self._post_dispatch_items = post_dispatch_items(unified_kv_config)
         kv_tc = self.vllm_config.kv_transfer_config
         is_consumer_only = bool(
@@ -733,10 +746,40 @@ class Scheduler(SchedulerInterface):
                 self._finish_preempted_unified_kv_request(request, request_error_ids)
                 return
 
+    def _peek_prefetched_ext_hit_tokens(self, req_id: str) -> int:
+        connector = self.connector
+        if connector is None:
+            return 0
+        connectors = getattr(connector, "_connectors", None) or (connector,)
+        best = 0
+        for sub in connectors:
+            sched = getattr(sub, "connector_scheduler", None)
+            client = getattr(sched, "client", None)
+            kept = getattr(client, "kept", None)
+            if not kept:
+                continue
+            entry = kept.get(req_id)
+            if entry is None:
+                continue
+            val = entry.result
+            if val is None and entry.future.done():
+                try:
+                    val = entry.future.result()
+                except Exception:
+                    val = 0
+            if val and val > best:
+                best = int(val)
+        return best
+
     def _producer_sjf_rem_and_eff(
-        self, request: Request, now_wall: float
-    ) -> tuple[int, float]:
+        self,
+        request: Request,
+        now_wall: float,
+        *,
+        is_running: bool = False,
+    ) -> tuple[int, float, int]:
         computed = request.num_computed_tokens
+        l1_computed = computed
         if (
             computed == 0
             and self.kv_cache_manager.enable_caching
@@ -744,18 +787,36 @@ class Scheduler(SchedulerInterface):
             and not request.skip_reading_prefix_cache
             and getattr(request, "block_hashes", None)
         ):
-            _, computed = self.kv_cache_manager.coordinator.find_longest_cache_hit(
+            _, l1_computed = self.kv_cache_manager.coordinator.find_longest_cache_hit(
                 request.block_hashes, max(0, request.num_tokens - 1)
             )
-        rem = max(0, max(request.num_prompt_tokens, request.num_tokens) - computed)
-        eff = float(rem) - self._producer_sjf_aging_tok_s * max(
-            0.0, now_wall - request.arrival_time
+            computed = l1_computed
+            ext_hit = self._peek_prefetched_ext_hit_tokens(request.request_id)
+            if ext_hit > computed:
+                computed = ext_hit
+        req_tot = max(request.num_prompt_tokens, request.num_tokens)
+        rem = max(0, req_tot - computed)
+        alloc_tokens = rem if (is_running or request.num_computed_tokens > 0) else max(
+            0, req_tot - l1_computed
         )
-        return rem, eff
+        aging = (
+            self._producer_sjf_running_aging_tok_s
+            if is_running
+            else self._producer_sjf_aging_tok_s
+        )
+        age = max(0.0, now_wall - request.arrival_time)
+        starve_bonus = (
+            self._producer_sjf_starve_aging_tok_s
+            * max(0.0, age - self._producer_sjf_starve_after_s)
+            if self._producer_sjf_starve_after_s > 0.0
+            else 0.0
+        )
+        eff = float(rem) - aging * age - starve_bonus
+        return rem, eff, alloc_tokens
 
     def _prepare_producer_sjf(
         self, token_budget: int, defer_prefills: bool
-    ) -> tuple[int, float, dict[str, tuple[int, float]]]:
+    ) -> tuple[int, float, dict[str, tuple[int, float, int]]]:
         now_wall = time.time()
         blocked: list[Request] = []
         ready: list[Request] = []
@@ -767,10 +828,15 @@ class Scheduler(SchedulerInterface):
             else:
                 ready.append(req)
 
-        key_cache: dict[str, tuple[int, float]] = {
-            req.request_id: self._producer_sjf_rem_and_eff(req, now_wall)
-            for req in itertools.chain(self.running, ready)
-        }
+        key_cache: dict[str, tuple[int, float, int]] = {}
+        for req in self.running:
+            key_cache[req.request_id] = self._producer_sjf_rem_and_eff(
+                req, now_wall, is_running=True
+            )
+        for req in ready:
+            key_cache[req.request_id] = self._producer_sjf_rem_and_eff(
+                req, now_wall, is_running=False
+            )
         if len(ready) > 1:
             ready.sort(key=lambda r: (key_cache[r.request_id][1], r.arrival_time))
         while self.skipped_waiting:
@@ -788,6 +854,14 @@ class Scheduler(SchedulerInterface):
             self.running.sort(
                 key=lambda r: (key_cache[r.request_id][1], r.arrival_time)
             )
+        if self._producer_sjf_stalled_prev_step:
+            self._producer_sjf_stalled_prev_step = False
+            return 0, 0.0, key_cache
+        if (
+            self._producer_sjf_max_kv_usage > 0.0
+            and self.kv_cache_manager.usage >= self._producer_sjf_max_kv_usage
+        ):
+            return 0, 0.0, key_cache
         if (
             not self.running
             or not ready
@@ -801,20 +875,29 @@ class Scheduler(SchedulerInterface):
         free_slots = self.max_num_running_reqs - len(self.running)
         promoted_need = 0
         unpromoted_need = 0
+        alloc_need = 0
         max_wait_eff = -math.inf
         admitted = 0
         for req in ready:
             if admitted >= free_slots:
                 break
-            rem, eff = key_cache[req.request_id]
+            rem, eff, req_alloc = key_cache[req.request_id]
             if eff >= max_run_eff or rem <= 0:
                 continue
             admitted += 1
             max_wait_eff = max(max_wait_eff, eff)
-            if req.num_computed_tokens > 0:
+            req_tot = max(req.num_prompt_tokens, req.num_tokens)
+            # Only bypass min_run_keep when the request is already promoted
+            # (remote KV load finished) or can finish from GPU L1 prefix cache
+            # in a single chunk without a multi-block async L3 allocation.
+            if req.num_computed_tokens > 0 or (
+                req_alloc <= token_budget and req_alloc < req_tot
+            ):
                 promoted_need += rem
+                alloc_need += req_alloc
             else:
                 unpromoted_need += rem
+                alloc_need += req_alloc
             if promoted_need >= token_budget:
                 break
 
@@ -823,7 +906,9 @@ class Scheduler(SchedulerInterface):
         reserve = min(token_budget, promoted_need + capped_unprom)
         if reserve <= 0:
             return 0, 0.0, key_cache
-        needed_blocks = (reserve + self.block_size - 1) // self.block_size + 256
+        needed_blocks = (
+            max(reserve, alloc_need) + self.block_size - 1
+        ) // self.block_size + 256
         if self._num_free_blocks_all_pools() < needed_blocks:
             return 0, 0.0, key_cache
         return reserve, max_wait_eff, key_cache
@@ -922,7 +1007,7 @@ class Scheduler(SchedulerInterface):
         num_preempt_finished = 0
         sjf_reserve = 0
         sjf_max_wait_eff = 0.0
-        sjf_keys: dict[str, tuple[int, float]] = {}
+        sjf_keys: dict[str, tuple[int, float, int]] = {}
         if self._producer_sjf and self._pause_state == PauseState.UNPAUSED:
             sjf_reserve, sjf_max_wait_eff, sjf_keys = self._prepare_producer_sjf(
                 token_budget, defer_prefills
@@ -971,7 +1056,7 @@ class Scheduler(SchedulerInterface):
             avail_budget = token_budget
             if (
                 sjf_reserve > 0
-                and sjf_keys.get(request.request_id, (0, -math.inf))[1]
+                and sjf_keys.get(request.request_id, (0, -math.inf, 0))[1]
                 > sjf_max_wait_eff
             ):
                 avail_budget = max(0, token_budget - sjf_reserve)
@@ -1955,6 +2040,9 @@ class Scheduler(SchedulerInterface):
         if self.defer_block_free and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
 
+        if sjf_reserve > 0 and total_num_scheduled_tokens == 0 and self.running:
+            self._producer_sjf_stalled_prev_step = True
+
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         return scheduler_output
@@ -1967,6 +2055,19 @@ class Scheduler(SchedulerInterface):
         if getattr(self, "_can_trim_decode_prompt_ids", False):
             prompt_ids = request.prompt_token_ids
             sp = request.sampling_params
+            sp_extra = getattr(sp, "extra_args", None) if sp is not None else None
+            has_non_kv_extra = bool(
+                sp_extra and any(k != "kv_transfer_params" for k in sp_extra)
+            )
+            worker_sp = sp
+            if sp is not None and sp_extra and "kv_transfer_params" in sp_extra:
+                import copy
+
+                worker_sp = copy.copy(sp)
+                remaining = {
+                    k: v for k, v in sp_extra.items() if k != "kv_transfer_params"
+                }
+                worker_sp.extra_args = remaining or None
             if (
                 prompt_ids is not None
                 and len(prompt_ids) > 1
@@ -1983,7 +2084,7 @@ class Scheduler(SchedulerInterface):
                         and sp.frequency_penalty == 0.0
                         and sp.presence_penalty == 0.0
                         and getattr(sp, "thinking_token_budget", None) is None
-                        and not getattr(sp, "extra_args", None)
+                        and not has_non_kv_extra
                         and not getattr(sp, "logits_processors", None)
                     )
                 )
@@ -1995,7 +2096,12 @@ class Scheduler(SchedulerInterface):
                         block_ids,
                         prompt_token_ids=prompt_ids[offset:],
                         prompt_token_ids_offset=offset,
+                        sampling_params=worker_sp,
                     )
+            if worker_sp is not sp:
+                return NewRequestData.from_request(
+                    request, block_ids, sampling_params=worker_sp
+                )
         return NewRequestData.from_request(request, block_ids)
 
     def _record_unified_kv_admission_runtime(self, name: str, count: int = 1) -> None:
@@ -5021,13 +5127,15 @@ class Scheduler(SchedulerInterface):
             )
             if self._c4a_permute_enabled:
                 managers = self.kv_cache_manager.coordinator.single_type_managers
+                pending = self.kv_cache_manager.block_pool.pending_free_refs
                 C4A_PERMUTATION_STATS.released_blocks += len(
                     {
                         block.block_id
                         for group_id, blocks in released_pages.items()
                         if managers[group_id].bundle_allocator is not None
                         for block in blocks
-                        if block.ref_cnt == 0
+                        if not block.is_null
+                        and block.ref_cnt - pending.get(id(block), 0) == 0
                     }
                 )
             released_recycled = (
