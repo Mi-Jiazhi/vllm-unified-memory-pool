@@ -846,6 +846,21 @@ def _run_init_nvls(
         "mc_alloc_bytes": mc_alloc_bytes,
         "gather_grace_us": int(payload.get("gather_grace_us", 200)),
     }
+    wb_owner_consumer = int(
+        payload.get("wb_owner_consumer", prefill_device % max(1, len(consumers)))
+    )
+    wb_kwargs: dict[str, Any] = {}
+    if hasattr(ext, "prefill_nvls_wb_push_ring_ptr"):
+        wb_kwargs["wb_owner_consumer"] = wb_owner_consumer
+        if bool(payload.get("enable_wb_push_ring", False)):
+            wb_kwargs["enable_wb_push_ring"] = True
+        if payload.get("swapped_block_ring") is not None:
+            wb_kwargs["swapped_block_ring_ptr"] = resolve(
+                payload["swapped_block_ring"]
+            )
+            wb_kwargs["swapped_block_ring_capacity"] = int(
+                payload.get("swapped_block_ring_capacity", 0)
+            )
     ext.prefill_start_nvls_worker(
         prefill_device=prefill_device,
         decode_devices=decode_devices,
@@ -867,6 +882,7 @@ def _run_init_nvls(
         row_metadata_max_bytes=int(payload.get("row_metadata_max_bytes", 0)),
         gather_grace_us=int(payload.get("gather_grace_us", 200)),
         **row_engine,
+        **wb_kwargs,
     )
     if hasattr(ext, "prefill_nvls_push_ring_ptr"):
         push_ring_ptr = int(ext.prefill_nvls_push_ring_ptr())
@@ -878,6 +894,18 @@ def _run_init_nvls(
                 "handle_b64": base64.b64encode(bytes(pr_handle)).decode("ascii"),
                 "offset": int(pr_offset),
                 "bytes": int(pr_bytes),
+            }
+    if hasattr(ext, "prefill_nvls_wb_push_ring_ptr"):
+        wb_ring_ptr = int(ext.prefill_nvls_wb_push_ring_ptr())
+        if wb_ring_ptr != 0:
+            import base64
+
+            wb_handle, wb_offset, wb_bytes = ext.export_region(wb_ring_ptr)
+            capabilities["wb_push_ring"] = {
+                "handle_b64": base64.b64encode(bytes(wb_handle)).decode("ascii"),
+                "offset": int(wb_offset),
+                "bytes": int(wb_bytes),
+                "owner_tp": int(wb_owner_consumer),
             }
     _maybe_start_nvls_stats_logger(ext, prefill_device)
     conn.send(

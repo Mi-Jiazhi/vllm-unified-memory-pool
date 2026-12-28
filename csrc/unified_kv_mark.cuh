@@ -54,6 +54,9 @@ struct alignas(128) FetchControl {
   // Step 2 NVLS push-ring sequence cursors (fit in existing 112 B padding).
   uint32_t push_seq;
   uint32_t push_consumed_seq;
+  // Phase 1 NVLS hot-page writeback push-ring cursors.
+  uint32_t wb_push_seq;
+  uint32_t wb_consumed_seq;
 };
 static_assert(sizeof(FetchControl) == 128);
 

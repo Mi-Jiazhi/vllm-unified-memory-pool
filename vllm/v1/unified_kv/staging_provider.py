@@ -90,6 +90,18 @@ def drain_archive_remaps(*, wait: bool = False) -> None:
     for provider, coordinator in drainers.values():
         if coordinator.has_pending:
             provider.drain_pending_remaps(wait=wait)
+    if wait:
+        seen_sessions: set[int] = set()
+        for provider in tuple(_ARCHIVE_STAGING_PROVIDERS):
+            session = provider.peer_fetch_session
+            if (
+                session is not None
+                and id(session) not in seen_sessions
+                and getattr(session, "nvls_hot_wb_ready", False)
+                and hasattr(session, "drain_writebacks")
+            ):
+                seen_sessions.add(id(session))
+                session.drain_writebacks()
 
 
 # Debug-only fetch telemetry: when UNIFIED_KV_FETCH_TRACE names a file, each

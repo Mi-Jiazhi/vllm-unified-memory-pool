@@ -84,6 +84,7 @@ class FullStepCaptureContext:
     dpm_active_pages: int
     layers: list[FullStepLayerRecord] = field(default_factory=list)
     deferred_kv_updates: dict[str, Callable[[], None]] = field(default_factory=dict)
+    pending_hot_wb: dict[str, Any] | None = None
     invalid_reason: str | None = None
 
     def mark_invalid(self, reason: str) -> None:
@@ -100,6 +101,28 @@ class FullStepCaptureContext:
         while self.deferred_kv_updates:
             _, fn = self.deferred_kv_updates.popitem()
             fn()
+
+    def set_pending_hot_wb(self, payload: dict[str, Any]) -> None:
+        self.pending_hot_wb = payload
+
+    def take_pending_hot_wb(self) -> dict[str, Any] | None:
+        payload = self.pending_hot_wb
+        self.pending_hot_wb = None
+        return payload
+
+    def flush_pending_hot_wb(self) -> None:
+        payload = self.take_pending_hot_wb()
+        if payload is not None:
+            ws = payload["ws"]
+            ws.launch_swap_and_push(
+                layer_index=payload["layer_index"],
+                kv_cache=payload["kv_cache"],
+                block_table=payload["block_table"],
+                session=payload["session"],
+                num_requests=payload["num_requests"],
+                hot_max_swaps=payload["hot_max_swaps"],
+                wb_ctas_override=payload["wb_ctas_override"],
+            )
 
 
 _tls = threading.local()
@@ -244,7 +267,14 @@ class FullStepGraphEntry:
             return False, "prepare_shape_mismatch"
 
         flush_patches()
-        if get_unified_kv_config().conserve_pool:
+        config = get_unified_kv_config()
+        hot_wb_active = bool(
+            config.nvls_hot_wb
+            and config.conserve_pool
+            and config.hot_max_swaps > 0
+            and getattr(self.primary_session, "nvls_hot_wb_ready", False)
+        )
+        if config.conserve_pool and not hot_wb_active:
             for rec in self.layers:
                 rec.provider.drain_pending_remaps(wait=True, layer_name=rec.layer_name)
 
@@ -275,7 +305,11 @@ class FullStepGraphEntry:
         if staging_units != 1:
             return False, "prepare_staging_units"
         step_row_bound = _step_row_bound(
-            arena, ukv0, self.topk_width, meta0.block_size, 0
+            arena,
+            ukv0,
+            self.topk_width,
+            meta0.block_size,
+            config.hot_max_swaps if hot_wb_active else 0,
         )
         preamble = provider._peer_fetch_preamble(
             identity=identity,
@@ -295,6 +329,21 @@ class FullStepGraphEntry:
         provider._peer_fetch_stage_prefill_ids(
             self.device, prefill_request_ids, identity
         )
+        if hot_wb_active:
+            ws = self.primary_session.get_hot_wb_workspace(
+                max_pages=int(meta0.block_table.shape[1]),
+            )
+            prompt_pages_list = [
+                int(p)
+                for p in (getattr(ukv0, "prompt_logical_pages", None) or ())
+            ] or None
+            ws.prepare_step(
+                prefill_request_ids=[int(x) for x in prefill_request_ids.tolist()],
+                request_generations=getattr(ukv0, "request_generations", None),
+                prompt_logical_pages=prompt_pages_list,
+                fallback_pages=int(meta0.block_table.shape[1]),
+                advance_step=True,
+            )
         if self.num_producers > 0:
             slot_lookup = provider._peer_fetch_producer_slots
             raw_slots = (
@@ -550,6 +599,10 @@ class FullStepUKVGraphManager:
                 and config.worker_placement_fast_path
                 and config.conserve_pool
                 and not getattr(session, "is_multi_producer", False)
+                and not (
+                    config.nvls_hot_wb
+                    and getattr(session, "nvls_hot_wb_ready", False)
+                )
             ):
                 return None, "single_prod_conserve", None
             shape = (int(ukv.num_decodes), int(ukv.num_decode_tokens))
@@ -807,8 +860,21 @@ class FullStepUKVGraphManager:
         )
         if staging_units != 1:
             return None
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        config = get_unified_kv_config()
+        hot_wb_active = bool(
+            config.nvls_hot_wb
+            and config.conserve_pool
+            and config.hot_max_swaps > 0
+            and getattr(first_session, "nvls_hot_wb_ready", False)
+        )
         step_row_bound = _step_row_bound(
-            arena, ukv0, topk_width, first_meta.block_size, 0
+            arena,
+            ukv0,
+            topk_width,
+            first_meta.block_size,
+            config.hot_max_swaps if hot_wb_active else 0,
         )
         preamble = first_provider._peer_fetch_preamble(
             identity=identity,
@@ -824,6 +890,21 @@ class FullStepUKVGraphManager:
         first_provider._peer_fetch_stage_prefill_ids(
             device, prefill_request_ids, identity
         )
+        if hot_wb_active:
+            ws = first_session.get_hot_wb_workspace(
+                max_pages=int(first_meta.block_table.shape[1]),
+            )
+            prompt_pages_list = [
+                int(p)
+                for p in (getattr(ukv0, "prompt_logical_pages", None) or ())
+            ] or None
+            ws.prepare_step(
+                prefill_request_ids=[int(x) for x in prefill_request_ids.tolist()],
+                request_generations=getattr(ukv0, "request_generations", None),
+                prompt_logical_pages=prompt_pages_list,
+                fallback_pages=int(first_meta.block_table.shape[1]),
+                advance_step=True,
+            )
         if getattr(first_session, "is_multi_producer", False):
             slot_lookup = first_provider._peer_fetch_producer_slots
             raw_slots = (
@@ -866,6 +947,7 @@ class FullStepUKVGraphManager:
                 try:
                     output = runnable(*args, **kwargs)
                     ctx.flush_remaining_kv_updates()
+                    ctx.flush_pending_hot_wb()
                     if token_buffer is not None:
                         token_buffer.flush_deferred_fork_fill()
                         token_buffer.join_fill()

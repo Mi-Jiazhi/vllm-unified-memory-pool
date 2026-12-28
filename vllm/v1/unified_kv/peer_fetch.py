@@ -503,6 +503,230 @@ def decode_swapped_ring_entry(entry: int) -> tuple[int, int]:
 _WRITEBACK_HEADER_BYTES = 48
 
 
+class NvlsHotWbWorkspace:
+    """Graph-static GPU workspace for zero-wave-quantization NVLS hot-page WB.
+
+    Holds per-layer/per-request lazy-decay heat tables, double-buffered swap
+    record rings, per-step metadata staging buffers, and the dedicated side
+    stream + CUDA events anchored inside ``[wait_completion_L]``.
+    """
+
+    def __init__(
+        self,
+        *,
+        ext: Any,
+        device: torch.device,
+        num_layers: int,
+        max_req_slots: int,
+        max_pages: int,
+        max_batch_reqs: int = 256,
+        max_swaps_per_req: int = 8,
+    ) -> None:
+        self._ext = ext
+        self.device = device
+        self.num_layers = int(num_layers)
+        self.max_req_slots = int(max_req_slots)
+        self.max_pages = int(max_pages)
+        self.max_batch_reqs = int(max_batch_reqs)
+        self.max_swaps_per_req = int(max_swaps_per_req)
+        rec_bytes = int(ext.hot_swap_record_bytes())
+
+        self.page_heat_fp16 = torch.zeros(
+            (self.num_layers, self.max_req_slots, self.max_pages),
+            dtype=torch.uint16,
+            device=device,
+        )
+        self.page_last_step = torch.zeros(
+            (self.num_layers, self.max_req_slots, self.max_pages),
+            dtype=torch.int32,
+            device=device,
+        )
+        cap_swaps = self.max_batch_reqs * self.max_swaps_per_req
+        self.swap_buf = (
+            torch.zeros((cap_swaps * rec_bytes,), dtype=torch.uint8, device=device),
+            torch.zeros((cap_swaps * rec_bytes,), dtype=torch.uint8, device=device),
+        )
+        self.swap_count = (
+            torch.zeros((1,), dtype=torch.int32, device=device),
+            torch.zeros((1,), dtype=torch.int32, device=device),
+        )
+        self.layer_fetch_seqs = (
+            torch.zeros((4,), dtype=torch.int32, device=device),
+            torch.zeros((4,), dtype=torch.int32, device=device),
+        )
+        self.wb_scratch = torch.zeros((4,), dtype=torch.int32, device=device)
+        self.step_dev = torch.zeros((1,), dtype=torch.int32, device=device)
+        self.req_slot_ids_dev = torch.zeros(
+            (self.max_batch_reqs,), dtype=torch.int32, device=device
+        )
+        self.req_gens_dev = torch.zeros(
+            (self.max_batch_reqs,), dtype=torch.int32, device=device
+        )
+        self.req_num_pages_dev = torch.zeros(
+            (self.max_batch_reqs,), dtype=torch.int32, device=device
+        )
+        self.wb_stream = torch.cuda.Stream(device=device)
+        self._ev_dpm: dict[int, torch.cuda.Event] = {}
+        self._ev_wb: dict[int, torch.cuda.Event] = {}
+
+        self._id_to_slot: dict[int, int] = {}
+        self._slot_order: list[int] = []
+        self._free_slots: list[int] = list(range(self.max_req_slots - 1, -1, -1))
+        self._host_step: int = 0
+        self._last_prepared_key: tuple | None = None
+
+    def events_for_layer(
+        self, layer_index: int
+    ) -> tuple[torch.cuda.Event, torch.cuda.Event]:
+        ev_dpm = self._ev_dpm.get(layer_index)
+        if ev_dpm is None:
+            ev_dpm = torch.cuda.Event()
+            ev_wb = torch.cuda.Event()
+            self._ev_dpm[layer_index] = ev_dpm
+            self._ev_wb[layer_index] = ev_wb
+        else:
+            ev_wb = self._ev_wb[layer_index]
+        return ev_dpm, ev_wb
+
+    def _assign_slot(self, prefill_request_id: int) -> int:
+        slot = self._id_to_slot.get(prefill_request_id)
+        if slot is not None:
+            return slot
+        if self._free_slots:
+            slot = self._free_slots.pop()
+        else:
+            evicted_id = self._slot_order.pop(0)
+            slot = self._id_to_slot.pop(evicted_id)
+        self._id_to_slot[prefill_request_id] = slot
+        self._slot_order.append(prefill_request_id)
+        self.page_heat_fp16[:, slot, :].zero_()
+        self.page_last_step[:, slot, :].zero_()
+        return slot
+
+    def release_request(self, prefill_request_id: int) -> None:
+        slot = self._id_to_slot.pop(prefill_request_id, None)
+        if slot is not None:
+            if prefill_request_id in self._slot_order:
+                self._slot_order.remove(prefill_request_id)
+            self._free_slots.append(slot)
+
+    def prepare_step(
+        self,
+        *,
+        prefill_request_ids: Sequence[int],
+        request_generations: Sequence[int] | None = None,
+        prompt_logical_pages: Sequence[int] | None = None,
+        fallback_pages: int | None = None,
+        advance_step: bool = True,
+    ) -> int:
+        """Stage step-invariant request heat slots/gens/page caps before graph replay."""
+        n = len(prefill_request_ids)
+        if n > self.max_batch_reqs:
+            raise ValueError(
+                f"batch requests {n} exceeds hot-WB capacity {self.max_batch_reqs}"
+            )
+        slots = [self._assign_slot(int(rid)) for rid in prefill_request_ids]
+        gens = (
+            [int(g) for g in request_generations[:n]]
+            if request_generations is not None and len(request_generations) >= n
+            else [0] * n
+        )
+        default_pages = int(fallback_pages or self.max_pages)
+        num_pages = (
+            [min(int(p), self.max_pages) for p in prompt_logical_pages[:n]]
+            if prompt_logical_pages is not None and len(prompt_logical_pages) >= n
+            else [min(default_pages, self.max_pages)] * n
+        )
+        key = (tuple(slots), tuple(gens), tuple(num_pages))
+        if key != self._last_prepared_key:
+            self.req_slot_ids_dev[:n].copy_(
+                torch.tensor(slots, dtype=torch.int32), non_blocking=True
+            )
+            self.req_gens_dev[:n].copy_(
+                torch.tensor(gens, dtype=torch.int32), non_blocking=True
+            )
+            self.req_num_pages_dev[:n].copy_(
+                torch.tensor(num_pages, dtype=torch.int32), non_blocking=True
+            )
+            self._last_prepared_key = key
+        if advance_step:
+            self._host_step += 1
+            self.step_dev.fill_(self._host_step)
+        return self._host_step
+
+    def dpm_hot_wb_kwargs(
+        self,
+        *,
+        layer_index: int,
+        num_requests: int,
+        hot_max_swaps: int,
+        hot_threshold: float,
+        hot_decay: float,
+        protected_sink_pages: int = 2,
+    ) -> dict[str, Any]:
+        parity = int(layer_index) & 1
+        return {
+            "hot_max_swaps": int(hot_max_swaps),
+            "hot_protected_sink_pages": int(protected_sink_pages),
+            "hot_rel_threshold": float(hot_threshold),
+            "hot_decay": float(hot_decay),
+            "hot_step": 0,
+            "hot_step_ptr": int(self.step_dev.data_ptr()),
+            "hot_page_heat_fp16": self.page_heat_fp16,
+            "hot_page_last_step": self.page_last_step,
+            "hot_req_slot_ids": self.req_slot_ids_dev[:num_requests],
+            "hot_req_gens": self.req_gens_dev[:num_requests],
+            "hot_req_num_pages": self.req_num_pages_dev[:num_requests],
+            "hot_swap_buf": self.swap_buf[parity],
+            "hot_swap_count": self.swap_count[parity],
+            "hot_layer_fetch_seqs": self.layer_fetch_seqs[parity],
+        }
+
+    def launch_swap_and_push(
+        self,
+        *,
+        layer_index: int,
+        kv_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        session: PeerFetchSession,
+        num_requests: int,
+        hot_max_swaps: int,
+        wb_ctas_override: int = 0,
+    ) -> None:
+        parity = int(layer_index) & 1
+        sessions = (
+            session.multi_sessions if session.is_multi_producer else (session,)
+        )
+        staging_ptrs = [int(s._staging.data_ptr()) for s in sessions]
+        wb_ring_ptrs = [int(s.wb_push_ring_ptr) for s in sessions]
+        control_ptrs = [int(s.control_ptr) for s in sessions]
+        n_prod = max(1, len(sessions))
+        if wb_ctas_override > 0:
+            wb_ctas = min(16, max(1, int(wb_ctas_override)))
+        else:
+            wb_ctas = min(
+                16, max(4, (int(num_requests) * max(1, int(hot_max_swaps))) // n_prod)
+            )
+        page_bytes = int(session.geometry.payload_bytes)
+        row_bytes = int(page_bytes // max(1, int(session.geometry.storage_block_size)))
+        self._ext.hot_swap_and_push_wb(
+            self.swap_buf[parity],
+            self.swap_count[parity],
+            kv_cache,
+            block_table,
+            int(layer_index),
+            staging_ptrs,
+            wb_ring_ptrs,
+            control_ptrs,
+            self.wb_scratch,
+            prev_layer_fetch_seqs=self.layer_fetch_seqs[parity],
+            page_bytes=page_bytes,
+            row_bytes=row_bytes,
+            wb_ctas=wb_ctas,
+            slot_wait_iters=_SLOT_WAIT_ITERS,
+        )
+
+
 class PeerFetchSession:
     """One consumer worker's peer-fetch session against one producer rank.
 
@@ -632,6 +856,11 @@ class PeerFetchSession:
         self._nvls_mc_obj_id: int | None = None
         self._push_ring_ptr: int = 0
         self._push_ring_base: int = 0
+        self._wb_push_ring_ptr: int = 0
+        self._wb_push_ring_base: int = 0
+        self._wb_owner_tp: int = -1
+        self._wb_push_ring_advertised: bool = False
+        self._hot_wb_ws: NvlsHotWbWorkspace | None = None
         if self._nvls_enabled:
             vmm_bytes = int(
                 getattr(staging_buffer, "ukv_vmm_alloc_bytes", 0)
@@ -795,6 +1024,65 @@ class PeerFetchSession:
     @property
     def push_ring_ptr(self) -> int:
         return self._push_ring_ptr
+
+    @property
+    def wb_push_ring_ptr(self) -> int:
+        return self._wb_push_ring_ptr
+
+    @property
+    def wb_owner_tp(self) -> int:
+        return self._wb_owner_tp
+
+    @property
+    def nvls_hot_wb_ready(self) -> bool:
+        if not (self._ready and self._conserve_pool and self._wb_push_ring_advertised):
+            return False
+        if not hasattr(self._ext, "hot_swap_and_push_wb"):
+            return False
+        if self._multi_sessions:
+            return all(
+                bool(getattr(s, "_wb_push_ring_advertised", False))
+                for s in self._multi_sessions
+            )
+        return True
+
+    def get_hot_wb_workspace(
+        self,
+        *,
+        max_pages: int,
+        max_req_slots: int = 64,
+        max_batch_reqs: int = 256,
+        max_swaps_per_req: int = 8,
+    ) -> NvlsHotWbWorkspace:
+        ws = self._hot_wb_ws
+        num_layers = max(1, len(self._layer_index_by_name))
+        if (
+            ws is None
+            or ws.max_pages < max_pages
+            or ws.num_layers < num_layers
+        ):
+            ws = NvlsHotWbWorkspace(
+                ext=self._ext,
+                device=self._staging.device,
+                num_layers=num_layers,
+                max_req_slots=max_req_slots,
+                max_pages=max(max_pages, 4096),
+                max_batch_reqs=max_batch_reqs,
+                max_swaps_per_req=max_swaps_per_req,
+            )
+            self._hot_wb_ws = ws
+        return ws
+
+    def drain_writebacks(self, timeout_iters: int = _SLOT_WAIT_ITERS) -> None:
+        """Wait until all in-flight NVLS push writebacks owned by this TP rank drain."""
+        if not hasattr(self._ext, "wait_wb_drained"):
+            return
+        sessions = self._multi_sessions if self._multi_sessions else (self,)
+        for s in sessions:
+            if s._wb_push_ring_ptr != 0 and s._control_ptr != 0 and not s._closed:
+                self._ext.wait_wb_drained(s._control_ptr, int(timeout_iters))
+        if any(s._wb_push_ring_ptr != 0 for s in sessions):
+            torch.cuda.current_stream(self._device).synchronize()
 
     @property
     def staging_device(self) -> torch.device:
@@ -1049,6 +1337,23 @@ class PeerFetchSession:
                 pr_base = int(self._ext.open_region(pr_handle, 0, self._device))
                 self._push_ring_base = pr_base
                 self._push_ring_ptr = pr_base + pr_offset
+            wb_ring_info = capabilities.get("wb_push_ring")
+            if (
+                wb_ring_info
+                and isinstance(wb_ring_info, Mapping)
+                and "handle_b64" in wb_ring_info
+            ):
+                owner_tp = int(wb_ring_info.get("owner_tp", 0))
+                self._wb_owner_tp = owner_tp
+                self._wb_push_ring_advertised = True
+                if self._nvls_tp_rank == owner_tp and self._wb_push_ring_ptr == 0:
+                    import base64
+
+                    wb_handle = base64.b64decode(str(wb_ring_info["handle_b64"]))
+                    wb_offset = int(wb_ring_info.get("offset", 0))
+                    wb_base = int(self._ext.open_region(wb_handle, 0, self._device))
+                    self._wb_push_ring_base = wb_base
+                    self._wb_push_ring_ptr = wb_base + wb_offset
             self._layer_index_by_name = {
                 str(name): int(index) for name, index in layer_index_by_name.items()
             }
@@ -1395,6 +1700,7 @@ class PeerFetchSession:
             dpm_flags = int(dpm.get("flags", 0))
             if self.nvls_follower_only:
                 dpm_flags |= 1 << 3  # kDpmFlagFollowerOnly
+            hot_wb_kwargs: dict[str, Any] = dict(dpm.get("hot_wb_kwargs") or {})
             self._ext.detect_publish_map(
                 topk_indices,
                 dpm["block_table"],
@@ -1431,6 +1737,7 @@ class PeerFetchSession:
                 push_ring_ptr=int(self._push_ring_ptr),
                 **tb_kwargs,
                 **dpm_multi_kwargs,
+                **hot_wb_kwargs,
             )
             reservation.published = True
             if not self._in_stream_completion:
@@ -2453,6 +2760,14 @@ class PeerFetchSession:
                     logger.exception("Unified KV push_ring IPC close failed")
                 self._push_ring_base = 0
                 self._push_ring_ptr = 0
+            if self._wb_push_ring_base:
+                try:
+                    self._ext.close_region(self._wb_push_ring_base)
+                except Exception:
+                    logger.exception("Unified KV wb_push_ring IPC close failed")
+                self._wb_push_ring_base = 0
+                self._wb_push_ring_ptr = 0
+                self._wb_push_ring_advertised = False
             for pointer in (self._control_ptr, self._request_ptr):
                 if pointer:
                     self._ext.free_device(pointer)
@@ -2951,6 +3266,8 @@ class PeerFetchProducerHost:
             "row_metadata_max_bytes": int(row_metadata_max_bytes),
             "persistent_ctas": int(persistent_ctas),
             "gather_grace_us": int(gather_grace_us),
+            "enable_wb_push_ring": bool(get_unified_kv_config().nvls_hot_wb),
+            "wb_owner_consumer": int(self._prefill_device % max(1, tp_size)),
         }
         use_shared_mux = hasattr(self._ext, "prefill_set_worker_slot")
         if use_shared_mux:

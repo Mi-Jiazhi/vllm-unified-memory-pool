@@ -523,6 +523,12 @@ class UnifiedKVConfig:
     # Prefill; Prefill skips gather+cmp and broadcasts KV + completion_seq to
     # all K ranks immediately.
     nvls_leader_only: bool = False
+    # Zero-wave-quantization GPU-resident Hot-Page Writeback for NVLS:
+    # shares the same 4 P-side CTAs via preemptible micro-windows and anchors
+    # 4-way sharded D_c->P_c push+promote strictly inside [wait_completion_L].
+    nvls_hot_wb: bool = False
+    # Override CTA count for ukv_hot_swap_and_push_wb_kernel (0 = auto 4..16).
+    nvls_hot_wb_ctas: int = 0
     # Decode TP Batch-Split Indexer: partition decode requests across TP ranks
     # for paged_mqa_logits + topk, then symmetrically AllGather topk_indices
     # (via NVLS multimem.st P2P kernel when available, else NCCL fallback).
@@ -754,6 +760,11 @@ class UnifiedKVConfig:
                     "UNIFIED_KV_NVLS_CTAS must be in [1, 32], got "
                     f"{self.nvls_persistent_ctas}."
                 )
+        if self.nvls_hot_wb_ctas < 0 or self.nvls_hot_wb_ctas > 16:
+            raise ValueError(
+                "UNIFIED_KV_NVLS_HOT_WB_CTAS must be in [0, 16], got "
+                f"{self.nvls_hot_wb_ctas}."
+            )
         for name in (
             "row_metadata_max_bytes",
             "writeback_descriptor_slots",
@@ -1711,6 +1722,10 @@ def _parse_unified_kv_config(
             env, "UNIFIED_KV_NVLS_SKIP_SLAVE_INDEXER", default=True
         ),
         nvls_leader_only=_parse_bool(env, "UNIFIED_KV_NVLS_LEADER_ONLY", default=False),
+        nvls_hot_wb=_parse_bool(env, "UNIFIED_KV_NVLS_HOT_WB", default=False),
+        nvls_hot_wb_ctas=_parse_nonnegative_int(
+            env, "UNIFIED_KV_NVLS_HOT_WB_CTAS", 0
+        ),
         indexer_batch_split=(
             _parse_bool(env, "UNIFIED_KV_INDEXER_BATCH_SPLIT", default=False)
             if _get(env, "UNIFIED_KV_INDEXER_BATCH_SPLIT", "") != ""

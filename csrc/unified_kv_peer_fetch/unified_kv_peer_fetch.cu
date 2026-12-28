@@ -20,6 +20,7 @@
 
 #include <cooperative_groups.h>
 #include <cuda.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <torch/extension.h>
 
@@ -471,6 +472,40 @@ __device__ __host__ __forceinline__ void ukv_unpack_push_page(
   *row_mask = static_cast<uint64_t>(packed & 0xFFFFu);
 }
 
+// Phase 1: P-local push-based writeback ring for shared 4-CTA NVLS worker.
+// Allocated in Prefill HBM (~5.2 MiB) and IPC-exported only to the single
+// owning Decode TP rank (owner_tp = producer_idx % tp_size).
+constexpr int UKV_WB_PUSH_RING_SLOTS = 4;
+constexpr uint32_t UKV_WB_PUSH_RING_MASK =
+    static_cast<uint32_t>(UKV_WB_PUSH_RING_SLOTS - 1);
+constexpr int UKV_WB_PUSH_MAX_ENTRIES = 128;
+constexpr uint32_t UKV_WB_PUSH_PAGE_BYTES = 16u * 656u;  // 10,496 B (656 uint4)
+
+struct alignas(16) UkvWbPushEntry {
+  uint64_t prefill_request_id;
+  uint32_t request_generation;
+  uint32_t victim_logical_page_id;
+  uint32_t incoming_logical_page_id;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
+};
+static_assert(sizeof(UkvWbPushEntry) == 32);
+
+struct alignas(128) UkvWbPushSlot {
+  uint32_t publish_seq;         // monotonic 1-based doorbell (st.release.sys)
+  uint32_t layer_index;         // layer ordinal
+  uint32_t entry_count;         // <= UKV_WB_PUSH_MAX_ENTRIES
+  uint32_t required_fetch_seq;  // Fetch seq that fetched incoming pages (0=none)
+  uint32_t pad0[28];
+  UkvWbPushEntry entries[UKV_WB_PUSH_MAX_ENTRIES];
+  alignas(16) uint8_t payloads[UKV_WB_PUSH_MAX_ENTRIES * UKV_WB_PUSH_PAGE_BYTES];
+};
+
+struct alignas(128) UkvWritebackPushRing {
+  UkvWbPushSlot slots[UKV_WB_PUSH_RING_SLOTS];
+};
+
 // Multi-consumer NVLS hardware multicast persistent engine arguments.
 // One resident kernel (gridDim = persistent_ctas, no writeback CTA) serves up
 // to UKV_MAX_CONSUMERS co-located Decode TP ranks simultaneously via
@@ -519,6 +554,17 @@ struct UkvNvlsPersistentArgs {
   uint64_t* slot_copy_start;    // [UKV_PUSH_RING_SLOTS]
   int use_push_ring;            // 1 = poll push_ring directly across all CTAs
   uint32_t poll_ns;             // idle __nanosleep duration (ns)
+  // Phase 1 shared 4-CTA push-based writeback ring + coordination words.
+  UkvWritebackPushRing* wb_push_ring;
+  uint64_t* wb_dispatch_word;       // P-local leader->follower consensus word
+  uint32_t* wb_window_done_count;   // P-local 4-CTA micro-window barrier
+  uint32_t* completed_fetch_seq;    // P-local last fully-completed fetch_seq
+  uint64_t* wb_stats;               // [4]: rounds, entries, windows, total_ns
+  int wb_owner_consumer;            // consumer index c in [0, K-1] owning WB
+  int32_t* block_rows;              // mutable block_rows for P-side WB swap
+  uint32_t* row_epochs;             // mutable row_epochs for P-side WB swap
+  int32_t* swapped_block_ring;      // optional producer APC eviction ring
+  uint32_t swapped_block_ring_capacity;
 };
 
 // ---------------------------------------------------------------------------
@@ -563,6 +609,48 @@ __device__ __forceinline__ void ukv_release_store_u32(uint32_t* address,
                                                       uint32_t value) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(address), "r"(value)
                : "memory");
+}
+
+__device__ __forceinline__ uint32_t
+ukv_acquire_gpu_load_u32(const uint32_t* address) {
+  uint32_t value;
+  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+               : "=r"(value)
+               : "l"(address)
+               : "memory");
+  return value;
+}
+
+__device__ __forceinline__ uint64_t
+ukv_acquire_gpu_load_u64(const uint64_t* address) {
+  uint64_t value;
+  asm volatile("ld.acquire.gpu.global.u64 %0, [%1];"
+               : "=l"(value)
+               : "l"(address)
+               : "memory");
+  return value;
+}
+
+__device__ __forceinline__ void ukv_release_gpu_store_u32(uint32_t* address,
+                                                          uint32_t value) {
+  asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(address), "r"(value)
+               : "memory");
+}
+
+__device__ __forceinline__ void ukv_release_gpu_store_u64(uint64_t* address,
+                                                          uint64_t value) {
+  asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(address), "l"(value)
+               : "memory");
+}
+
+__device__ __forceinline__ uint32_t
+ukv_acq_rel_gpu_add_u32(uint32_t* address, uint32_t value) {
+  uint32_t prev;
+  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
+               : "=r"(prev)
+               : "l"(address), "r"(value)
+               : "memory");
+  return prev;
 }
 
 // CTA-scope acquire/release on shared memory, for the cross-warp credit
@@ -4655,6 +4743,33 @@ constexpr int kDpmStatHits = 1;
 constexpr int kDpmStatDetectRows = 6;
 constexpr int kDpmNumStats = 8;
 
+// Phase 2: Per-swap record emitted by ukv_detect_publish_map_p16_kernel into
+// double-buffered layer_swap_buf[L & 1] and consumed by
+// ukv_hot_swap_and_push_wb_kernel(L - 1) inside [wait_completion_L].
+constexpr int UKV_HOT_WB_MAX_SWAPS_PER_REQ = 8;
+
+struct alignas(16) UkvHotSwapRecord {
+  uint64_t prefill_request_id;
+  uint32_t request_generation;
+  int32_t req_bt_row;           // block_table row index (= token_to_req[row0])
+  int32_t req_slot_id;          // persistent heat-table slot id
+  int32_t producer_slot;        // producer index p in [0, UKV_MAX_PRODUCERS)
+  int32_t victim_logical_page;
+  int32_t incoming_logical_page;
+  int32_t victim_phys_block;    // block_table[req_bt_row, victim_logical_page]
+  int32_t staging_row_offset;   // staging_slot_base*16 + s_rows_local[pos]
+  int32_t pad0;
+  int32_t pad1;
+};
+static_assert(sizeof(UkvHotSwapRecord) == 48);
+
+struct UkvHotSwapLocal {
+  int32_t in_pos;
+  int32_t in_page;
+  int32_t vic_page;
+  int32_t vic_blk;
+};
+
 struct UkvDetectPublishMapArgs {
   // Detect + optional tokbuf inputs/outputs
   const int32_t* topk;
@@ -4694,7 +4809,7 @@ struct UkvDetectPublishMapArgs {
   int num_tokens;
   int page_stride;
   int active_pages;  // <= kDpmMaxSmemPages, multiple of 32
-  int full_pages;    // <= 0 (0: partial masks, -1: full mask)
+  int full_pages;    // <= 0 normally; > 0 when hot_wb is active
   uint32_t flags;    // kDpmFlag* dead-store pruning bitmask
   int32_t* offsets_out;
   int32_t* page_ids_out;
@@ -4723,7 +4838,265 @@ struct UkvDetectPublishMapArgs {
   UkvPushRing* push_ring;
   UkvPushRing* multi_push_rings[UKV_MAX_PRODUCERS];
   int32_t* stage_scratch;
+  // Phase 2: GPU-resident Hot-Page Policy & Swap Output (disabled if
+  // hot_max_swaps <= 0 or hot_swap_buf == nullptr).
+  int hot_max_swaps;
+  int hot_protected_sink_pages;
+  float hot_rel_threshold;
+  float hot_decay;
+  uint32_t hot_step;
+  const uint32_t* hot_step_ptr;     // optional device scalar step (FullStepGraph)
+  uint16_t* hot_page_heat_fp16;     // [num_layers, max_req_slots, heat_stride]
+  uint32_t* hot_page_last_step;     // [num_layers, max_req_slots, heat_stride]
+  int64_t hot_heat_layer_stride;
+  int64_t hot_heat_req_stride;
+  int hot_max_req_slots;
+  const int32_t* hot_req_slot_ids;  // [num_requests] persistent slot id (null->r)
+  const uint32_t* hot_req_gens;     // [num_requests] request_generation (null->0)
+  const int32_t* hot_req_num_pages; // [num_requests] prompt_logical_pages (null->active_pages)
+  UkvHotSwapRecord* hot_swap_buf;   // [hot_swap_capacity]
+  int32_t* hot_swap_count;          // [1] atomic counter for this layer parity
+  uint32_t* hot_layer_fetch_seqs;   // [UKV_MAX_PRODUCERS] fetch_seq recorded per parity
+  int hot_swap_capacity;
 };
+
+// Phase 2: __noinline__ GPU Hot-Page (K=4, rel=1.5, decay=0.7) lazy-decay heat
+// updater + deterministic top-K remote vs bottom-K resident victim pairing.
+// Out-of-line so it adds zero register pressure to the DPM hot path.
+__device__ __noinline__ int32_t ukv_dpm_hot_select_and_widen(
+    const uint16_t* __restrict__ s_row_masks_u16,
+    const int32_t* __restrict__ s_pages, uint16_t* __restrict__ s_masks16,
+    int32_t row_pages, const int32_t* __restrict__ bt_row_ptr,
+    uint16_t* __restrict__ heat_row, uint32_t* __restrict__ last_row,
+    int32_t prompt_pages, int32_t protected_sink, int32_t max_swaps,
+    float rel_threshold, float decay, uint32_t raw_step,
+    const uint32_t* __restrict__ step_ptr, UkvHotSwapLocal* out_swaps) {
+  __shared__ float s_decay[64];
+  __shared__ float s_red_h[32];
+  __shared__ uint32_t s_red_ls[32];
+  __shared__ int32_t s_red_p[32];
+  __shared__ int32_t s_red_aux[32];
+  __shared__ uint32_t s_cur_step;
+  __shared__ int32_t s_swap_cnt;
+
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int num_warps = static_cast<int>(blockDim.x) >> 5;
+  const int K = min(max_swaps, UKV_HOT_WB_MAX_SWAPS_PER_REQ);
+
+  if (threadIdx.x == 0) {
+    float d = 1.0f;
+    for (int i = 0; i < 64; ++i) {
+      s_decay[i] = d;
+      d *= decay;
+    }
+    const uint32_t st = (step_ptr != nullptr) ? ukv_ldg_cg_u32(step_ptr) : raw_step;
+    s_cur_step = st + 1u;  // 1-based so 0 always means never-touched
+    s_swap_cnt = 0;
+  }
+  __syncthreads();
+
+  const uint32_t cur_step = s_cur_step;
+
+  // Step 1: Lazy-decay & increment heat for EVERY touched page (local + remote).
+  for (int32_t p = static_cast<int32_t>(threadIdx.x); p < prompt_pages;
+       p += static_cast<int32_t>(blockDim.x)) {
+    const uint16_t m16 = s_row_masks_u16[p];
+    if (m16 != 0u) {
+      const uint32_t last_st = last_row[p];
+      float h_dec = 0.0f;
+      if (last_st > 0u && cur_step >= last_st) {
+        const uint32_t age = cur_step - last_st;
+        if (age < 64u) {
+          h_dec = __half2float(__ushort_as_half(heat_row[p])) * s_decay[age];
+        }
+      }
+      const float h_new =
+          h_dec + static_cast<float>(__popc(static_cast<uint32_t>(m16)));
+      heat_row[p] = __half_as_ushort(__float2half_rn(h_new));
+      last_row[p] = cur_step;
+    }
+  }
+  __syncthreads();
+
+  if (row_pages <= 0 || prompt_pages <= protected_sink || K <= 0) {
+    return 0;
+  }
+
+  // Step 2: K-round deterministic Top-1 remote vs Bottom-1 local victim pairing.
+  for (int k = 0; k < K; ++k) {
+    // 2a. Hottest eligible remote miss page in s_pages[0..row_pages-1]
+    float in_h = -1.0f;
+    int32_t in_p = -1;
+    int32_t in_pos = -1;
+    for (int32_t i = static_cast<int32_t>(threadIdx.x); i < row_pages;
+         i += static_cast<int32_t>(blockDim.x)) {
+      const int32_t p = s_pages[i];
+      if (p < protected_sink || p >= prompt_pages) continue;
+      bool used = false;
+      for (int prev = 0; prev < k; ++prev) {
+        if (out_swaps[prev].in_page == p) {
+          used = true;
+          break;
+        }
+      }
+      if (used) continue;
+      const float h = __half2float(__ushort_as_half(heat_row[p]));
+      if (in_p < 0 || h > in_h || (h == in_h && p < in_p)) {
+        in_h = h;
+        in_p = p;
+        in_pos = i;
+      }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const float oh = __shfl_xor_sync(0xffffffffu, in_h, offset);
+      const int32_t op = __shfl_xor_sync(0xffffffffu, in_p, offset);
+      const int32_t oi = __shfl_xor_sync(0xffffffffu, in_pos, offset);
+      if (op >= 0 && (in_p < 0 || oh > in_h || (oh == in_h && op < in_p))) {
+        in_h = oh;
+        in_p = op;
+        in_pos = oi;
+      }
+    }
+    if (lane == 0) {
+      s_red_h[warp] = in_h;
+      s_red_p[warp] = in_p;
+      s_red_aux[warp] = in_pos;
+    }
+    __syncthreads();
+    if (warp == 0) {
+      float wh = (lane < num_warps) ? s_red_h[lane] : -1.0f;
+      int32_t wp = (lane < num_warps) ? s_red_p[lane] : -1;
+      int32_t wi = (lane < num_warps) ? s_red_aux[lane] : -1;
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        const float oh = __shfl_xor_sync(0xffffffffu, wh, offset);
+        const int32_t op = __shfl_xor_sync(0xffffffffu, wp, offset);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, wi, offset);
+        if (op >= 0 && (wp < 0 || oh > wh || (oh == wh && op < wp))) {
+          wh = oh;
+          wp = op;
+          wi = oi;
+        }
+      }
+      if (lane == 0) {
+        s_red_h[0] = wh;
+        s_red_p[0] = wp;
+        s_red_aux[0] = wi;
+      }
+    }
+    __syncthreads();
+    const float best_in_h = s_red_h[0];
+    const int32_t best_in_p = s_red_p[0];
+    const int32_t best_in_pos = s_red_aux[0];
+    __syncthreads();
+    if (best_in_p < 0) {
+      break;
+    }
+
+    // 2b. Coldest eligible resident local victim in [protected_sink, prompt_pages)
+    float vic_h = 1e30f;
+    uint32_t vic_ls = 0xFFFFFFFFu;
+    int32_t vic_p = -1;
+    int32_t vic_blk = -1;
+    for (int32_t p = protected_sink + static_cast<int32_t>(threadIdx.x);
+         p < prompt_pages; p += static_cast<int32_t>(blockDim.x)) {
+      const int32_t blk = bt_row_ptr[p];
+      if (blk < 0) continue;
+      bool used = false;
+      for (int prev = 0; prev < k; ++prev) {
+        if (out_swaps[prev].vic_page == p) {
+          used = true;
+          break;
+        }
+      }
+      if (used) continue;
+      const uint32_t ls = last_row[p];
+      float h = 0.0f;
+      if (ls > 0u && cur_step >= ls) {
+        const uint32_t age = cur_step - ls;
+        if (age < 64u) {
+          h = __half2float(__ushort_as_half(heat_row[p])) * s_decay[age];
+        }
+      }
+      const bool colder =
+          (vic_p < 0) || (h < vic_h) ||
+          (h == vic_h && (ls < vic_ls || (ls == vic_ls && p < vic_p)));
+      if (colder) {
+        vic_h = h;
+        vic_ls = ls;
+        vic_p = p;
+        vic_blk = blk;
+      }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const float oh = __shfl_xor_sync(0xffffffffu, vic_h, offset);
+      const uint32_t ols = __shfl_xor_sync(0xffffffffu, vic_ls, offset);
+      const int32_t op = __shfl_xor_sync(0xffffffffu, vic_p, offset);
+      const int32_t ob = __shfl_xor_sync(0xffffffffu, vic_blk, offset);
+      const bool colder =
+          (op >= 0) &&
+          (vic_p < 0 || oh < vic_h ||
+           (oh == vic_h && (ols < vic_ls || (ols == vic_ls && op < vic_p))));
+      if (colder) {
+        vic_h = oh;
+        vic_ls = ols;
+        vic_p = op;
+        vic_blk = ob;
+      }
+    }
+    if (lane == 0) {
+      s_red_h[warp] = vic_h;
+      s_red_ls[warp] = vic_ls;
+      s_red_p[warp] = vic_p;
+      s_red_aux[warp] = vic_blk;
+    }
+    __syncthreads();
+    if (warp == 0) {
+      float wh = (lane < num_warps) ? s_red_h[lane] : 1e30f;
+      uint32_t wls = (lane < num_warps) ? s_red_ls[lane] : 0xFFFFFFFFu;
+      int32_t wp = (lane < num_warps) ? s_red_p[lane] : -1;
+      int32_t wb = (lane < num_warps) ? s_red_aux[lane] : -1;
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        const float oh = __shfl_xor_sync(0xffffffffu, wh, offset);
+        const uint32_t ols = __shfl_xor_sync(0xffffffffu, wls, offset);
+        const int32_t op = __shfl_xor_sync(0xffffffffu, wp, offset);
+        const int32_t ob = __shfl_xor_sync(0xffffffffu, wb, offset);
+        const bool colder =
+            (op >= 0) &&
+            (wp < 0 || oh < wh ||
+             (oh == wh && (ols < wls || (ols == wls && op < wp))));
+        if (colder) {
+          wh = oh;
+          wls = ols;
+          wp = op;
+          wb = ob;
+        }
+      }
+      if (lane == 0) {
+        if (wp >= 0 && best_in_h > wh && best_in_h >= rel_threshold * wh) {
+          out_swaps[k].in_pos = best_in_pos;
+          out_swaps[k].in_page = best_in_p;
+          out_swaps[k].vic_page = wp;
+          out_swaps[k].vic_blk = wb;
+          s_masks16[best_in_pos] = 0xFFFFu;
+          s_swap_cnt = k + 1;
+          s_red_p[0] = wp;
+        } else {
+          s_red_p[0] = -1;
+        }
+      }
+    }
+    __syncthreads();
+    if (s_red_p[0] < 0) {
+      break;
+    }
+  }
+  return s_swap_cnt;
+}
 
 __device__ __forceinline__ uint32_t ukv_dpm_tokbuf_hash(int32_t token,
                                                         int bits) {
@@ -4766,6 +5139,7 @@ __global__ void __launch_bounds__(kThreads, 1)
   // [4]:page_ovf [5]:rows_ovf [6]:begin [7]:end
   // [8]:my_prod [9]:my_pr [10]:my_p_base [11]:skip_wire [12]:total
   __shared__ int32_t s_meta[16];
+  __shared__ UkvHotSwapLocal s_hot_swaps[UKV_HOT_WB_MAX_SWAPS_PER_REQ];
 
   const int request = blockIdx.x;
   const int num_requests = a.num_requests;
@@ -4773,6 +5147,10 @@ __global__ void __launch_bounds__(kThreads, 1)
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int active_pages = a.active_pages;
   const int active_words = active_pages >> 5;
+  const bool hot_wb_active =
+      (a.hot_max_swaps > 0 && a.hot_page_heat_fp16 != nullptr &&
+       a.hot_page_last_step != nullptr && a.hot_swap_buf != nullptr &&
+       a.hot_swap_count != nullptr);
   const bool multi_prod =
       (a.num_producers > 1 && a.req_producer_slots != nullptr);
   const bool follower_only = (a.flags & kDpmFlagFollowerOnly) != 0u;
@@ -5193,6 +5571,19 @@ __global__ void __launch_bounds__(kThreads, 1)
       }
 
       if (valid && !remote) {
+        if (hot_wb_active && page >= 0 && page < active_pages) {
+          const int32_t w = page >> 1;
+          const uint32_t b = 1u << (t_off + ((page & 1) << 4));
+          if (w == pending_rm_word) {
+            pending_rm_bits |= b;
+          } else {
+            if (pending_rm_word >= 0) {
+              atomicOr(&s_row_masks_u32[pending_rm_word], pending_rm_bits);
+            }
+            pending_rm_word = w;
+            pending_rm_bits = b;
+          }
+        }
         keep_local_mask[j] |= (1u << i);
         local_slots[j][i] = slot;
         ++local_cnt[j];
@@ -5244,6 +5635,8 @@ __global__ void __launch_bounds__(kThreads, 1)
 
   int32_t req_whole = 0;
   int32_t req_part = 0;
+  int32_t my_hot_swaps = 0;
+  int32_t my_req_slot = -1;
   if (row_pages > 0) {
     if (word != 0u) {
       int32_t cur = local_cursor;
@@ -5258,14 +5651,65 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
     __syncthreads();
 
-    int32_t my_whole = 0;
-    int32_t my_part = 0;
     for (int32_t i = threadIdx.x; i < row_pages; i += kThreads) {
       const int32_t page = s_pages[i];
       const uint32_t m16 = (a.full_pages < 0)
                                ? kFullMask16
                                : static_cast<uint32_t>(s_row_masks_u16[page]);
       s_masks16[i] = static_cast<uint16_t>(m16);
+    }
+    __syncthreads();
+  }
+
+  // Phase 2b (Hot-WB): update lazy-decay heat for ALL touched pages (local +
+  // remote) and deterministically select up to K swaps, widening s_masks16[] to
+  // 0xFFFF BEFORE grid.sync() computes whole-page staging slots!
+  if (hot_wb_active) {
+    if (request == 0 && threadIdx.x == 0) {
+      *a.hot_swap_count = 0;
+      if (a.hot_layer_fetch_seqs != nullptr) {
+        if (multi_prod) {
+          for (int p = 0; p < a.num_producers; ++p) {
+            a.hot_layer_fetch_seqs[p] = a.multi_fetch_seqs[p];
+          }
+        } else {
+          a.hot_layer_fetch_seqs[0] = a.fetch_seq;
+        }
+      }
+    }
+    if (any_valid) {
+      my_req_slot = (a.hot_req_slot_ids != nullptr)
+                        ? a.hot_req_slot_ids[request]
+                        : request;
+      if (my_req_slot >= 0 && my_req_slot < a.hot_max_req_slots) {
+        int32_t prompt_pages = active_pages;
+        if (a.hot_req_num_pages != nullptr) {
+          prompt_pages = min(prompt_pages, a.hot_req_num_pages[request]);
+        }
+        prompt_pages = min(prompt_pages,
+                           static_cast<int32_t>(a.hot_heat_req_stride));
+        prompt_pages = min(prompt_pages, a.max_pages);
+        if (prompt_pages > 0) {
+          const int64_t heat_base =
+              static_cast<int64_t>(a.layer_index) * a.hot_heat_layer_stride +
+              static_cast<int64_t>(my_req_slot) * a.hot_heat_req_stride;
+          const int32_t clamped_row_pages = min(row_pages, kMaxCompactPages);
+          my_hot_swaps = ukv_dpm_hot_select_and_widen(
+              s_row_masks_u16, s_pages, s_masks16, clamped_row_pages,
+              a.block_table + bt_row, a.hot_page_heat_fp16 + heat_base,
+              a.hot_page_last_step + heat_base, prompt_pages,
+              a.hot_protected_sink_pages, a.hot_max_swaps, a.hot_rel_threshold,
+              a.hot_decay, a.hot_step, a.hot_step_ptr, s_hot_swaps);
+        }
+      }
+    }
+  }
+
+  if (row_pages > 0) {
+    int32_t my_whole = 0;
+    int32_t my_part = 0;
+    for (int32_t i = threadIdx.x; i < row_pages; i += kThreads) {
+      const uint32_t m16 = static_cast<uint32_t>(s_masks16[i]);
       if (m16 == kFullMask16) {
         ++my_whole;
       } else {
@@ -5913,6 +6357,35 @@ __global__ void __launch_bounds__(kThreads, 1)
   // compact both global_out (local) and staging_token_indices (remote) per row.
   const int32_t slot_row_base =
       static_cast<int32_t>(a.staging_slot_base) * kPageBlock;
+
+  // Phase 3b (Hot-WB): emit accepted swap records into layer_swap_buf[L & 1]
+  // inside Producer TMA flight shadow (zero critical-path overhead!).
+  if (hot_wb_active && my_hot_swaps > 0 && s_meta[11] == 0 && !page_ovf &&
+      threadIdx.x == 0) {
+    const int32_t prod_slot = multi_prod ? my_prod : 0;
+    if (prod_slot >= 0 && prod_slot < UKV_MAX_PRODUCERS) {
+      const int32_t out_base = atomicAdd(a.hot_swap_count, my_hot_swaps);
+      const uint64_t pref_id = a.prefill_request_ids[request];
+      const uint32_t req_gen =
+          (a.hot_req_gens != nullptr) ? a.hot_req_gens[request] : 0u;
+      for (int32_t k = 0; k < my_hot_swaps; ++k) {
+        if (out_base + k < a.hot_swap_capacity) {
+          UkvHotSwapRecord rec{};
+          rec.prefill_request_id = pref_id;
+          rec.request_generation = req_gen;
+          rec.req_bt_row = req;
+          rec.req_slot_id = my_req_slot;
+          rec.producer_slot = prod_slot;
+          rec.victim_logical_page = s_hot_swaps[k].vic_page;
+          rec.incoming_logical_page = s_hot_swaps[k].in_page;
+          rec.victim_phys_block = s_hot_swaps[k].vic_blk;
+          rec.staging_row_offset =
+              slot_row_base + s_rows_local[s_hot_swaps[k].in_pos];
+          a.hot_swap_buf[out_base + k] = rec;
+        }
+      }
+    }
+  }
   const bool emit_tb_stats = (a.flags & kDpmFlagSkipTbStats) == 0u;
 #pragma unroll
   for (int j = 0; j < kNextN; ++j) {
@@ -6044,6 +6517,320 @@ __global__ void __launch_bounds__(kThreads, 1)
       }
     }
   }
+}
+
+// Phase 2: Anchored inside [wait_completion_L] on wb_stream (8-16 CTAs,
+// 256 threads/CTA, zero grid.sync(), zero wave quantization with FlashMLA_L).
+// For each swap entry i of layer L-1 (assigned round-robin to CTA i % gridDim.x):
+//   - Step 2a (ONLY if wb_push_rings[p] != nullptr, i.e., owner_tp for P_p):
+//       copy victim page kv_cache[L-1, victim_phys_block] -> P_p wb_slot->payloads[my_idx]
+//       via coalesced posted NVLink uint4 stores; __syncthreads();
+//   - Step 2b (ALL TP ranks):
+//       copy promoted whole page staging[p][staging_row_offset] -> kv_cache[L-1, victim_phys_block]
+//       via pure local HBM->HBM uint4 copy; __syncthreads();
+//   - Step 2c (ALL TP ranks, thread 0):
+//       block_table[req_bt_row, victim_logical_page] = -1;
+//       block_table[req_bt_row, incoming_logical_page] = victim_phys_block;
+// At kernel exit, the last CTA rings st.release.sys(&wb_slot->publish_seq, next_seq)
+// for each owned producer p with my_cnt[p] > 0.
+struct UkvHotSwapPushArgs {
+  const UkvHotSwapRecord* swap_buf;
+  const int32_t* swap_count;
+  const uint32_t* prev_layer_fetch_seqs;  // [UKV_MAX_PRODUCERS] or nullptr
+  uint8_t* kv_cache_base;
+  uint64_t kv_block_stride_bytes;
+  uint32_t page_bytes;
+  uint32_t row_bytes;
+  int32_t* block_table;
+  int64_t block_table_stride;
+  int num_producers;
+  uint32_t layer_index;
+  const uint8_t* staging_bases[UKV_MAX_PRODUCERS];
+  UkvWritebackPushRing* wb_push_rings[UKV_MAX_PRODUCERS];
+  FetchControl* controls[UKV_MAX_PRODUCERS];
+  uint32_t* wb_scratch;  // [UKV_MAX_PRODUCERS] arrival counters (zeroed at init)
+  int slot_wait_iters;
+  int swap_capacity;
+};
+
+__global__ __launch_bounds__(256) void ukv_hot_swap_and_push_wb_kernel(
+    const __grid_constant__ UkvHotSwapPushArgs a) {
+  constexpr int kMaxOrder = 256;
+  __shared__ int32_t s_raw_n;
+  __shared__ int8_t s_prod_of[kMaxOrder];
+  __shared__ int32_t s_prod_cnt[UKV_MAX_PRODUCERS];
+  __shared__ uint32_t s_next_seq[UKV_MAX_PRODUCERS];
+  __shared__ int32_t s_slot_fault[UKV_MAX_PRODUCERS];
+  // Reorder entries so all owned-producer pushes come first -> all wb_ctas
+  // participate equally in NVLink TX with zero grid.sync()!
+  __shared__ uint16_t s_order_idx[kMaxOrder];
+  __shared__ uint16_t s_order_my_idx[kMaxOrder];
+  __shared__ int32_t s_order_len;
+
+  if (threadIdx.x == 0) {
+    int32_t raw_n = ukv_ldg_cg_s32(a.swap_count);
+    if (raw_n < 0) raw_n = 0;
+    if (raw_n > a.swap_capacity) raw_n = a.swap_capacity;
+    if (raw_n > kMaxOrder) raw_n = kMaxOrder;
+    s_raw_n = raw_n;
+  }
+  __syncthreads();
+
+  const int32_t raw_n = s_raw_n;
+  if (raw_n <= 0) {
+    return;
+  }
+
+  // Parallel load of all producer_slot values into SMEM (1 memory wave!)
+  if (static_cast<int32_t>(threadIdx.x) < raw_n) {
+    s_prod_of[threadIdx.x] =
+        static_cast<int8_t>(a.swap_buf[threadIdx.x].producer_slot);
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    for (int p = 0; p < UKV_MAX_PRODUCERS; ++p) {
+      s_prod_cnt[p] = 0;
+      s_next_seq[p] = 0u;
+      s_slot_fault[p] = 0;
+    }
+    int32_t owned_cnt = 0;
+    int32_t other_cnt = 0;
+    int32_t seen_p[UKV_MAX_PRODUCERS] = {0, 0, 0, 0};
+    for (int32_t i = 0; i < raw_n; ++i) {
+      const int32_t p = static_cast<int32_t>(s_prod_of[i]);
+      if (p < 0 || p >= a.num_producers) continue;
+      const int32_t rank = seen_p[p]++;
+      if (rank >= UKV_WB_PUSH_MAX_ENTRIES) continue;
+      ++s_prod_cnt[p];
+      if (a.wb_push_rings[p] != nullptr) {
+        s_order_idx[owned_cnt] = static_cast<uint16_t>(i);
+        s_order_my_idx[owned_cnt] = static_cast<uint16_t>(rank);
+        ++owned_cnt;
+      }
+    }
+    int32_t seen_p2[UKV_MAX_PRODUCERS] = {0, 0, 0, 0};
+    for (int32_t i = 0; i < raw_n; ++i) {
+      const int32_t p = static_cast<int32_t>(s_prod_of[i]);
+      if (p < 0 || p >= a.num_producers) continue;
+      const int32_t rank = seen_p2[p]++;
+      if (rank >= UKV_WB_PUSH_MAX_ENTRIES) continue;
+      if (a.wb_push_rings[p] == nullptr) {
+        s_order_idx[owned_cnt + other_cnt] = static_cast<uint16_t>(i);
+        s_order_my_idx[owned_cnt + other_cnt] = static_cast<uint16_t>(rank);
+        ++other_cnt;
+      }
+    }
+    for (int p = 0; p < a.num_producers; ++p) {
+      if (a.wb_push_rings[p] != nullptr && s_prod_cnt[p] > 0 &&
+          a.controls[p] != nullptr) {
+        FetchControl* const ctl = a.controls[p];
+        const uint32_t next_seq = ctl->wb_push_seq + 1u;
+        s_next_seq[p] = next_seq;
+        int iters = 0;
+        while ((next_seq - ukv_acquire_load_u32(&ctl->wb_consumed_seq)) >
+               static_cast<uint32_t>(UKV_WB_PUSH_RING_SLOTS)) {
+          if (ukv_acquire_load_u32(
+                  reinterpret_cast<const uint32_t*>(&ctl->fault_code)) !=
+              static_cast<uint32_t>(UKV_FAULT_NONE)) {
+            s_slot_fault[p] = 1;
+            break;
+          }
+          if (a.slot_wait_iters > 0 && ++iters > a.slot_wait_iters) {
+            ukv_raise_fault(ctl, UKV_FAULT_DECODE_SLOT_TIMEOUT, iters);
+            s_slot_fault[p] = 1;
+            break;
+          }
+          __nanosleep(32);
+        }
+      }
+    }
+    s_order_len = owned_cnt + other_cnt;
+  }
+  __syncthreads();
+
+  const int32_t n = s_order_len;
+  if (n <= 0) {
+    return;
+  }
+
+  const uint32_t n_vecs = a.page_bytes >> 4;
+  bool did_push_any = false;
+
+  for (int32_t ord = static_cast<int32_t>(blockIdx.x); ord < n;
+       ord += static_cast<int32_t>(gridDim.x)) {
+    const int32_t i = static_cast<int32_t>(s_order_idx[ord]);
+    const int32_t my_idx = static_cast<int32_t>(s_order_my_idx[ord]);
+    const UkvHotSwapRecord rec = a.swap_buf[i];
+    const int32_t p = rec.producer_slot;
+
+    uint8_t* const kv_dst =
+        a.kv_cache_base +
+        static_cast<uint64_t>(rec.victim_phys_block) * a.kv_block_stride_bytes;
+
+    // Step 2a (ONLY on owner_tp where wb_push_rings[p] != nullptr):
+    // Push victim page KV -> P_p's wb_slot->payloads[my_idx] over NVLink.
+    if (a.wb_push_rings[p] != nullptr && s_slot_fault[p] == 0) {
+      const uint32_t slot_idx = (s_next_seq[p] - 1u) & UKV_WB_PUSH_RING_MASK;
+      UkvWbPushSlot* const wb_slot = &a.wb_push_rings[p]->slots[slot_idx];
+      if (threadIdx.x == 0) {
+        UkvWbPushEntry ent{};
+        ent.prefill_request_id = rec.prefill_request_id;
+        ent.request_generation = rec.request_generation;
+        ent.victim_logical_page_id =
+            static_cast<uint32_t>(rec.victim_logical_page);
+        ent.incoming_logical_page_id =
+            static_cast<uint32_t>(rec.incoming_logical_page);
+        wb_slot->entries[my_idx] = ent;
+      }
+      const uint4* __restrict__ src_kv =
+          reinterpret_cast<const uint4*>(kv_dst);
+      uint4* __restrict__ dst_wb = reinterpret_cast<uint4*>(
+          wb_slot->payloads +
+          static_cast<size_t>(my_idx) * UKV_WB_PUSH_PAGE_BYTES);
+#pragma unroll 4
+      for (uint32_t v = threadIdx.x; v < n_vecs; v += blockDim.x) {
+        dst_wb[v] = src_kv[v];
+      }
+      did_push_any = true;
+      __syncthreads();
+    }
+
+    // Step 2b (ALL TP ranks): Promote whole page staging[p] -> kv_cache[victim_phys_block].
+    const uint4* __restrict__ src_stg = reinterpret_cast<const uint4*>(
+        a.staging_bases[p] +
+        static_cast<uint64_t>(rec.staging_row_offset) * a.row_bytes);
+    uint4* __restrict__ dst_kv = reinterpret_cast<uint4*>(kv_dst);
+#pragma unroll 4
+    for (uint32_t v = threadIdx.x; v < n_vecs; v += blockDim.x) {
+      dst_kv[v] = src_stg[v];
+    }
+    __syncthreads();
+
+    // Step 2c (ALL TP ranks, thread 0): Update GPU block_table in place.
+    if (threadIdx.x == 0) {
+      int32_t* const bt_row =
+          a.block_table +
+          static_cast<int64_t>(rec.req_bt_row) * a.block_table_stride;
+      bt_row[rec.victim_logical_page] = -1;
+      bt_row[rec.incoming_logical_page] = rec.victim_phys_block;
+    }
+  }
+
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    if (did_push_any) {
+      ukv_fence_acq_rel_sys();
+    }
+    for (int p = 0; p < a.num_producers; ++p) {
+      if (a.wb_push_rings[p] != nullptr && s_prod_cnt[p] > 0 &&
+          a.controls[p] != nullptr && s_slot_fault[p] == 0) {
+        const uint32_t arrived =
+            ukv_acq_rel_gpu_add_u32(&a.wb_scratch[p], 1u) + 1u;
+        if (arrived == gridDim.x) {
+          a.wb_scratch[p] = 0u;
+          const uint32_t next_seq = s_next_seq[p];
+          const uint32_t slot_idx = (next_seq - 1u) & UKV_WB_PUSH_RING_MASK;
+          UkvWbPushSlot* const wb_slot = &a.wb_push_rings[p]->slots[slot_idx];
+          wb_slot->layer_index = a.layer_index;
+          wb_slot->entry_count = static_cast<uint32_t>(s_prod_cnt[p]);
+          wb_slot->required_fetch_seq =
+              (a.prev_layer_fetch_seqs != nullptr)
+                  ? ukv_ldg_cg_u32(&a.prev_layer_fetch_seqs[p])
+                  : 0u;
+          a.controls[p]->wb_push_seq = next_seq;
+          ukv_release_store_u32(&wb_slot->publish_seq, next_seq);
+        }
+      }
+    }
+  }
+}
+
+int64_t ukv_hot_swap_record_bytes() {
+  return static_cast<int64_t>(sizeof(UkvHotSwapRecord));
+}
+
+void ukv_hot_swap_and_push_wb(
+    const torch::Tensor& swap_buf, const torch::Tensor& swap_count,
+    const torch::Tensor& kv_cache, const torch::Tensor& block_table,
+    int64_t layer_index, const std::vector<int64_t>& staging_ptrs,
+    const std::vector<int64_t>& wb_push_ring_ptrs,
+    const std::vector<int64_t>& control_ptrs, const torch::Tensor& wb_scratch,
+    const c10::optional<torch::Tensor>& prev_layer_fetch_seqs,
+    int64_t page_bytes, int64_t row_bytes, int64_t wb_ctas,
+    int64_t slot_wait_iters) {
+  TORCH_CHECK(swap_buf.is_cuda() && swap_buf.is_contiguous(),
+              "swap_buf must be contiguous CUDA tensor");
+  const int64_t cap =
+      (swap_buf.numel() * swap_buf.element_size()) / sizeof(UkvHotSwapRecord);
+  TORCH_CHECK(cap > 0, "swap_buf too small to hold UkvHotSwapRecord");
+  TORCH_CHECK(swap_count.is_cuda() && swap_count.is_contiguous() &&
+                  swap_count.scalar_type() == torch::kInt32 &&
+                  swap_count.numel() >= 1,
+              "swap_count must be contiguous CUDA int32");
+  TORCH_CHECK(kv_cache.is_cuda() && kv_cache.dim() >= 2,
+              "kv_cache must be CUDA tensor [num_blocks, ...]");
+  TORCH_CHECK(block_table.is_cuda() && block_table.dim() == 2 &&
+                  block_table.scalar_type() == torch::kInt32 &&
+                  block_table.stride(1) == 1,
+              "block_table must be CUDA int32 [reqs, max_pages]");
+  TORCH_CHECK(wb_scratch.is_cuda() && wb_scratch.is_contiguous() &&
+                  wb_scratch.scalar_type() == torch::kInt32 &&
+                  wb_scratch.numel() >= UKV_MAX_PRODUCERS,
+              "wb_scratch must be contiguous CUDA int32 with >= UKV_MAX_PRODUCERS elements");
+  const int n_prod = static_cast<int>(staging_ptrs.size());
+  TORCH_CHECK(n_prod >= 1 && n_prod <= UKV_MAX_PRODUCERS &&
+                  static_cast<int>(wb_push_ring_ptrs.size()) == n_prod &&
+                  static_cast<int>(control_ptrs.size()) == n_prod,
+              "staging_ptrs, wb_push_ring_ptrs, control_ptrs length mismatch");
+  TORCH_CHECK(page_bytes > 0 && (page_bytes % 16) == 0 &&
+                  page_bytes <= static_cast<int64_t>(UKV_WB_PUSH_PAGE_BYTES),
+              "invalid page_bytes: ", page_bytes);
+  TORCH_CHECK(row_bytes > 0 && (row_bytes % 16) == 0,
+              "invalid row_bytes: ", row_bytes);
+
+  UkvHotSwapPushArgs a{};
+  a.swap_buf =
+      reinterpret_cast<const UkvHotSwapRecord*>(swap_buf.const_data_ptr());
+  a.swap_count = swap_count.const_data_ptr<int32_t>();
+  a.prev_layer_fetch_seqs =
+      prev_layer_fetch_seqs.has_value()
+          ? reinterpret_cast<const uint32_t*>(
+                prev_layer_fetch_seqs->const_data_ptr<int32_t>())
+          : nullptr;
+  a.kv_cache_base = reinterpret_cast<uint8_t*>(kv_cache.data_ptr());
+  a.kv_block_stride_bytes =
+      static_cast<uint64_t>(kv_cache.stride(0) * kv_cache.element_size());
+  TORCH_CHECK(a.kv_block_stride_bytes >= static_cast<uint64_t>(page_bytes) &&
+                  (a.kv_block_stride_bytes % 16) == 0,
+              "kv_cache block stride must be 16B aligned and >= page_bytes");
+  a.page_bytes = static_cast<uint32_t>(page_bytes);
+  a.row_bytes = static_cast<uint32_t>(row_bytes);
+  a.block_table = block_table.data_ptr<int32_t>();
+  a.block_table_stride = block_table.stride(0);
+  a.num_producers = n_prod;
+  a.layer_index = static_cast<uint32_t>(layer_index);
+  for (int p = 0; p < UKV_MAX_PRODUCERS; ++p) {
+    a.staging_bases[p] =
+        (p < n_prod) ? reinterpret_cast<const uint8_t*>(staging_ptrs[p])
+                     : nullptr;
+    a.wb_push_rings[p] =
+        (p < n_prod)
+            ? reinterpret_cast<UkvWritebackPushRing*>(wb_push_ring_ptrs[p])
+            : nullptr;
+    a.controls[p] =
+        (p < n_prod) ? reinterpret_cast<FetchControl*>(control_ptrs[p])
+                     : nullptr;
+  }
+  a.wb_scratch = reinterpret_cast<uint32_t*>(wb_scratch.data_ptr<int32_t>());
+  a.slot_wait_iters = static_cast<int>(slot_wait_iters);
+  a.swap_capacity = static_cast<int>(cap);
+
+  const int ctas =
+      static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(wb_ctas, 16)));
+  ukv_hot_swap_and_push_wb_kernel<<<ctas, 256, 0,
+                                    at::cuda::getCurrentCUDAStream()>>>(a);
+  CHECK_CUDA(cudaGetLastError());
 }
 
 // ---------------------------------------------------------------------------
@@ -10829,12 +11616,188 @@ __global__ __launch_bounds__(512, 1) void ukv_peer_fetch_nvls_persistent_kernel(
   }
 }
 
+__device__ __forceinline__ void ukv_nvls_note_swapped_block(
+    int32_t* swapped_block_ring, uint32_t swapped_block_ring_capacity,
+    uint32_t layer, int32_t block) {
+  uint32_t* ring = reinterpret_cast<uint32_t*>(swapped_block_ring);
+  if (layer >= UKV_SWAPPED_RING_MAX_LAYERS ||
+      static_cast<uint32_t>(block) >= (1u << UKV_SWAPPED_RING_BLOCK_BITS)) {
+    atomicAdd(ring + 1, 1u);
+    return;
+  }
+  uint32_t pos;
+  bool reserved = false;
+  while (!reserved) {
+    const uint32_t host_read = ukv_acquire_load_u32(ring + 2);
+    pos = ukv_acquire_load_u32(ring);
+    if (pos - host_read >= swapped_block_ring_capacity) {
+      atomicAdd(ring + 1, 1u);
+      break;
+    }
+    reserved = atomicCAS(ring, pos, pos + 1u) == pos;
+  }
+  if (reserved) {
+    ukv_release_store_u32(
+        ring + 3 + (pos % swapped_block_ring_capacity),
+        (layer << UKV_SWAPPED_RING_BLOCK_BITS) | static_cast<uint32_t>(block));
+  }
+}
+
+// Phase 1: __noinline__ 4-CTA preemptible writeback micro-window helper.
+// Kept out-of-line so it adds zero register pressure to the Fetch hot loop.
+// Each CTA b handles entry e = wb_cursor + b: validates generation/ownership,
+// performs a pure P-local HBM->HBM vectorized copy into the incoming physical
+// block, and swaps block_rows + even->odd->even row_epochs.
+__device__ __noinline__ uint32_t ukv_nvls_wb_micro_window(
+    const UkvWbPushSlot* __restrict__ wb_slot, uint8_t* __restrict__ packed_base,
+    uint64_t packed_bytes, const uint64_t* __restrict__ layer_offsets,
+    int num_layers, uint64_t frame_stride_bytes, uint32_t payload_bytes,
+    FetchControl* __restrict__ owner_control, int32_t* __restrict__ block_rows,
+    uint32_t* __restrict__ row_epochs, int32_t* __restrict__ swapped_block_ring,
+    uint32_t swapped_block_ring_capacity, uint32_t wb_cursor) {
+  __shared__ uint32_t s_entry_count;
+  __shared__ uint32_t s_ok;
+  __shared__ uint64_t s_dst_offset;
+  __shared__ int64_t s_in_row;
+  __shared__ int64_t s_vic_row;
+  __shared__ int32_t s_in_blk;
+  __shared__ uint32_t s_layer_index;
+
+  const uint32_t e = wb_cursor + blockIdx.x;
+  if (threadIdx.x == 0) {
+    const uint32_t ec = ukv_ldg_cg_u32(&wb_slot->entry_count);
+    const uint32_t li = ukv_ldg_cg_u32(&wb_slot->layer_index);
+    s_ok = 0u;
+    s_layer_index = li;
+    if (li >= static_cast<uint32_t>(num_layers) ||
+        ec > static_cast<uint32_t>(UKV_WB_PUSH_MAX_ENTRIES) ||
+        payload_bytes > UKV_WB_PUSH_PAGE_BYTES) {
+      if (blockIdx.x == 0) {
+        ukv_raise_fault(owner_control, UKV_FAULT_WRITEBACK_DESCRIPTOR,
+                        static_cast<int32_t>(ec));
+      }
+      s_entry_count = 0u;
+    } else {
+      s_entry_count = ec;
+      if (e < ec) {
+        const UkvWbPushEntry ent = wb_slot->entries[e];
+        int slot = ukv_lookup_request_slot_cg(ent.prefill_request_id);
+        if (slot < 0) {
+          slot = ukv_lookup_request_slot(ent.prefill_request_id);
+        }
+        int32_t fdetail = 0;
+        bool valid = true;
+        if (slot < 0) {
+          valid = false;
+          fdetail = (1 << 28) | static_cast<int32_t>(ent.prefill_request_id);
+        } else {
+          const uint32_t gen = ukv_acquire_load_u32(
+              reinterpret_cast<const uint32_t*>(
+                  &ukv_rctx.slots[slot].request_generation));
+          if (gen != ent.request_generation) {
+            valid = false;
+            fdetail = (2 << 28) | static_cast<int32_t>(ent.prefill_request_id);
+          }
+        }
+        if (valid) {
+          uint32_t num_pages = 0u;
+          int32_t row_offset = 0;
+          ukv_load_request_slot_cg(slot, &num_pages, &row_offset);
+          if (ent.incoming_logical_page_id >= num_pages ||
+              ent.victim_logical_page_id >= num_pages ||
+              ent.incoming_logical_page_id == ent.victim_logical_page_id) {
+            valid = false;
+            fdetail =
+                (3 << 28) | static_cast<int32_t>(ent.incoming_logical_page_id);
+          } else {
+            const int64_t layer_base =
+                static_cast<int64_t>(row_offset) +
+                (ukv_rctx.conserve_pool
+                     ? static_cast<int64_t>(li) *
+                           ukv_rctx.max_pages_per_request
+                     : 0);
+            const int64_t in_row =
+                layer_base + static_cast<int64_t>(ent.incoming_logical_page_id);
+            const int64_t vic_row =
+                layer_base + static_cast<int64_t>(ent.victim_logical_page_id);
+            if (in_row < 0 || in_row >= ukv_rctx.block_row_capacity ||
+                vic_row < 0 || vic_row >= ukv_rctx.block_row_capacity) {
+              valid = false;
+              fdetail = (4 << 28) | static_cast<int32_t>(in_row & 0x0FFFFFFF);
+            } else {
+              const int32_t in_blk = ukv_ldg_cg_s32(ukv_rctx.block_rows + in_row);
+              const int32_t vic_owner =
+                  ukv_ldg_cg_s32(ukv_rctx.block_rows + vic_row);
+              if (in_blk < 0 || vic_owner != UKV_ROW_OWNED_BY_DECODE) {
+                valid = false;
+                fdetail = (5 << 28) |
+                          static_cast<int32_t>(ent.victim_logical_page_id);
+              } else {
+                const uint64_t dst_off =
+                    static_cast<uint64_t>(in_blk) * frame_stride_bytes +
+                    layer_offsets[li];
+                if (dst_off + payload_bytes > packed_bytes) {
+                  valid = false;
+                  fdetail = (6 << 28) | in_blk;
+                } else {
+                  s_dst_offset = dst_off;
+                  s_in_row = in_row;
+                  s_vic_row = vic_row;
+                  s_in_blk = in_blk;
+                  s_ok = 1u;
+                }
+              }
+            }
+          }
+        }
+        if (!valid) {
+          ukv_raise_fault(owner_control, UKV_FAULT_WRITEBACK_VALIDATION,
+                          fdetail);
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  if (s_ok != 0u) {
+    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(
+        wb_slot->payloads + static_cast<size_t>(e) * UKV_WB_PUSH_PAGE_BYTES);
+    uint4* __restrict__ dst =
+        reinterpret_cast<uint4*>(packed_base + s_dst_offset);
+    const uint32_t n_vecs = payload_bytes >> 4;
+    for (uint32_t v = threadIdx.x; v < n_vecs; v += blockDim.x) {
+      dst[v] = src[v];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      __threadfence();
+      const uint32_t e_in = row_epochs[s_in_row];
+      const uint32_t e_vic = row_epochs[s_vic_row];
+      ukv_release_gpu_store_u32(row_epochs + s_in_row, e_in + 1u);
+      ukv_release_gpu_store_u32(row_epochs + s_vic_row, e_vic + 1u);
+      block_rows[s_vic_row] = s_in_blk;
+      block_rows[s_in_row] = UKV_ROW_OWNED_BY_DECODE;
+      __threadfence();
+      ukv_release_gpu_store_u32(row_epochs + s_in_row, e_in + 2u);
+      ukv_release_gpu_store_u32(row_epochs + s_vic_row, e_vic + 2u);
+      if (swapped_block_ring != nullptr && swapped_block_ring_capacity > 0u) {
+        ukv_nvls_note_swapped_block(swapped_block_ring,
+                                    swapped_block_ring_capacity, s_layer_index,
+                                    s_in_blk);
+      }
+    }
+  }
+  return s_entry_count;
+}
+
 // Fast specialized NVLS persistent kernel for MLA PageRows=16 (Step 1 + Step 2):
 //   - Template-specialized on <UsePushRing, kThreads> (kThreads=256 default
 //     gives 255 regs/thread ceiling with ZERO stack spill; 320 also supported).
 //   - UsePushRing=true (Step 2): ALL CTAs simultaneously poll P-local
 //     args.push_ring->slots[slot_idx].publish_seq >= round (0 snapshot RTT,
 //     0 leader->follower wakeup, adaptive 16ns active / 256ns idle polling).
+//     When args.wb_push_ring != nullptr (Phase 1), shares the exact same 4 CTAs
+//     for preemptible 4-page writeback micro-windows whenever Fetch is idle.
 //   - UsePushRing=false (Step 1): leader snapshots consumer 0 into P-private
 //     snapshot with batched prefetch + .gpu wakeup fence + single
 //     fence.acq_rel.sys completion.
@@ -10857,6 +11820,12 @@ __global__ __launch_bounds__(kThreads, 1) void ukv_peer_fetch_nvls_fast_p16_kern
   constexpr uint64_t kActiveWindowNs = 200000ull;  // 200 us active window
   uint32_t round = 1u;
   uint64_t last_active_ns = 0ull;
+  uint32_t wb_round = 1u;
+  uint32_t wb_cursor = 0u;
+  uint32_t wb_barrier_step = 0u;
+  uint64_t dispatch_step = 1ull;
+  uint32_t fetch_streak = 0u;
+  constexpr uint32_t kMaxFetchStreak = 8u;
 
   auto service_clock_req = [&]() {
     if (args.nvls_clock_req != nullptr &&
@@ -10868,44 +11837,206 @@ __global__ __launch_bounds__(kThreads, 1) void ukv_peer_fetch_nvls_fast_p16_kern
   };
 
   if constexpr (UsePushRing) {
+    const bool wb_enabled = (args.wb_push_ring != nullptr);
     while (true) {
       const uint32_t slot_idx = (round - 1u) & UKV_PUSH_RING_MASK;
       const uint32_t lap = ((round - 1u) / UKV_PUSH_RING_SLOTS) + 1u;
       const UkvPushSlot* const slot = &args.push_ring->slots[slot_idx];
 
-      if (threadIdx.x == 0) {
-        uint32_t spin_cnt = 0u;
-        while (true) {
-          if (ukv_ldg_cg_s32(args.stop_flag) != 0) {
-            s_state = 1u;
-            break;
+      if (!wb_enabled) {
+        if (threadIdx.x == 0) {
+          uint32_t spin_cnt = 0u;
+          while (true) {
+            if (ukv_ldg_cg_s32(args.stop_flag) != 0) {
+              s_state = 1u;
+              break;
+            }
+            if (ukv_acquire_load_u32(&slot->publish_seq) >= round) {
+              s_state = 2u;
+              break;
+            }
+            if (leader && (spin_cnt & 63u) == 0u) {
+              service_clock_req();
+            }
+            ++spin_cnt;
+            const uint32_t sleep_ns =
+                (last_active_ns != 0ull &&
+                 (ukv_globaltimer() - last_active_ns) < kActiveWindowNs)
+                    ? kActivePollNs
+                    : idle_poll_ns;
+            __nanosleep(sleep_ns);
           }
-          if (ukv_acquire_load_u32(&slot->publish_seq) >= round) {
-            s_state = 2u;
-            break;
+          if (s_state == 2u) {
+            const uint64_t t_now = ukv_globaltimer();
+            last_active_ns = t_now;
+            if (leader && (trace_enabled || args.nvls_stats != nullptr)) {
+              args.slot_copy_start[slot_idx] = t_now;
+            }
           }
-          if (leader && (spin_cnt & 63u) == 0u) {
-            service_clock_req();
-          }
-          ++spin_cnt;
-          const uint32_t sleep_ns =
-              (last_active_ns != 0ull &&
-               (ukv_globaltimer() - last_active_ns) < kActiveWindowNs)
-                  ? kActivePollNs
-                  : idle_poll_ns;
-          __nanosleep(sleep_ns);
         }
-        if (s_state == 2u) {
-          const uint64_t t_now = ukv_globaltimer();
-          last_active_ns = t_now;
-          if (leader && (trace_enabled || args.nvls_stats != nullptr)) {
-            args.slot_copy_start[slot_idx] = t_now;
+      } else {
+        if (threadIdx.x == 0) {
+          if (leader) {
+            const uint32_t prev_slot_idx = (round - 2u) & UKV_PUSH_RING_MASK;
+            const uint32_t prev_lap =
+                ((round - 2u) / UKV_PUSH_RING_SLOTS) + 1u;
+            const uint32_t wb_slot_idx =
+                (wb_round - 1u) & UKV_WB_PUSH_RING_MASK;
+            const UkvWbPushSlot* const wb_slot =
+                &args.wb_push_ring->slots[wb_slot_idx];
+            uint32_t spin_cnt = 0u;
+            while (true) {
+              if (ukv_ldg_cg_s32(args.stop_flag) != 0) {
+                s_state = 1u;
+                break;
+              }
+              const bool fetch_ready =
+                  (ukv_acquire_load_u32(&slot->publish_seq) >= round);
+              // Starvation-free priority: Fetch ALWAYS wins while
+              // fetch_streak < kMaxFetchStreak; if a WB has been waiting across
+              // kMaxFetchStreak consecutive back-to-back Fetches with zero idle
+              // gap, admit 1 single 4-page micro-window so WB can never starve.
+              const bool try_wb_first =
+                  (!fetch_ready) || (fetch_streak >= kMaxFetchStreak);
+              if (try_wb_first &&
+                  (round == 1u ||
+                   ukv_acquire_gpu_load_u32(
+                       &args.slot_done_count[prev_slot_idx]) >=
+                       prev_lap * num_ctas)) {
+                if (ukv_acquire_load_u32(&wb_slot->publish_seq) >= wb_round) {
+                  const uint32_t req_fseq =
+                      ukv_ldg_cg_u32(&wb_slot->required_fetch_seq);
+                  const uint32_t done_fseq =
+                      ukv_acquire_gpu_load_u32(args.completed_fetch_seq);
+                  if (req_fseq == 0u ||
+                      ukv_completion_reached(done_fseq, req_fseq)) {
+                    s_state = 3u;
+                    fetch_streak = 0u;
+                    break;
+                  }
+                }
+              }
+              if (fetch_ready) {
+                s_state = 2u;
+                ++fetch_streak;
+                break;
+              }
+              if (spin_cnt == 0u) {
+                fetch_streak = 0u;
+              }
+              if ((spin_cnt & 63u) == 0u) {
+                service_clock_req();
+              }
+              ++spin_cnt;
+              const uint32_t sleep_ns =
+                  (last_active_ns != 0ull &&
+                   (ukv_globaltimer() - last_active_ns) < kActiveWindowNs)
+                      ? kActivePollNs
+                      : idle_poll_ns;
+              __nanosleep(sleep_ns);
+            }
+            ukv_release_gpu_store_u64(
+                args.wb_dispatch_word,
+                (dispatch_step << 4) | static_cast<uint64_t>(s_state));
+            if (s_state == 2u) {
+              const uint64_t t_now = ukv_globaltimer();
+              last_active_ns = t_now;
+              if (trace_enabled || args.nvls_stats != nullptr) {
+                args.slot_copy_start[slot_idx] = t_now;
+              }
+            } else if (s_state == 3u) {
+              last_active_ns = ukv_globaltimer();
+            }
+          } else {
+            while (true) {
+              const uint64_t w =
+                  ukv_acquire_gpu_load_u64(args.wb_dispatch_word);
+              if ((w >> 4) >= dispatch_step) {
+                s_state = static_cast<uint32_t>(w & 0xFu);
+                break;
+              }
+              const uint32_t sleep_ns =
+                  (last_active_ns != 0ull &&
+                   (ukv_globaltimer() - last_active_ns) < kActiveWindowNs)
+                      ? kActivePollNs
+                      : idle_poll_ns;
+              __nanosleep(sleep_ns);
+            }
+            if (s_state == 2u || s_state == 3u) {
+              last_active_ns = ukv_globaltimer();
+            }
           }
         }
+        ++dispatch_step;
       }
       __syncthreads();
       if (s_state == 1u) {
         return;
+      }
+      if (s_state == 3u) {
+        const uint32_t wb_slot_idx = (wb_round - 1u) & UKV_WB_PUSH_RING_MASK;
+        const UkvWbPushSlot* const wb_slot =
+            &args.wb_push_ring->slots[wb_slot_idx];
+        const uint64_t wb_t0 =
+            (leader && threadIdx.x == 0 && args.wb_stats != nullptr)
+                ? ukv_globaltimer()
+                : 0ull;
+        const uint32_t entry_count = ukv_nvls_wb_micro_window(
+            wb_slot, args.packed_base, args.packed_bytes, args.layer_offsets,
+            args.num_layers, args.frame_stride_bytes, args.payload_bytes,
+            args.consumer_controls[args.wb_owner_consumer], args.block_rows,
+            args.row_epochs, args.swapped_block_ring,
+            args.swapped_block_ring_capacity, wb_cursor);
+        ++wb_barrier_step;
+        wb_cursor += num_ctas;
+        const bool finished_slot = (wb_cursor >= entry_count);
+        if (finished_slot) {
+          wb_cursor = 0u;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+          const uint32_t arrived =
+              ukv_acq_rel_gpu_add_u32(args.wb_window_done_count, 1u) + 1u;
+          const uint32_t target = wb_barrier_step * num_ctas;
+          if (arrived == target) {
+            if (finished_slot) {
+              ukv_fence_acq_rel_sys();
+              ukv_release_store_u32(
+                  &args.consumer_controls[args.wb_owner_consumer]
+                       ->wb_consumed_seq,
+                  wb_round);
+            }
+            if (args.wb_stats != nullptr) {
+              atomicAdd(
+                  reinterpret_cast<unsigned long long*>(&args.wb_stats[2]),
+                  1ull);
+              if (finished_slot) {
+                atomicAdd(
+                    reinterpret_cast<unsigned long long*>(&args.wb_stats[0]),
+                    1ull);
+                atomicAdd(
+                    reinterpret_cast<unsigned long long*>(&args.wb_stats[1]),
+                    static_cast<unsigned long long>(entry_count));
+              }
+            }
+          }
+          while (ukv_acquire_gpu_load_u32(args.wb_window_done_count) < target) {
+            __nanosleep(16);
+          }
+          if (leader && args.wb_stats != nullptr) {
+            const uint64_t wb_t1 = ukv_globaltimer();
+            if (wb_t1 > wb_t0) {
+              atomicAdd(
+                  reinterpret_cast<unsigned long long*>(&args.wb_stats[3]),
+                  static_cast<unsigned long long>(wb_t1 - wb_t0));
+            }
+          }
+        }
+        if (finished_slot) {
+          ++wb_round;
+        }
+        __syncthreads();
+        continue;
       }
 
       const uint32_t fseq = slot->fetch_seq;
@@ -10960,6 +12091,9 @@ __global__ __launch_bounds__(kThreads, 1) void ukv_peer_fetch_nvls_fast_p16_kern
         const bool is_last = (arrived == lap * num_ctas);
         s_is_last_cta = is_last ? 1u : 0u;
         if (is_last) {
+          if (args.completed_fetch_seq != nullptr) {
+            ukv_release_gpu_store_u32(args.completed_fetch_seq, fseq);
+          }
           args.slot_next_page[slot_idx] = 0u;
           if (trace_enabled) {
             s_last_rows = args.slot_total_rows[slot_idx];
@@ -14121,11 +15255,27 @@ void ukv_detect_publish_map(
     const std::vector<int64_t>& multi_request_ptrs = {},
     const std::vector<int64_t>& multi_fetch_seqs = {}, int64_t flags = 0,
     int64_t push_ring_ptr = 0,
-    const std::vector<int64_t>& multi_push_ring_ptrs = {}) {
+    const std::vector<int64_t>& multi_push_ring_ptrs = {},
+    int64_t hot_max_swaps = 0, int64_t hot_protected_sink_pages = 2,
+    double hot_rel_threshold = 1.5, double hot_decay = 0.7,
+    int64_t hot_step = 0, int64_t hot_step_ptr = 0,
+    const c10::optional<torch::Tensor>& hot_page_heat_fp16 = c10::nullopt,
+    const c10::optional<torch::Tensor>& hot_page_last_step = c10::nullopt,
+    const c10::optional<torch::Tensor>& hot_req_slot_ids = c10::nullopt,
+    const c10::optional<torch::Tensor>& hot_req_gens = c10::nullopt,
+    const c10::optional<torch::Tensor>& hot_req_num_pages = c10::nullopt,
+    const c10::optional<torch::Tensor>& hot_swap_buf = c10::nullopt,
+    const c10::optional<torch::Tensor>& hot_swap_count = c10::nullopt,
+    const c10::optional<torch::Tensor>& hot_layer_fetch_seqs = c10::nullopt) {
+  const bool hot_wb_active =
+      (hot_max_swaps > 0 && hot_page_heat_fp16.has_value() &&
+       hot_page_last_step.has_value() && hot_swap_buf.has_value() &&
+       hot_swap_count.has_value());
   TORCH_CHECK(storage_block_size == 16,
               "detect_publish_map requires storage_block_size == 16");
-  TORCH_CHECK(full_pages_per_request <= 0,
-              "detect_publish_map requires full_pages_per_request <= 0");
+  TORCH_CHECK(full_pages_per_request <= 0 || hot_wb_active,
+              "detect_publish_map requires full_pages_per_request <= 0 "
+              "unless hot_wb is enabled");
   TORCH_CHECK(num_requests > 0 && num_requests <= UKV_MAX_BATCH_REQUESTS,
               "invalid num_requests");
   TORCH_CHECK(topk_indices.is_cuda() && topk_indices.dim() == 2 &&
@@ -14295,6 +15445,58 @@ void ukv_detect_publish_map(
     }
   }
 
+  if (hot_wb_active) {
+    TORCH_CHECK(hot_page_heat_fp16->is_cuda() &&
+                    hot_page_heat_fp16->is_contiguous() &&
+                    hot_page_heat_fp16->dim() == 3 &&
+                    hot_page_heat_fp16->element_size() == 2,
+                "hot_page_heat_fp16 must be contiguous CUDA 2-byte [L, slots, pages]");
+    TORCH_CHECK(hot_page_last_step->is_cuda() &&
+                    hot_page_last_step->is_contiguous() &&
+                    hot_page_last_step->sizes() == hot_page_heat_fp16->sizes() &&
+                    hot_page_last_step->element_size() == 4,
+                "hot_page_last_step must match hot_page_heat_fp16 shape (4-byte)");
+    TORCH_CHECK(hot_swap_buf->is_cuda() && hot_swap_buf->is_contiguous(),
+                "hot_swap_buf must be contiguous CUDA tensor");
+    ukv_check_int32(*hot_swap_count, "hot_swap_count");
+    a.hot_max_swaps = static_cast<int>(
+        std::min<int64_t>(hot_max_swaps, UKV_HOT_WB_MAX_SWAPS_PER_REQ));
+    a.hot_protected_sink_pages =
+        static_cast<int>(std::max<int64_t>(0, hot_protected_sink_pages));
+    a.hot_rel_threshold = static_cast<float>(hot_rel_threshold);
+    a.hot_decay = static_cast<float>(hot_decay);
+    a.hot_step = static_cast<uint32_t>(hot_step);
+    a.hot_step_ptr = reinterpret_cast<const uint32_t*>(hot_step_ptr);
+    a.hot_page_heat_fp16 =
+        reinterpret_cast<uint16_t*>(hot_page_heat_fp16->data_ptr());
+    a.hot_page_last_step =
+        reinterpret_cast<uint32_t*>(hot_page_last_step->data_ptr());
+    a.hot_heat_layer_stride = hot_page_heat_fp16->stride(0);
+    a.hot_heat_req_stride = hot_page_heat_fp16->stride(1);
+    a.hot_max_req_slots = static_cast<int>(hot_page_heat_fp16->size(1));
+    a.hot_req_slot_ids = hot_req_slot_ids.has_value()
+                             ? hot_req_slot_ids->const_data_ptr<int32_t>()
+                             : nullptr;
+    a.hot_req_gens = hot_req_gens.has_value()
+                         ? reinterpret_cast<const uint32_t*>(
+                               hot_req_gens->const_data_ptr<int32_t>())
+                         : nullptr;
+    a.hot_req_num_pages = hot_req_num_pages.has_value()
+                              ? hot_req_num_pages->const_data_ptr<int32_t>()
+                              : nullptr;
+    a.hot_swap_buf =
+        reinterpret_cast<UkvHotSwapRecord*>(hot_swap_buf->data_ptr());
+    a.hot_swap_count = hot_swap_count->data_ptr<int32_t>();
+    a.hot_layer_fetch_seqs =
+        hot_layer_fetch_seqs.has_value()
+            ? reinterpret_cast<uint32_t*>(
+                  hot_layer_fetch_seqs->data_ptr<int32_t>())
+            : nullptr;
+    a.hot_swap_capacity = static_cast<int>(
+        (hot_swap_buf->numel() * hot_swap_buf->element_size()) /
+        sizeof(UkvHotSwapRecord));
+  }
+
   int dev = 0;
   CHECK_CUDA(cudaGetDevice(&dev));
   a.stage_scratch = ukv_get_stage_scratch(dev);
@@ -14377,43 +15579,53 @@ void ukv_detect_publish_map(
 
 bool ukv_is_dpm_function(CUfunction fn) {
   static constexpr int kNumDpmFuncs = 12;
-  static const std::array<CUfunction, kNumDpmFuncs> kFuncs = []() {
-    const void* const syms[kNumDpmFuncs] = {
-        reinterpret_cast<const void*>(
-            ukv_detect_publish_map_p16_kernel<false, false, 512, 1>),
-        reinterpret_cast<const void*>(
-            ukv_detect_publish_map_p16_kernel<true, false, 512, 1>),
-        reinterpret_cast<const void*>(
-            ukv_detect_publish_map_p16_kernel<true, true, 512, 1>),
-        reinterpret_cast<const void*>(
-            ukv_detect_publish_map_p16_kernel<false, false, 1024, 1>),
-        reinterpret_cast<const void*>(
-            ukv_detect_publish_map_p16_kernel<true, false, 1024, 1>),
-        reinterpret_cast<const void*>(
-            ukv_detect_publish_map_p16_kernel<true, true, 1024, 1>),
-        reinterpret_cast<const void*>(
-            ukv_detect_publish_map_p16_kernel<false, false, 1024, 2>),
-        reinterpret_cast<const void*>(
-            ukv_detect_publish_map_p16_kernel<true, false, 1024, 2>),
-        reinterpret_cast<const void*>(
-            ukv_detect_publish_map_p16_kernel<true, true, 1024, 2>),
-        reinterpret_cast<const void*>(
-            ukv_detect_publish_map_p16_kernel<false, false, 1024, 3>),
-        reinterpret_cast<const void*>(
-            ukv_detect_publish_map_p16_kernel<true, false, 1024, 3>),
-        reinterpret_cast<const void*>(
-            ukv_detect_publish_map_p16_kernel<true, true, 1024, 3>),
-    };
-    std::array<CUfunction, kNumDpmFuncs> out{};
-    for (int i = 0; i < kNumDpmFuncs; ++i) {
-      cudaFunction_t handle = nullptr;
-      CHECK_CUDA(cudaGetFuncBySymbol(&handle, syms[i]));
-      out[i] = reinterpret_cast<CUfunction>(handle);
+  static const void* const kSyms[kNumDpmFuncs] = {
+      reinterpret_cast<const void*>(
+          ukv_detect_publish_map_p16_kernel<false, false, 512, 1>),
+      reinterpret_cast<const void*>(
+          ukv_detect_publish_map_p16_kernel<true, false, 512, 1>),
+      reinterpret_cast<const void*>(
+          ukv_detect_publish_map_p16_kernel<true, true, 512, 1>),
+      reinterpret_cast<const void*>(
+          ukv_detect_publish_map_p16_kernel<false, false, 1024, 1>),
+      reinterpret_cast<const void*>(
+          ukv_detect_publish_map_p16_kernel<true, false, 1024, 1>),
+      reinterpret_cast<const void*>(
+          ukv_detect_publish_map_p16_kernel<true, true, 1024, 1>),
+      reinterpret_cast<const void*>(
+          ukv_detect_publish_map_p16_kernel<false, false, 1024, 2>),
+      reinterpret_cast<const void*>(
+          ukv_detect_publish_map_p16_kernel<true, false, 1024, 2>),
+      reinterpret_cast<const void*>(
+          ukv_detect_publish_map_p16_kernel<true, true, 1024, 2>),
+      reinterpret_cast<const void*>(
+          ukv_detect_publish_map_p16_kernel<false, false, 1024, 3>),
+      reinterpret_cast<const void*>(
+          ukv_detect_publish_map_p16_kernel<true, false, 1024, 3>),
+      reinterpret_cast<const void*>(
+          ukv_detect_publish_map_p16_kernel<true, true, 1024, 3>),
+  };
+  int dev = 0;
+  CHECK_CUDA(cudaGetDevice(&dev));
+  static std::mutex mu;
+  static std::unordered_map<int, std::array<CUfunction, kNumDpmFuncs>> by_dev;
+  std::array<CUfunction, kNumDpmFuncs> funcs{};
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = by_dev.find(dev);
+    if (it != by_dev.end()) {
+      funcs = it->second;
+    } else {
+      for (int i = 0; i < kNumDpmFuncs; ++i) {
+        cudaFunction_t handle = nullptr;
+        CHECK_CUDA(cudaGetFuncBySymbol(&handle, kSyms[i]));
+        funcs[i] = reinterpret_cast<CUfunction>(handle);
+      }
+      by_dev.emplace(dev, funcs);
     }
-    return out;
-  }();
+  }
   for (int i = 0; i < kNumDpmFuncs; ++i) {
-    if (fn == kFuncs[i]) {
+    if (fn == funcs[i]) {
       return true;
     }
   }
@@ -15152,6 +16364,155 @@ std::vector<int64_t> ukv_read_control(int64_t control_ptr) {
           static_cast<int64_t>(host.fault_detail)};
 }
 
+std::vector<int64_t> ukv_read_wb_control(int64_t control_ptr) {
+  TORCH_CHECK(control_ptr != 0, "control_ptr must be non-zero");
+  FetchControl host{};
+  CHECK_CUDA(cudaMemcpy(&host, reinterpret_cast<void*>(control_ptr),
+                        sizeof(host), cudaMemcpyDeviceToHost));
+  return {static_cast<int64_t>(host.wb_push_seq),
+          static_cast<int64_t>(host.wb_consumed_seq),
+          static_cast<int64_t>(host.fault_code),
+          static_cast<int64_t>(host.fault_detail)};
+}
+
+__global__ void ukv_wait_wb_drained_kernel(FetchControl* __restrict__ control,
+                                           int timeout_iters) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  const uint32_t target = ukv_acquire_load_u32(&control->wb_push_seq);
+  if (target == 0u) return;
+  int iter = 0;
+  while (true) {
+    const uint32_t consumed = ukv_acquire_load_u32(&control->wb_consumed_seq);
+    if (ukv_completion_reached(consumed, target)) {
+      return;
+    }
+    if (ukv_acquire_load_u32(
+            reinterpret_cast<const uint32_t*>(&control->fault_code)) !=
+        static_cast<uint32_t>(UKV_FAULT_NONE)) {
+      return;
+    }
+    if (timeout_iters > 0 && ++iter >= timeout_iters) {
+      ukv_raise_fault(control, UKV_FAULT_DECODE_COMPLETION_TIMEOUT,
+                      static_cast<int32_t>(target));
+      return;
+    }
+    __nanosleep(64);
+  }
+}
+
+void ukv_wait_wb_drained(int64_t control_ptr, int64_t timeout_iters) {
+  TORCH_CHECK(control_ptr != 0, "control_ptr must be non-zero");
+  ukv_wait_wb_drained_kernel<<<1, 1, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<FetchControl*>(control_ptr),
+      static_cast<int>(timeout_iters));
+  CHECK_CUDA(cudaGetLastError());
+}
+
+// Phase 1 standalone GPU push kernel: pushes [entry_count] victim pages from
+// Decode HBM into P-local UkvWritebackPushRing over NVLink and rings doorbell.
+__global__ void ukv_push_wb_slot_kernel(
+    UkvWritebackPushRing* __restrict__ wb_ring,
+    FetchControl* __restrict__ control, uint32_t layer_index,
+    uint32_t required_fetch_seq, uint32_t entry_count,
+    const int64_t* __restrict__ entries_i64,  // [entry_count, 4]: req_id, gen, vic_lp, inc_lp
+    const uint8_t* __restrict__ payloads,     // [entry_count, UKV_WB_PUSH_PAGE_BYTES]
+    uint32_t payload_bytes, uint32_t* __restrict__ done_counter) {
+  __shared__ uint32_t s_wb_seq;
+  if (threadIdx.x == 0) {
+    const uint32_t prev_seq = control->wb_push_seq;
+    const uint32_t next_seq = prev_seq + 1u;
+    if (blockIdx.x == 0) {
+      while ((next_seq - ukv_acquire_load_u32(&control->wb_consumed_seq)) >
+             static_cast<uint32_t>(UKV_WB_PUSH_RING_SLOTS)) {
+        if (control->fault_code != UKV_FAULT_NONE) break;
+        __nanosleep(32);
+      }
+      ukv_release_gpu_store_u32(done_counter + 1, next_seq);
+    } else {
+      while (ukv_acquire_gpu_load_u32(done_counter + 1) < next_seq) {
+        __nanosleep(16);
+      }
+    }
+    s_wb_seq = next_seq;
+  }
+  __syncthreads();
+
+  const uint32_t next_seq = s_wb_seq;
+  const uint32_t slot_idx = (next_seq - 1u) & UKV_WB_PUSH_RING_MASK;
+  UkvWbPushSlot* const slot = &wb_ring->slots[slot_idx];
+  const uint32_t n_vecs = payload_bytes >> 4;
+
+  for (uint32_t e = blockIdx.x; e < entry_count; e += gridDim.x) {
+    if (threadIdx.x == 0) {
+      UkvWbPushEntry ent{};
+      ent.prefill_request_id = static_cast<uint64_t>(entries_i64[e * 4 + 0]);
+      ent.request_generation = static_cast<uint32_t>(entries_i64[e * 4 + 1]);
+      ent.victim_logical_page_id = static_cast<uint32_t>(entries_i64[e * 4 + 2]);
+      ent.incoming_logical_page_id =
+          static_cast<uint32_t>(entries_i64[e * 4 + 3]);
+      slot->entries[e] = ent;
+    }
+    const uint4* __restrict__ src = reinterpret_cast<const uint4*>(
+        payloads + static_cast<size_t>(e) * payload_bytes);
+    uint4* __restrict__ dst = reinterpret_cast<uint4*>(
+        slot->payloads + static_cast<size_t>(e) * UKV_WB_PUSH_PAGE_BYTES);
+    for (uint32_t v = threadIdx.x; v < n_vecs; v += blockDim.x) {
+      dst[v] = src[v];
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    ukv_fence_acq_rel_sys();
+    const uint32_t arrived = ukv_acq_rel_gpu_add_u32(done_counter, 1u) + 1u;
+    if (arrived == gridDim.x) {
+      *done_counter = 0u;
+      slot->layer_index = layer_index;
+      slot->entry_count = entry_count;
+      slot->required_fetch_seq = required_fetch_seq;
+      control->wb_push_seq = next_seq;
+      ukv_fence_acq_rel_sys();
+      ukv_release_store_u32(&slot->publish_seq, next_seq);
+    }
+  }
+}
+
+void ukv_push_wb_slot(int64_t wb_ring_ptr, int64_t control_ptr,
+                      int64_t layer_index, int64_t required_fetch_seq,
+                      const torch::Tensor& entries_i64,
+                      const torch::Tensor& payloads_u8,
+                      const torch::Tensor& scratch_u32, int64_t num_ctas) {
+  TORCH_CHECK(wb_ring_ptr != 0 && control_ptr != 0,
+              "wb_ring_ptr and control_ptr must be non-zero");
+  TORCH_CHECK(entries_i64.is_cuda() && entries_i64.is_contiguous() &&
+                  entries_i64.scalar_type() == torch::kInt64 &&
+                  entries_i64.dim() == 2 && entries_i64.size(1) == 4,
+              "entries_i64 must be CUDA contiguous int64 [N, 4]");
+  const int64_t n = entries_i64.size(0);
+  TORCH_CHECK(n >= 0 && n <= UKV_WB_PUSH_MAX_ENTRIES,
+              "entry_count out of range: ", n);
+  TORCH_CHECK(payloads_u8.is_cuda() && payloads_u8.is_contiguous() &&
+                  payloads_u8.scalar_type() == torch::kUInt8 &&
+                  payloads_u8.dim() == 2 && payloads_u8.size(0) == n &&
+                  payloads_u8.size(1) <=
+                      static_cast<int64_t>(UKV_WB_PUSH_PAGE_BYTES) &&
+                  (payloads_u8.size(1) % 16) == 0,
+              "payloads_u8 must be CUDA contiguous uint8 [N, page_bytes]");
+  TORCH_CHECK(scratch_u32.is_cuda() && scratch_u32.is_contiguous() &&
+                  scratch_u32.numel() >= 2,
+              "scratch_u32 must be CUDA tensor with >= 2 int32 elements");
+  const int ctas =
+      static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(num_ctas, 16)));
+  ukv_push_wb_slot_kernel<<<ctas, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<UkvWritebackPushRing*>(wb_ring_ptr),
+      reinterpret_cast<FetchControl*>(control_ptr),
+      static_cast<uint32_t>(layer_index),
+      static_cast<uint32_t>(required_fetch_seq), static_cast<uint32_t>(n),
+      entries_i64.data_ptr<int64_t>(), payloads_u8.data_ptr<uint8_t>(),
+      static_cast<uint32_t>(payloads_u8.size(1)),
+      reinterpret_cast<uint32_t*>(scratch_u32.data_ptr<int32_t>()));
+  CHECK_CUDA(cudaGetLastError());
+}
+
 void ukv_publish_writeback_descriptor(
     int64_t descriptor_ptr, int64_t descriptor_slots, int64_t descriptor_slot,
     int64_t layer_index, int64_t required_fetch_seq, int64_t writeback_seq,
@@ -15306,6 +16667,12 @@ struct UkvWorker {
   uint32_t* nvls_slot_done_count = nullptr;
   uint32_t* nvls_slot_total_rows = nullptr;
   uint64_t* nvls_slot_copy_start = nullptr;
+  // Phase 1 shared 4-CTA writeback push ring + coordination state.
+  UkvWritebackPushRing* wb_push_ring = nullptr;
+  uint64_t* nvls_wb_dispatch_word = nullptr;
+  uint32_t* nvls_wb_window_done = nullptr;
+  uint32_t* nvls_completed_fetch_seq = nullptr;
+  uint64_t* nvls_wb_stats = nullptr;
 
   // Array-position LRU: the slot index *is* the identity, so eviction is a
   // position choice and no separate handle namespace is needed.
@@ -16228,7 +17595,9 @@ void ukv_prefill_start_nvls_worker(
     int64_t max_pages_per_request, int64_t persistent_ctas, bool conserve_pool,
     int64_t row_metadata_max_bytes, int64_t row_page_rows,
     int64_t row_value_bytes, int64_t row_scale_bytes, bool staging_token_rows,
-    int64_t gather_grace_us) {
+    int64_t gather_grace_us, int64_t wb_owner_consumer,
+    bool enable_wb_push_ring, int64_t swapped_block_ring_ptr,
+    int64_t swapped_block_ring_capacity) {
 #if !defined(UKV_ENABLE_TMA)
   TORCH_CHECK(false, "NVLS multicast worker requires SM90+ build");
 #else
@@ -16574,6 +17943,50 @@ void ukv_prefill_start_nvls_worker(
     } else {
       args.use_push_ring = 0;
     }
+    const char* hot_wb_env = getenv("UNIFIED_KV_NVLS_HOT_WB");
+    const bool hot_wb_req =
+        enable_wb_push_ring ||
+        (hot_wb_env != nullptr && hot_wb_env[0] != '\0' && hot_wb_env[0] != '0');
+    if (hot_wb_req && args.use_push_ring != 0 && conserve_pool) {
+      TORCH_CHECK(payload_bytes <= static_cast<int64_t>(UKV_WB_PUSH_PAGE_BYTES),
+                  "NVLS hot-WB payload_bytes exceeds UKV_WB_PUSH_PAGE_BYTES");
+      TORCH_CHECK(
+          (swapped_block_ring_ptr == 0) == (swapped_block_ring_capacity == 0),
+          "swapped_block_ring_ptr and capacity must both be set or zero");
+      const int owner_c =
+          (wb_owner_consumer >= 0 && wb_owner_consumer < K)
+              ? static_cast<int>(wb_owner_consumer)
+              : static_cast<int>(prefill_device % K);
+      g_worker.wb_push_ring = reinterpret_cast<UkvWritebackPushRing*>(
+          ukv_alloc_device(static_cast<int64_t>(sizeof(UkvWritebackPushRing)),
+                           prefill_device));
+      ukv_arena_alloc(&g_worker.nvls_wb_dispatch_word, sizeof(uint64_t));
+      CHECK_CUDA(cudaMemsetAsync(g_worker.nvls_wb_dispatch_word, 0,
+                                 sizeof(uint64_t), g_worker.ctrl_stream));
+      ukv_arena_alloc(&g_worker.nvls_wb_window_done, sizeof(uint32_t));
+      CHECK_CUDA(cudaMemsetAsync(g_worker.nvls_wb_window_done, 0,
+                                 sizeof(uint32_t), g_worker.ctrl_stream));
+      ukv_arena_alloc(&g_worker.nvls_completed_fetch_seq, sizeof(uint32_t));
+      CHECK_CUDA(cudaMemsetAsync(g_worker.nvls_completed_fetch_seq, 0,
+                                 sizeof(uint32_t), g_worker.ctrl_stream));
+      ukv_arena_alloc(&g_worker.nvls_wb_stats, 4 * sizeof(uint64_t));
+      CHECK_CUDA(cudaMemsetAsync(g_worker.nvls_wb_stats, 0,
+                                 4 * sizeof(uint64_t), g_worker.ctrl_stream));
+      g_worker.swapped_block_ring =
+          reinterpret_cast<int32_t*>(swapped_block_ring_ptr);
+      g_worker.swapped_block_ring_capacity =
+          static_cast<uint32_t>(swapped_block_ring_capacity);
+      args.wb_push_ring = g_worker.wb_push_ring;
+      args.wb_dispatch_word = g_worker.nvls_wb_dispatch_word;
+      args.wb_window_done_count = g_worker.nvls_wb_window_done;
+      args.completed_fetch_seq = g_worker.nvls_completed_fetch_seq;
+      args.wb_stats = g_worker.nvls_wb_stats;
+      args.wb_owner_consumer = owner_c;
+      args.block_rows = g_worker.block_rows;
+      args.row_epochs = g_worker.row_epochs;
+      args.swapped_block_ring = g_worker.swapped_block_ring;
+      args.swapped_block_ring_capacity = g_worker.swapped_block_ring_capacity;
+    }
     CHECK_CUDA(cudaStreamSynchronize(g_worker.ctrl_stream));
     args.push_ring = g_worker.push_ring;
     args.slot_next_page = g_worker.nvls_slot_next_page;
@@ -16648,6 +18061,33 @@ int64_t ukv_prefill_nvls_push_ring_ptr() {
 
 int64_t ukv_push_ring_bytes() {
   return static_cast<int64_t>(sizeof(UkvPushRing));
+}
+
+int64_t ukv_prefill_nvls_wb_push_ring_ptr() {
+  std::lock_guard<std::mutex> lock(g_worker_mutex);
+  if (!g_worker.running || g_worker.wb_push_ring == nullptr) {
+    return 0;
+  }
+  return reinterpret_cast<int64_t>(g_worker.wb_push_ring);
+}
+
+int64_t ukv_wb_push_ring_bytes() {
+  return static_cast<int64_t>(sizeof(UkvWritebackPushRing));
+}
+
+std::vector<int64_t> ukv_prefill_nvls_wb_stats() {
+  std::lock_guard<std::mutex> lock(g_worker_mutex);
+  if (!g_worker.running || g_worker.nvls_wb_stats == nullptr) {
+    return {0, 0, 0, 0};
+  }
+  const at::cuda::CUDAGuard guard(
+      static_cast<c10::DeviceIndex>(g_worker.prefill_device));
+  uint64_t host[4] = {0, 0, 0, 0};
+  CHECK_CUDA(cudaMemcpyAsync(host, g_worker.nvls_wb_stats, sizeof(host),
+                             cudaMemcpyDeviceToHost, g_worker.ctrl_stream));
+  CHECK_CUDA(cudaStreamSynchronize(g_worker.ctrl_stream));
+  return {static_cast<int64_t>(host[0]), static_cast<int64_t>(host[1]),
+          static_cast<int64_t>(host[2]), static_cast<int64_t>(host[3])};
 }
 
 std::tuple<int64_t, int64_t, int64_t, int64_t> ukv_prefill_nvls_stats() {
@@ -17283,6 +18723,11 @@ void ukv_prefill_stop_worker() {
   maybe_free(g_worker.nvls_slot_done_count);
   maybe_free(g_worker.nvls_slot_total_rows);
   maybe_free(g_worker.nvls_slot_copy_start);
+  maybe_free(g_worker.wb_push_ring);
+  maybe_free(g_worker.nvls_wb_dispatch_word);
+  maybe_free(g_worker.nvls_wb_window_done);
+  maybe_free(g_worker.nvls_completed_fetch_seq);
+  maybe_free(g_worker.nvls_wb_stats);
 #if defined(UKV_ENABLE_TMA)
   maybe_free(g_worker.source_descriptors);
   maybe_free(g_worker.staging_descriptor);
@@ -18021,6 +19466,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("snapshot_control", &ukv_snapshot_control, py::arg("control_ptr"),
         py::arg("pinned_ptr"));
   m.def("read_control", &ukv_read_control, py::arg("control_ptr"));
+  m.def("read_wb_control", &ukv_read_wb_control, py::arg("control_ptr"));
+  m.def("wait_wb_drained", &ukv_wait_wb_drained, py::arg("control_ptr"),
+        py::arg("timeout_iters") = 0);
+  m.def("push_wb_slot", &ukv_push_wb_slot, py::arg("wb_ring_ptr"),
+        py::arg("control_ptr"), py::arg("layer_index"),
+        py::arg("required_fetch_seq"), py::arg("entries_i64"),
+        py::arg("payloads_u8"), py::arg("scratch_u32"),
+        py::arg("num_ctas") = 4);
   m.def("publish_writeback_descriptor", &ukv_publish_writeback_descriptor,
         py::arg("descriptor_ptr"), py::arg("descriptor_slots"),
         py::arg("descriptor_slot"), py::arg("layer_index"),
@@ -18067,7 +19520,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("conserve_pool") = false, py::arg("row_metadata_max_bytes") = 0,
         py::arg("row_page_rows") = 0, py::arg("row_value_bytes") = 0,
         py::arg("row_scale_bytes") = 0, py::arg("staging_token_rows") = false,
-        py::arg("gather_grace_us") = 200);
+        py::arg("gather_grace_us") = 200, py::arg("wb_owner_consumer") = -1,
+        py::arg("enable_wb_push_ring") = false,
+        py::arg("swapped_block_ring_ptr") = 0,
+        py::arg("swapped_block_ring_capacity") = 0);
   m.def("prefill_nvls_stats", &ukv_prefill_nvls_stats);
   m.def("prefill_nvls_stats_detail", &ukv_prefill_nvls_stats_detail);
   m.def("prefill_nvls_trace_layout", &ukv_prefill_nvls_trace_layout);
@@ -18076,6 +19532,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("prefill_nvls_clock_anchor", &ukv_prefill_nvls_clock_anchor);
   m.def("prefill_nvls_push_ring_ptr", &ukv_prefill_nvls_push_ring_ptr);
   m.def("push_ring_bytes", &ukv_push_ring_bytes);
+  m.def("prefill_nvls_wb_push_ring_ptr", &ukv_prefill_nvls_wb_push_ring_ptr);
+  m.def("wb_push_ring_bytes", &ukv_wb_push_ring_bytes);
+  m.def("prefill_nvls_wb_stats", &ukv_prefill_nvls_wb_stats);
   m.def("prefill_install_request", &ukv_prefill_install_request,
         py::arg("prefill_request_id"), py::arg("block_rows"),
         py::arg("request_generation") = 0);
@@ -18163,7 +19622,28 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("multi_request_ptrs") = std::vector<int64_t>{},
         py::arg("multi_fetch_seqs") = std::vector<int64_t>{},
         py::arg("flags") = 0, py::arg("push_ring_ptr") = 0,
-        py::arg("multi_push_ring_ptrs") = std::vector<int64_t>{});
+        py::arg("multi_push_ring_ptrs") = std::vector<int64_t>{},
+        py::arg("hot_max_swaps") = 0,
+        py::arg("hot_protected_sink_pages") = 2,
+        py::arg("hot_rel_threshold") = 1.5, py::arg("hot_decay") = 0.7,
+        py::arg("hot_step") = 0, py::arg("hot_step_ptr") = 0,
+        py::arg("hot_page_heat_fp16") = py::none(),
+        py::arg("hot_page_last_step") = py::none(),
+        py::arg("hot_req_slot_ids") = py::none(),
+        py::arg("hot_req_gens") = py::none(),
+        py::arg("hot_req_num_pages") = py::none(),
+        py::arg("hot_swap_buf") = py::none(),
+        py::arg("hot_swap_count") = py::none(),
+        py::arg("hot_layer_fetch_seqs") = py::none());
+  m.def("hot_swap_record_bytes", &ukv_hot_swap_record_bytes);
+  m.def("hot_swap_and_push_wb", &ukv_hot_swap_and_push_wb,
+        py::arg("swap_buf"), py::arg("swap_count"),
+        py::arg("kv_cache"), py::arg("block_table"), py::arg("layer_index"),
+        py::arg("staging_ptrs"), py::arg("wb_push_ring_ptrs"),
+        py::arg("control_ptrs"), py::arg("wb_scratch"),
+        py::arg("prev_layer_fetch_seqs") = py::none(),
+        py::arg("page_bytes") = 10496, py::arg("row_bytes") = 656,
+        py::arg("wb_ctas") = 8, py::arg("slot_wait_iters") = 50000000);
   m.def("fused_publish_node", &ukv_fused_publish_node, py::arg("graph"));
   m.def("fused_map_node", &ukv_fused_map_node, py::arg("graph"));
   m.def("find_all_dpm_nodes", &ukv_find_all_dpm_nodes, py::arg("graph"));

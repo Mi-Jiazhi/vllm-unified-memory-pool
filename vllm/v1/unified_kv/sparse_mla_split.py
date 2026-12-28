@@ -1355,7 +1355,15 @@ class SparseMLAUnifiedKVDecoder:
         flush_patches()
 
         config = get_unified_kv_config()
-        if config.conserve_pool:
+        pf_session = getattr(provider, "_peer_fetch", None)
+        nvls_hot_wb_active = bool(
+            config.nvls_hot_wb
+            and config.conserve_pool
+            and config.hot_max_swaps > 0
+            and pf_session is not None
+            and getattr(pf_session, "nvls_hot_wb_ready", False)
+        )
+        if config.conserve_pool and not nvls_hot_wb_active:
             # This layer's previous writebacks must have landed on the
             # producer before detect reads the block table: a page whose swap
             # is still in flight reads as remote, and fetching it names a row
@@ -1387,7 +1395,11 @@ class SparseMLAUnifiedKVDecoder:
 
         from vllm.v1.unified_kv.writeback_worker import get_bg_copy_worker
 
-        bg_copy_worker = get_bg_copy_worker() if config.conserve_pool else None
+        bg_copy_worker = (
+            get_bg_copy_worker()
+            if (config.conserve_pool and not nvls_hot_wb_active)
+            else None
+        )
         admission_pipeline = None
         plan_pipeline = None
         if config.worker_page_placement and config.worker_placement_fast_path:
@@ -1402,10 +1414,10 @@ class SparseMLAUnifiedKVDecoder:
                     )
 
                     admission_pipeline = get_admission_pipeline(ukv.worker_lru)
-            elif getattr(
-                getattr(provider, "_peer_fetch", None), "ready", False
-            ) and not getattr(
-                getattr(provider, "_peer_fetch", None), "is_multi_producer", False
+            elif (
+                not nvls_hot_wb_active
+                and getattr(pf_session, "ready", False)
+                and not getattr(pf_session, "is_multi_producer", False)
             ):
                 from vllm.v1.unified_kv.worker_placement import (
                     get_conserve_admission_pipeline,
@@ -1419,7 +1431,9 @@ class SparseMLAUnifiedKVDecoder:
         # With row-masked fetches (copy_mode 9) only the pages admission may
         # install need to be staged whole: the hot planner only ever takes
         # the hot_max_swaps hottest misses, the LRU planner any of them.
-        if plan_pipeline is None and admission_pipeline is None:
+        if nvls_hot_wb_active:
+            full_pages_per_request = config.hot_max_swaps
+        elif plan_pipeline is None and admission_pipeline is None:
             full_pages_per_request = 0
         elif config.eviction_policy == "hot" and config.hot_max_swaps > 0:
             full_pages_per_request = config.hot_max_swaps
@@ -1531,7 +1545,7 @@ class SparseMLAUnifiedKVDecoder:
                     and reservation.row_masks
                     and not reservation.counts
                     and reservation.grouping_pages_cap == 0
-                    and reservation.full_pages_per_request <= 0
+                    and (reservation.full_pages_per_request <= 0 or nvls_hot_wb_active)
                     and dpm_rows_per_req in (1, 2, 3)
                     and getattr(reservation.session, "token_rows", False)
                     and hasattr(reservation.session._ext, "can_detect_publish_map")
@@ -1600,6 +1614,45 @@ class SparseMLAUnifiedKVDecoder:
                                 != "1"
                             ):
                                 dpm_flags |= _DPM_FLAG_SKIP_TB_STATS
+                        hot_wb_kwargs: dict[str, Any] | None = None
+                        if nvls_hot_wb_active:
+                            hot_ws = reservation.session.get_hot_wb_workspace(
+                                max_pages=int(block_table.shape[1]),
+                            )
+                            from vllm.v1.unified_kv.full_step_graph import (
+                                is_full_step_capturing,
+                            )
+
+                            if not is_full_step_capturing() and (
+                                reservation.layer_index == 0
+                                or hot_ws._host_step == 0
+                            ):
+                                prompt_pages_list = [
+                                    int(p)
+                                    for p in (
+                                        getattr(ukv, "prompt_logical_pages", None) or ()
+                                    )
+                                ] or None
+                                hot_ws.prepare_step(
+                                    prefill_request_ids=[
+                                        int(x)
+                                        for x in reservation.prefill_request_ids.tolist()
+                                    ],
+                                    request_generations=getattr(
+                                        ukv, "request_generations", None
+                                    ),
+                                    prompt_logical_pages=prompt_pages_list,
+                                    fallback_pages=int(block_table.shape[1]),
+                                    advance_step=True,
+                                )
+                            hot_wb_kwargs = hot_ws.dpm_hot_wb_kwargs(
+                                layer_index=reservation.layer_index,
+                                num_requests=reservation.num_requests,
+                                hot_max_swaps=config.hot_max_swaps,
+                                hot_threshold=config.hot_threshold,
+                                hot_decay=config.hot_decay,
+                                protected_sink_pages=2,
+                            )
                         reservation.detect_publish_map_args = {
                             "block_table": block_table,
                             "token_to_req": ukv.token_to_req,
@@ -1610,6 +1663,7 @@ class SparseMLAUnifiedKVDecoder:
                             "token_buffer_args": token_buffer_args,
                             "active_pages": dpm_active_pages,
                             "flags": dpm_flags,
+                            "hot_wb_kwargs": hot_wb_kwargs,
                         }
                         use_dpm = True
                 if use_dpm:
@@ -2229,6 +2283,16 @@ class SparseMLAUnifiedKVDecoder:
                 )
 
                 full_ctx = get_full_step_capture_context()
+                hot_wb_cfg = cfg
+                hot_wb_in_seg = bool(
+                    hot_wb_cfg.nvls_hot_wb
+                    and hot_wb_cfg.conserve_pool
+                    and hot_wb_cfg.hot_max_swaps > 0
+                    and session is not None
+                    and getattr(session, "nvls_hot_wb_ready", False)
+                    and fused_launch is not None
+                    and fused_launch.single_node_dpm
+                )
 
                 def segment() -> None:
                     overlap_io = (
@@ -2274,9 +2338,53 @@ class SparseMLAUnifiedKVDecoder:
                             io.pre()
                             if mla_bs_chan is None:
                                 self._padded_q(q)
+                    hot_wb_join_ev = None
+                    hot_wb_cur_payload = None
+                    if hot_wb_in_seg:
+                        assert session is not None and fused_launch is not None
+                        hot_ws = session.get_hot_wb_workspace(
+                            max_pages=int(block_table.shape[1]),
+                        )
+                        cur_layer_idx = int(fused_launch.reservation.layer_index)
+                        hot_wb_cur_payload = {
+                            "ws": hot_ws,
+                            "layer_index": cur_layer_idx,
+                            "kv_cache": local_cache,
+                            "block_table": block_table,
+                            "session": session,
+                            "num_requests": int(fused_launch.reservation.num_requests),
+                            "hot_max_swaps": int(hot_wb_cfg.hot_max_swaps),
+                            "wb_ctas_override": int(hot_wb_cfg.nvls_hot_wb_ctas),
+                        }
+                        if full_ctx is not None:
+                            main_s = _current_stream(q.device.index)
+                            ev_dpm, ev_wb = hot_ws.events_for_layer(cur_layer_idx)
+                            ev_dpm.record(main_s)
+                            prev_wb = full_ctx.take_pending_hot_wb()
+                            if prev_wb is not None:
+                                hot_ws.wb_stream.wait_event(ev_dpm)
+                                with torch.cuda.stream(hot_ws.wb_stream):
+                                    hot_ws.launch_swap_and_push(
+                                        layer_index=prev_wb["layer_index"],
+                                        kv_cache=prev_wb["kv_cache"],
+                                        block_table=prev_wb["block_table"],
+                                        session=prev_wb["session"],
+                                        num_requests=prev_wb["num_requests"],
+                                        hot_max_swaps=prev_wb["hot_max_swaps"],
+                                        wb_ctas_override=prev_wb["wb_ctas_override"],
+                                    )
+                                    ev_wb.record(hot_ws.wb_stream)
+                                hot_wb_join_ev = ev_wb
+                            full_ctx.set_pending_hot_wb(hot_wb_cur_payload)
                     from vllm.v1.unified_kv.nvls_p2p_bcast import join_nvls_p2p_bcast
 
                     join_nvls_p2p_bcast(q.device.index)
+                    if hot_wb_join_ev is not None:
+                        # Zero-wave-quantization window: run 1-CTA wait_completion
+                        # concurrently with wb_stream(L-1), then join wb_stream
+                        # strictly BEFORE launching 78-SM FlashMLA_L!
+                        session.wait_completion_in_stream()
+                        _current_stream(q.device.index).wait_event(hot_wb_join_ev)
                     if mla_bs_chan is not None:
                         assert mla_bs_starts is not None
                         head_to_batch_a2a(mla_bs_chan, q, mla_bs_starts)
@@ -2300,7 +2408,8 @@ class SparseMLAUnifiedKVDecoder:
                                 att_local_indices,
                                 att_local_lengths,
                             )
-                            session.wait_completion_in_stream()
+                            if hot_wb_join_ev is None:
+                                session.wait_completion_in_stream()
                             if remote_scratch is not None:
                                 remote_attn_merge(
                                     q_padded,
@@ -2323,7 +2432,25 @@ class SparseMLAUnifiedKVDecoder:
                                     *local, *remote, None, out=merged
                                 )
                     else:
-                        session.wait_completion_in_stream()
+                        if hot_wb_join_ev is None:
+                            session.wait_completion_in_stream()
+                    if (
+                        hot_wb_in_seg
+                        and full_ctx is None
+                        and hot_wb_cur_payload is not None
+                    ):
+                        # Per-layer segment/eager fallback: FlashMLA_L has
+                        # finished reading kv_cache[L] and staging[L], so run
+                        # layer L's swap+push inline in the same stream/graph.
+                        hot_wb_cur_payload["ws"].launch_swap_and_push(
+                            layer_index=hot_wb_cur_payload["layer_index"],
+                            kv_cache=hot_wb_cur_payload["kv_cache"],
+                            block_table=hot_wb_cur_payload["block_table"],
+                            session=hot_wb_cur_payload["session"],
+                            num_requests=hot_wb_cur_payload["num_requests"],
+                            hot_max_swaps=hot_wb_cur_payload["hot_max_swaps"],
+                            wb_ctas_override=hot_wb_cur_payload["wb_ctas_override"],
+                        )
                     if mla_bs_chan is not None:
                         assert mla_bs_starts is not None
                         batch_to_head_a2a(
