@@ -1,0 +1,289 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>P2 独立 prefill + P1 导入交接：实现与 2P1D 实测报告</title><style>body{font:14.5px/1.75 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;max-width:1000px;margin:28px auto;padding:0 24px;color:#1f2328}
+h1{font-size:24px;margin-bottom:4px} h2{font-size:19px;border-bottom:1px solid #d0d7de;padding-bottom:5px;margin-top:44px} h3{font-size:16px;margin-top:26px} h4{font-size:14.5px;margin:18px 0 6px}
+.sub{color:#57606a;font-size:13px}
+.tldr{background:#f0f7ff;border-left:4px solid #0969da;padding:10px 18px;margin:16px 0}
+.warn{background:#fff8e6;border-left:4px solid #d4a72c;padding:10px 18px;margin:16px 0}
+.ok{background:#effaf1;border-left:4px solid #2da44e;padding:10px 18px;margin:16px 0}
+.eq{background:#f6f8fa;padding:8px 14px;border-radius:6px;font-family:ui-monospace,Menlo,monospace;font-size:13px;margin:8px 0;white-space:pre-wrap}
+table{border-collapse:collapse;margin:10px 0;font-size:13px} th,td{border:1px solid #d0d7de;padding:4px 8px;text-align:right;vertical-align:top}
+th{background:#f6f8fa} td.l,th.l{text-align:left} td.sig{background:#effaf1} td.bad{background:#fff1f0} small{color:#57606a}
+pre{background:#f6f8fa;padding:10px 14px;border-radius:6px;font-size:12px;overflow-x:auto} code{background:#f6f8fa;padding:1px 4px;border-radius:3px;font-size:12.5px}
+.fig{border:1px solid #eaeef2;border-radius:6px;padding:12px;margin:14px 0} .cap{color:#57606a;font-size:12.5px;margin-top:6px}
+nav{background:#f6f8fa;border-radius:6px;padding:8px 14px;font-size:13px} nav a{margin-right:12px;color:#0969da;text-decoration:none}</style></head><body>
+<h1>P2 独立 prefill + P1 导入交接：实现与 2P1D 实测报告</h1>
+<div class="sub">Unified KV（DeepSeek V4 Pro，PP2×TP4，P/D 分离，部分驻留 + 守恒池）· 2026-11-06 · 代码：worktree <code>/dockerdata/wt-p2import</code>（分支 <code>p2-import</code>，基于 <code>unified_kv_deepseekV4_flash</code> 的 <code>8d6ee6ee9c</code>，未提交）· 计划与逐步记录：<code>pd_dsv4_run/PLAN_p2_import_handoff.md</code></div>
+<nav><a href="#s0">摘要</a><a href="#s1">1 方案</a><a href="#s2">2 实现</a><a href="#s3">3 验证环境</a><a href="#s4">4 正确性</a><a href="#s5">5 性能</a><a href="#s6">6 验证中修复的问题</a><a href="#s7">7 P1 导入段延迟</a><a href="#s8">8 遗留风险</a><a href="#s9">9 后续方向</a><a href="#sa">附录</a></nav>
+
+<h2 id="s0">摘要</h2>
+<div class="tldr"><ol>
+<li><b>做了什么。</b>新增一台不外借显存的独立 prefill 节点 P2。请求在 P2 上算完后，与 D 配对的 Unified KV 生产者 P1 在调度步边界用 RDMA 异步拉取这个请求的全部 KV，与自己的 prefill 并行；随后跑一个 1-token 步结束请求，按原有流程交接给 D。P1 不对前缀做任何重算，D 侧代码不变。</li>
+<li><b>正确性。</b>9K / 64K / 128K / 65,537 token 的单请求探针，导入结果都与直接走 P1 的参照逐字一致；16 并发下 39 对相同 prompt 的输出全部一致；AgentX p64 的 30 分钟压测，修复后的两轮导入运行都没有任何与 KV 相关的错误（完成 745 个和 741 个请求）。</li>
+<li><b>性能（与同机、同代码的全部走 P1 基线相比）。</b>吞吐持平（0.309 / 0.307 vs 0.304 req/s），因为瓶颈在 D 的解码。TTFT 的均值、p50、p90 下降 22–26%；p99 两轮导入运行分别是 60.4 s 和 51.4 s，基线为 53.9 s。P1 的 prefill 计算量下降 72%，P2 承担了约 73% 的 prefill。</li>
+<li><b>验证中修复的问题。</b>发现并修复了三个会让引擎退出的缺陷，都附有回归测试。其中两个是原分支就有的代码缺陷，被新方案触发；一个是原有的连接清理逻辑在“P1 同时是生产者和消费者”时才会出错。另外，我对其中一个问题的第一版修法本身有错，已经替换。</li>
+<li><b>未解决。</b>导入请求在 P1 上平均要 5.8 s，而单次拉取只需约 1.5 s。主因是调度步对齐：首轮请求在 P1 上跑长 prefill 时，每步约 2.5 s，导入请求要跨约 3 个步边界。我加的准入改动（为导入预留最后 1 个 token 的预算、前瞻额度对导入放行）只改善了尾部。三个可选方向已列出，目前按你的决定保持现状。</li>
+</ol></div>
+
+<h2 id="s1">1. 方案</h2>
+<h3>1.1 原理</h3>
+<p><b>搬运与计算重叠。</b>把数据搬运交给 RDMA 引擎异步完成，计算照常进行；控制面只在调度步边界做两件事，下发新的搬运任务、收集已完成的任务。代价有三项：搬运占用一部分显存和网卡带宽；完成检测按步对齐，大约晚一步（第 7 节会看到这一项在长步下被放大）；被搬运的数据从开始搬运起就占着目标显存。</p>
+<p><b>带状态的迁移，让唯一的交接方持有全部状态。</b>冷页借给解码端之后，借出方要为这个请求维护页表、属主绑定、写回目标和释放协议，而这些状态都是在交接方上随交接自然建立的。所以最简单的迁移方式，是先把数据全部搬到一个节点，再由它发起交接：所有状态都按原流程在这个节点上建立，不需要跨引擎迁移状态，解码端也只面对一个生产者。代价是 warm 页会先进入这个节点，在解码端读走之前多占几秒，属于有界的短暂占用。</p>
+<p><b>最后一个 token 的重算与稀疏注意力。</b>KV 全量加载后，引擎会把已算 token 数回退 1，重算最后一个 prompt token 以便采样。在稀疏注意力的 indexer 看来，这个单 token 的行是 decode 行，不会产出交接所需的 warm top-k。warm 页用的是逻辑页号（按 prompt 长度和页大小划分），与物理块号无关；只要 prompt 相同，源节点算出的列表在目标节点上同样有效，所以可以直接沿用源节点的结果。</p>
+
+<h3>1.2 映射到本系统：一个导入请求的路径</h3>
+<div class="fig"><svg viewBox="0 0 900 340" width="100%" role="img" aria-label="导入请求的数据通路">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#57606a"/></marker>
+<marker id="arb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#8250df"/></marker></defs>
+<rect x="330" y="10" width="240" height="54" rx="8" fill="#fff8e6" stroke="#bf8700" stroke-width="1.5"/>
+<text x="450" y="32" font-size="13" font-weight="600" text-anchor="middle">代理 p2i_proxy.py（A）</text>
+<text x="450" y="51" font-size="11.5" text-anchor="middle">--import followup：会话第二轮起走 P2</text>
+<rect x="20" y="130" width="220" height="150" rx="8" fill="#fbefff" stroke="#8250df" stroke-width="1.5"/>
+<text x="130" y="152" font-size="13" font-weight="600" text-anchor="middle">P2：独立 prefill（C）</text>
+<text x="130" y="174" font-size="11.5" text-anchor="middle">PP2×TP4，8 卡，不外借</text>
+<text x="130" y="194" font-size="11.5" text-anchor="middle">本地前缀缓存 + store 加载</text>
+<text x="130" y="214" font-size="11.5" text-anchor="middle">算完持有块（NIXL 租约 600 s）</text>
+<text x="130" y="234" font-size="11.5" text-anchor="middle">交接参数含 warm 列表</text>
+<rect x="340" y="130" width="220" height="150" rx="8" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+<text x="450" y="152" font-size="13" font-weight="600" text-anchor="middle">P1：Unified KV 生产者</text>
+<text x="450" y="172" font-size="11.5" text-anchor="middle">A、B 的 GPU 0–3，PP2×TP4</text>
+<text x="450" y="192" font-size="11.5" text-anchor="middle">步边界下发 NIXL READ</text>
+<text x="450" y="212" font-size="11.5" text-anchor="middle">拉完 → 1-token 步 → 交接</text>
+<text x="450" y="232" font-size="11.5" text-anchor="middle">冷页留在 P1 池中借给 D</text>
+<text x="450" y="252" font-size="11.5" text-anchor="middle">warm 页按 P2 的列表</text>
+<rect x="660" y="130" width="220" height="150" rx="8" fill="#effaf1" stroke="#2da44e" stroke-width="1.5"/>
+<text x="770" y="152" font-size="13" font-weight="600" text-anchor="middle">D：解码（不改）</text>
+<text x="770" y="172" font-size="11.5" text-anchor="middle">A、B 的 GPU 4–7，PP2×TP4</text>
+<text x="770" y="192" font-size="11.5" text-anchor="middle">从 P1 拉 warm 页</text>
+<text x="770" y="212" font-size="11.5" text-anchor="middle">冷页经 peer fetch</text>
+<text x="770" y="232" font-size="11.5" text-anchor="middle">读 P1 池（同机 CUDA IPC）</text>
+<line x1="350" y1="64" x2="190" y2="128" stroke="#57606a" stroke-width="1.4" marker-end="url(#ar)"/>
+<text x="215" y="92" font-size="11.5">① prefill，max_tokens=1</text>
+<line x1="210" y1="128" x2="360" y2="68" stroke="#57606a" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#ar)"/>
+<text x="238" y="124" font-size="11">② P2 的交接参数</text>
+<line x1="450" y1="64" x2="450" y2="128" stroke="#57606a" stroke-width="1.4" marker-end="url(#ar)"/>
+<text x="456" y="102" font-size="11.5">③ 同一请求 + ukv_import</text>
+<line x1="240" y1="205" x2="338" y2="205" stroke="#8250df" stroke-width="2.2" marker-end="url(#arb)"/>
+<text x="250" y="198" font-size="11" fill="#8250df">④ RDMA 拉取</text>
+<text x="250" y="222" font-size="11" fill="#8250df">全部 KV</text>
+<line x1="550" y1="64" x2="720" y2="128" stroke="#57606a" stroke-width="1.4" marker-end="url(#ar)"/>
+<text x="640" y="92" font-size="11.5">⑥ decode（P1 的交接）</text>
+<line x1="562" y1="215" x2="658" y2="215" stroke="#2da44e" stroke-width="1.8" marker-end="url(#ar)"/>
+<text x="570" y="208" font-size="11" fill="#2da44e">⑤ warm 页</text>
+<text x="570" y="232" font-size="11" fill="#2da44e">peer fetch</text>
+<text x="450" y="312" font-size="11.5" text-anchor="middle" fill="#57606a">store：Mooncake，A 上 600 GB 池；P1 交接时导出前缀，P2 从中加载前缀（布局相同，key 互通）</text>
+</svg><div class="cap">图 1 · 导入请求的三条腿。①–③ 由代理串行发起；④ 在 P1 的 worker 上异步进行，与 P1 自己的计算重叠；⑤⑥ 与原有 P1→D 流程完全相同。</div></div>
+<p>P2 必须使用与 P1 相同的 PP2×TP4 布局：TP8 的层切分和 KV 分组与 P1 不同，块无法一一对应，store 的 key 也不兼容。PP2×TP4 下两边的层切分指纹、分组和块大小完全一致，NIXL 可以按块直接读，store 的前缀也能互相复用。</p>
+
+<h2 id="s2">2. 实现</h2>
+<p>原则是尽量复用现有通路：P1 判定“整段 prompt 可异步加载”、NIXL 拉取、拉完通知源端释放、全量加载后回退 1 个 token，这些都是现成机制。真正需要改的只有几处“导入请求和本地请求不一样”的地方。</p>
+<table>
+<tr><th class="l">位置</th><th class="l">改动</th><th class="l">为什么</th></tr>
+<tr><td class="l"><code>vllm/v1/unified_kv/import_handoff.py</code>（新）</td><td class="l">两个参数键 <code>ukv_import</code>、<code>ukv_import_handoff</code>；<code>imported_warm_pages()</code> 按本机 geometry 逐层校验 P2 的交接（层集合、逻辑页数、存储页大小、页号范围），不一致时抛 <code>ValueError</code></td><td class="l"><code>do_remote_prefill</code> 在拉取被调度后会被清掉，不能当标记；需要一个持久标记</td></tr>
+<tr><td class="l"><code>scheduler.py</code> <code>_requires_unified_kv_handoff</code></td><td class="l">导入请求不要求 <code>unified_kv_handoff</code></td><td class="l">否则会被当成缺交接的请求而终止</td></tr>
+<tr><td class="l"><code>scheduler.py</code> 等待队列</td><td class="l">首次准入时先校验（<code>_reject_invalid_unified_kv_import</code>），失败只让这个请求报错；导入请求不查本地前缀缓存，一律全量拉取</td><td class="l">不一致的交接要在准入时就拒绝，不能等到交接时抛异常打挂引擎；“部分本地命中 + 拉尾部”在打包布局下没跑过</td></tr>
+<tr><td class="l"><code>scheduler.py</code> <code>_runs_final_producer_chunk</code></td><td class="l">导入请求返回假</td><td class="l">单 token 结束步没有 top-k，不能触发早装页表和 C4A 重整，页表走普通的晚装路径</td></tr>
+<tr><td class="l"><code>nixl/base_scheduler.py</code> <code>_build_unified_kv_producer_handoff</code></td><td class="l">导入请求改用 P2 的 warm 列表生成交接</td><td class="l">见 1.1 最后一段</td></tr>
+<tr><td class="l"><code>scheduler.py</code> 准入（第 7 节）</td><td class="l">为“已落地、只差 1 个 token”的导入请求预留预算；只准入异步加载时，导入不受前瞻额度限制</td><td class="l">导入消耗的是链路和显存，计算只有 1 个 token</td></tr>
+<tr><td class="l">脚本 <code>pd_dsv4_run/p2import/</code></td><td class="l"><code>p2i_proxy.py</code>（三条腿，<code>--import none|all|followup</code>，<code>X-PD-Route</code> 头固定路由）、<code>start_p2.sh</code>、<code>run_case_p2i.py</code>、<code>queue_p2i.sh</code>、<code>smoke_p2i.py</code>（probe / concurrent）、<code>analyze_p2i.py</code></td><td class="l">三条腿发送的请求体必须一致（包括 thinking-high 注入），否则两边 token 不同，warm 列表对不上</td></tr>
+</table>
+<p><b>P2 的配置。</b>Unified KV 生产者角色，关闭守恒池、peer fetch、APC restore、C4A 重整和早装；PP2×TP4 加 EP；NIXL 租约 600 s 兜底（拉取方心跳续约）；S8 起用 <code>MultiConnector[NIXL, MooncakeStore]</code> 从 store 加载前缀，并做普通逐块保存。P2 不外借、没有写回，所以逐块保存是安全的。不接 store 的话，P2 本地约 150 万 token 的 KV 放不下 64 个会话约 10 万 token 的前缀，会反复整段重算，对比对 P2 不公平。</p>
+<p><b>诊断开关。</b>排查过程中加了几处按环境变量开启的跟踪（<code>UNIFIED_KV_OWNER_TRACE</code> 等），默认关闭，还没决定是否保留。</p>
+
+<h2 id="s3">3. 验证环境</h2>
+<p>三个太极任务都是单机 H20（8 卡），合起来组成一套 2P1D，按“功能 → RDMA → 并发 → AgentX”串行验证。</p>
+<table>
+<tr><th class="l">太极任务实例</th><th class="l">主机</th><th class="l">角色</th></tr>
+<tr><td class="l"><code>8b1d891ba134b07e01a138e745600a2a</code></td><td class="l">28.12.25.81（A）</td><td class="l">P1 / D 第 0 段，store master 与 600 GB 池，代理，AIPerf</td></tr>
+<tr><td class="l"><code>8b1d8047a0d27a4401a0d28c5f0f003b</code></td><td class="l">28.12.25.181（B）</td><td class="l">P1 / D 第 1 段</td></tr>
+<tr><td class="l"><code>8b1d89cda162a63001a18d70a2327950</code></td><td class="l">28.12.25.175（C）</td><td class="l">P2（第 0 段 GPU 0–3，第 1 段 GPU 4–7）</td></tr>
+</table>
+<ul>
+<li>P1 / D 的配置与 q17 一致：SM 扣减、早装页表、C4A 重整、L5 加载设置、K6；<code>max_num_batched_tokens</code> 8192，<code>max_num_seqs</code> 128；P 加 <code>--no-async-scheduling</code>。</li>
+<li>网络：P1 和 P2 的 UCX 用 <code>bond1</code> 加八条 <code>mlx5_bond_N:1</code>（S4 只用 <code>bond1</code> 做 TCP 对照）；D 保持只用 <code>bond1</code>。</li>
+<li>三台的代码树 <code>/dockerdata/ukv3m/agentx_repro/trees/p2imp</code>、venv、权重逐台核对一致；每次修复后重新部署并核对 md5。</li>
+<li>AgentX：<code>inferencex-agentx-mvp</code> 场景，并发 64，压测窗口 1800 s，warmup 约 38 分钟，seed 42；平均输入约 9.7 万 token，平均输出约 980 token。</li>
+</ul>
+
+<h2 id="s4">4. 正确性</h2>
+<p>判据：温度 0，同一个 prompt 先直接走 P1 得到参照输出，再走导入路径，要求导入路径的 D 输出与参照逐字相同（<code>same_as_ref</code>）。prompt 是“在长文中检索一个颜色”的大海捞针题，同时检查答案是否正确。</p>
+<h3>4.1 单请求探针（S4 TCP、S5 RDMA）</h3>
+<table>
+<tr><th>prompt（token）</th><th>直接走 P1</th><th>P2 prefill</th><th>P1 导入：TCP → RDMA</th><th>D 首 token：直连 / 导入</th><th class="l">结果</th></tr>
+<tr><td>9,216</td><td>3.7 s</td><td>3.4 s</td><td>3.6 → 0.3 s</td><td>0.14 / 0.07 s</td><td class="l sig">一致</td></tr>
+<tr><td>65,536</td><td>16.0 s</td><td>14.7 s</td><td>27.0 → 0.9 s</td><td>0.23 / 0.24 s</td><td class="l sig">一致</td></tr>
+<tr><td>131,072</td><td>31.9 s</td><td>29.5 s</td><td>52.2 → 1.6 s</td><td>0.46 / 0.45 s</td><td class="l sig">一致</td></tr>
+<tr><td>65,537</td><td>16.1 s</td><td>14.8 s</td><td>27.3 → 0.9 s</td><td>0.24 / 0.26 s</td><td class="l sig">一致</td></tr>
+</table>
+<p class="cap">表 1 · 65,537 = 256×256 + 1，专门覆盖“最后一个块只有 1 个 token”的边界。P1 导入段包括拉取、1-token 步和交接。导入后 D 的首 token 时间与直连相同，说明给 P1 加 RDMA 网卡没有影响同机 P1↔D 的传输。每个探针后 P2 的 KV 占用都回到 0。</p>
+<h3>4.2 并发（S6）</h3>
+<table>
+<tr><th class="l">轮次（16 客户端 × 180 s，prompt 4K–64K 随机）</th><th>请求</th><th>导入</th><th class="l">正确 / 错答 / 报错</th></tr>
+<tr><td class="l">混合，导入占一半</td><td>56</td><td>27</td><td class="l">56 / 0 / 0</td></tr>
+<tr><td class="l">全部导入（种子 2106）</td><td>44</td><td>44</td><td class="l">43 / 1 / 0</td></tr>
+<tr><td class="l">全部直连（种子 2106，同一批 prompt）</td><td>41</td><td>0</td><td class="l">40 / 1 / 0</td></tr>
+</table>
+<p class="cap">表 2 · 唯一的错答在直连路径上答案完全相同，是模型在这个 prompt 上的检索失误。两轮种子 2106 配对上的 39 个相同 prompt，直连与导入的输出全部逐字一致。72 个导入请求全部完成加载、交接和释放，没有租约到期告警。</p>
+<h3>4.3 AgentX 运行中的正确性</h3>
+<ul>
+<li>每轮 AgentX 前都先跑 4 个探针（含 65,537）。最终代码下的 S8a、S8c 都是 4/4 一致。</li>
+<li>S8a 完成 745 个请求，1 个错误：代理复用了一条正好被 P1 关闭的空闲连接（<code>httpcore.ReadError</code>），P1 引擎根本没收到这个请求，与 KV 无关。S8c 完成 741 个，0 个错误。基线 S8b 完成 732 个，0 个错误。</li>
+<li>三个节点在压测期间都没有 traceback，只在关停阶段出现（D 的 peer-fetch 会话在对端已停时报关闭错误，P1 worker 退出时 tilelang 桩库缺 <code>cudaDeviceReset</code>），基线也一样。</li>
+</ul>
+
+<h2 id="s5">5. 性能</h2>
+<p>三轮都是 AgentX p64、1800 s，用同一台机器、同一份代码（S8c 多了第 7 节的准入改动；这个改动对非导入请求没有影响，所以 S8b 基线对两轮导入运行都适用）。S8a / S8c：会话第二轮起经 P2 计算、再导入 P1，P2 接 store；S8b：全部走 P1，P2 空闲。</p>
+<table>
+<tr><th class="l">指标</th><th>S8a 导入</th><th>S8c 导入 + 准入改动</th><th>S8b 基线</th></tr>
+<tr><td class="l">完成请求数</td><td>745</td><td>741</td><td>732</td></tr>
+<tr><td class="l">请求吞吐 req/s</td><td>0.309</td><td>0.307</td><td>0.304</td></tr>
+<tr><td class="l">输出吞吐 tok/s（AIPerf）</td><td>305.5</td><td>299.2</td><td>299.8</td></tr>
+<tr><td class="l">TTFT 均值 s</td><td class="sig">14.09</td><td class="sig">14.04</td><td>18.63</td></tr>
+<tr><td class="l">TTFT p50 s</td><td class="sig">11.74</td><td class="sig">11.51</td><td>15.35</td></tr>
+<tr><td class="l">TTFT p90 s</td><td class="sig">25.49</td><td class="sig">26.91</td><td>34.37</td></tr>
+<tr><td class="l">TTFT p99 s</td><td class="bad">60.37</td><td>51.45</td><td>53.89</td></tr>
+<tr><td class="l">ITL 均值 / p90 ms</td><td>75.4 / 83.6</td><td>75.1 / 82.1</td><td>72.8 / 80.1</td></tr>
+<tr><td class="l">端到端均值 / p50 / p90 s</td><td>86.9 / 41.7 / 218.6</td><td>85.9 / 42.2 / 211.9</td><td>88.8 / 46.6 / 217.3</td></tr>
+<tr><td class="l">P1 实际 prefill 计算 tok/s</td><td>635</td><td>635</td><td>2,283</td></tr>
+<tr><td class="l">P2 实际 prefill 计算 tok/s（GPU 利用率均值）</td><td>1,693（42%）</td><td>1,683（42%）</td><td>0</td></tr>
+<tr><td class="l">D 同时解码请求数均值，GPU 利用率</td><td>27.9，84%</td><td>28.0，84%</td><td>26.5，84%</td></tr>
+<tr><td class="l">导入 / 直连请求数（代理侧，窗口内）</td><td>688 / 59</td><td>684 / 59</td><td>0 / 734</td></tr>
+<tr><td class="l">导入：P2 段 / P1 段 / 首个 chunk 均值 s</td><td>5.71 / 5.89 / 14.41</td><td>5.71 / 5.81 / 14.29</td><td>—</td></tr>
+<tr><td class="l">导入 P1 段 p50 / p90 / p99 s</td><td>3.6 / 14.6 / 31.8</td><td>3.8 / 12.8 / 27.1</td><td>—</td></tr>
+</table>
+<p class="cap">表 3 · “实际 prefill 计算”= 连接器查询 token − 外部命中 token（导入请求为 N − (N−1) = 1），在窗口内按秒平均。P1 的 GPU 利用率始终显示 100%（可能是常驻的 peer-fetch copy engine 内核），不作为负载指标。</p>
+
+<div class="fig"><svg viewBox="0 0 760 320" width="100%" role="img" aria-label="TTFT 对比">
+<line x1="60" y1="270" x2="740" y2="270" stroke="#57606a"/>
+<g font-size="10.5" fill="#57606a" text-anchor="end">
+<text x="54" y="273">0</text><text x="54" y="239">10</text><text x="54" y="205">20</text><text x="54" y="171">30</text><text x="54" y="137">40</text><text x="54" y="104">50</text><text x="54" y="70">60 s</text></g>
+<g stroke="#eaeef2"><line x1="60" y1="236.2" x2="740" y2="236.2"/><line x1="60" y1="202.3" x2="740" y2="202.3"/><line x1="60" y1="168.5" x2="740" y2="168.5"/><line x1="60" y1="134.6" x2="740" y2="134.6"/><line x1="60" y1="100.8" x2="740" y2="100.8"/><line x1="60" y1="66.9" x2="740" y2="66.9"/></g>
+<g>
+<rect x="88" y="206.9" width="36" height="63.1" fill="#8c959f"/><rect x="127" y="222.3" width="36" height="47.7" fill="#4e79a7"/><rect x="166" y="222.5" width="36" height="47.5" fill="#f28e2b"/>
+<rect x="258" y="218.1" width="36" height="51.9" fill="#8c959f"/><rect x="297" y="230.3" width="36" height="39.7" fill="#4e79a7"/><rect x="336" y="231.0" width="36" height="39.0" fill="#f28e2b"/>
+<rect x="428" y="153.7" width="36" height="116.3" fill="#8c959f"/><rect x="467" y="183.7" width="36" height="86.3" fill="#4e79a7"/><rect x="506" y="178.9" width="36" height="91.1" fill="#f28e2b"/>
+<rect x="598" y="87.6" width="36" height="182.4" fill="#8c959f"/><rect x="637" y="65.7" width="36" height="204.3" fill="#4e79a7"/><rect x="676" y="95.9" width="36" height="174.1" fill="#f28e2b"/>
+</g>
+<g font-size="10" text-anchor="middle" fill="#1f2328">
+<text x="106" y="202">18.6</text><text x="145" y="218">14.1</text><text x="184" y="218">14.0</text>
+<text x="276" y="214">15.3</text><text x="315" y="226">11.7</text><text x="354" y="227">11.5</text>
+<text x="446" y="150">34.4</text><text x="485" y="180">25.5</text><text x="524" y="175">26.9</text>
+<text x="616" y="84">53.9</text><text x="655" y="62">60.4</text><text x="694" y="92">51.4</text></g>
+<g font-size="12" text-anchor="middle"><text x="145" y="290">均值</text><text x="315" y="290">p50</text><text x="485" y="290">p90</text><text x="655" y="290">p99</text></g>
+<g font-size="11.5"><rect x="80" y="22" width="12" height="12" fill="#8c959f"/><text x="97" y="33">S8b 基线（全部走 P1）</text>
+<rect x="260" y="22" width="12" height="12" fill="#4e79a7"/><text x="277" y="33">S8a 导入</text>
+<rect x="370" y="22" width="12" height="12" fill="#f28e2b"/><text x="387" y="33">S8c 导入 + 准入改动</text></g>
+</svg><div class="cap">图 2 · TTFT（AIPerf，压测窗口内全部请求）。均值、p50、p90 两轮导入运行都明显低于基线；p99 一轮更差、一轮略好，单轮的尾部受噪声影响较大。</div></div>
+
+<h3>5.1 解读</h3>
+<p><b>吞吐为什么没涨。</b>在闭环、固定并发的压测里，吞吐由最慢的环节决定。三轮中 D 都同时解码约 27 个请求、GPU 利用率约 84%，ITL 也相近，说明瓶颈在 D 的解码。把 prefill 卸到 P2 只会缩短首 token 时间，不会让 D 解得更快。</p>
+<p><b>TTFT 的收益从哪来。</b>基线下所有后续轮次（多数输入约 10 万 token，大部分前缀命中 store）都在 P1 上排队算尾部；导入方案让这部分计算并行到 P2 上。两轮总计算量对得上：导入方案中 P1 加 P2 合计约 419 万 token，基线中 P1 约 411 万 token，P2 承担了约 73%。</p>
+<p><b>ITL 略升。</b>TTFT 缩短后，同一时刻进入解码的请求更多（28.0 vs 26.5），D 每步的批更大。</p>
+<p><b>收益为什么只有四分之一。</b>导入请求在 P1 上平均还要 5.8 s，而单次拉取只需约 1.5 s，见第 7 节。</p>
+
+<h2 id="s6">6. 验证中修复的问题</h2>
+<p>三个问题都会让某个引擎直接退出。每个都先给出通用原理，再说明在本仓库里的表现和修法。</p>
+
+<h3>6.1 被拒绝的加载仍登记了保存，导致请求被提前释放（S4）</h3>
+<p><b>原理。</b>多个 KV 连接器组合使用时，完成信号通常按“任一子连接器报告完成即完成”汇总。因此，一个子连接器如果拒绝了某个请求的加载（由别的连接器接手），就不能为这个请求登记任何传输状态；否则它的“完成”会被误当成整个请求的完成，请求的块会被提前回收。</p>
+<p><b>在本仓库里。</b>P1 用 <code>MultiConnector[NIXL, MooncakeStore]</code>。导入请求在 store 里也有命中，但由 NIXL 接手，Mooncake 的 <code>load_spec.can_load=False</code>。<code>MooncakeStoreScheduler.build_connector_meta</code> 里“有待加载、本步未调度”的分支，对这种请求仍生成了 <code>can_save=True</code>、块表为空的 <code>ReqMeta</code>。worker 登记了一个零任务的保存，请求结束时立即报告发送完成，<code>MultiConnector</code> 随即释放请求，D 还要读的冷页被还回块池；D 等不到属主绑定，300 s 后退出。</p>
+<p><b>修复。</b>该分支在 <code>not load_spec.can_load</code> 时跳过。回归测试 <code>test_declined_pending_load_queues_nothing</code>（修复前失败、修复后通过）。修复后 S4 全部通过。</p>
+
+<h3>6.2 store 命中后只剩最后 1 个 token（S8a 第一次运行）</h3>
+<p><b>原理。</b>前缀缓存命中上限是 N−1（至少要算一个 token 才有 logits），并按块对齐。对普通模型来说，最后只算 1 个 token 没问题；但交接需要最后一个 prompt token 的 warm top-k，而稀疏 indexer 只给 prefill 行记录，单 token 的块被当成 decode 行。所以当 prompt 长度对 256 取余为 1、且前 N−1 个 token 全部命中时，生产者拿不到交接所需的数据。</p>
+<p><b>在本仓库里。</b>探针先让 P1 直连处理 65,537 token 的 prompt，并把 65,536 个 token 导出到 store；接着导入请求在 P2 上命中 65,536 个 token，只剩 1 个，<code>_finalize_producer_warm_pages</code> 抛 <code>Missing Unified KV warm candidates</code>，P2 退出。Mooncake 调度器只在“整段命中”时留出尾块，命中 N−1 不触发这个保护。P1 直连路径也有同样的隐患，只是真实负载里新一轮 prompt 比 store 中的前缀长出几千 token，碰不到。</p>
+<p><b>第一版修法是错的。</b>我先在查询返回后把命中退回一个块。但混合布局下，store 里的滑动窗口和状态类 group 只在导出点附近有数据，退回后的边界缺 key（每个 rank 有 46–48 个 key 取不到，错误码 -704）。加载失败后，失效块处理（<code>_update_requests_with_invalid_blocks</code>）按“只有一个 KV group”解包，又让 P2 崩了一次。</p>
+<p><b>最终修复。</b>在查询之前限制范围：<code>MooncakeStoreScheduler._lookup_tokens</code> 对带 <code>do_remote_decode</code> 的请求，把查询范围设为不超过 N−2 的最大块边界。查询本身会精确检查所有 group，返回的命中一定能加载；预取和正式查询共用这个长度。回归测试 <code>test_producer_hit_never_leaves_one_token</code>（4 组参数）。</p>
+
+<h3>6.3 P1 运行一小时后把 D 当成闲置连接清掉（S8a 第二次运行）</h3>
+<p><b>原理。</b>按“最近活跃时间”回收对端连接时，活跃必须覆盖所有方向的流量。如果只统计本端发起的读，一个同时是生产者和消费者的节点，就会把它的下游（只有对方来读、本端从不读）误判为闲置，回收掉自己回复对方要用的控制通道。</p>
+<p><b>在本仓库里。</b>NIXL worker 的 <code>_evict_stale_engines</code> 按 TTL（默认 3600 s）清理闲置远端引擎，活跃时间只在本端读时更新；豁免只覆盖“正在从它拉取的引擎”和“归档仍在使用的引擎”。P1 上登记了 D 的 agent，用来回复属主绑定和终止消息，但 P1 从不读 D。清理只在新握手检查时触发：基线 P1 从不触发；导入请求让 P1 每次拉 P2 前都检查一次。于是在 D 握手约 3600 s 后，P1 的 8 个 worker 都把 D 清掉了。此后 <code>_handle_owner_bind</code> 找不到 D 的 agent，静默返回，D 等满 300 s 后退出。</p>
+<p><b>修复。</b>新增 <code>PeerFetchNegotiator.serves_consumer(engine_id)</code>，清理时跳过本 worker 正为其托管 copy engine 的消费者。回归测试 <code>test_engine_ttl_keeps_peer_fetch_consumer</code>。修复后的 S8a 全程约 80 分钟，越过了一小时，P1 一次清理都没有发生。</p>
+
+<h3>6.4 测试方法</h3>
+<p>每个修复都做两件事：去掉修复时新测试必须失败、加上后通过；相关测试文件的失败集合与修复前逐项比较，确认没有新增失败。主仓库环境缺 <code>ray</code>，NIXL 连接器测试用 <code>/tmp</code> 下的空桩模块完成收集，没有往共享环境装包。原有的大量失败来自环境（缺编译扩展、transformers 版本不匹配等），改动前后一致。</p>
+
+<h2 id="s7">7. P1 导入段延迟分析</h2>
+<h3>7.1 现象：长尾集中在和首轮 prefill 重叠的导入上</h3>
+<p>P1 的等待队列并不长：两条队列的长度均值合计约 1.4，与 Little 定律（约 0.38 个导入/秒 × 约 4 s）吻合，说明不是排在长队后面，而是每个请求单独走这条流水线就很慢。把导入请求按“到达 P1 时是否有直连请求的 prefill 在跑”分组：</p>
+<table>
+<tr><th class="l">运行 / 分组</th><th>请求数</th><th>P1 段 均值 / p50 / p90 s</th><th>到达→加载完成 均值 / p50 / p90 s</th><th>加载完成→返回 均值 / p50 s</th></tr>
+<tr><td class="l">S8a，不重叠</td><td>518</td><td>3.45 / 3.07 / 6.02</td><td>1.92 / 1.72 / 3.91</td><td>1.53 / 1.36</td></tr>
+<tr><td class="l">S8a，与直连 prefill 重叠</td><td>169</td><td class="bad">13.36 / 10.41 / 30.37</td><td class="bad">10.57 / 7.29 / 26.79</td><td>2.79 / 2.22</td></tr>
+<tr><td class="l">S8c，不重叠</td><td>505</td><td>3.56 / 3.35 / 5.82</td><td>1.98 / 1.83 / 3.73</td><td>1.57 / 1.43</td></tr>
+<tr><td class="l">S8c，与直连 prefill 重叠</td><td>179</td><td class="bad">12.17 / 10.75 / 23.32</td><td class="bad">8.60 / 7.00 / 18.45</td><td>3.57 / 2.64</td></tr>
+</table>
+<p class="cap">表 4 · “加载完成”取 P1 日志 <code>UKV import loaded</code>（秒级精度），它在请求被重新激活时打印，而不是传输结束时。NIXL 统计显示负载下单次拉取（每个 worker）均值 1.47 s，46% 在 1 s 以内。</p>
+
+<h3>7.2 第一个判断与修改：准入闸门（S8c）</h3>
+<p><b>原理。</b>导入请求消耗的是链路带宽和显存，计算只有 1 个 token；按 prefill 的计算预算给它限流，是把两种资源混为一谈。</p>
+<p><b>在本仓库里。</b>直连 prefill 每步都用满 8192 token 的预算后，等待队列进入“只准入异步加载”模式，前瞻额度 = 2 步预算 − 运行中请求的剩余 token。长 prefill 在跑时额度为负，循环一开始就 <code>break</code>：导入请求既不能启动拉取，已经拉完的也不会被重新激活，最后 1 个 token 也拿不到预算。改动有两处：每步开头先为“KV 已落地、只差 1 个 token”的导入请求预留预算（<code>_num_imports_ready_to_compute</code>），扫描等待队列前再还回来，FCFS 下跳过队列先处理；只准入异步加载时，队头是导入请求就不受前瞻额度限制，显存检查（含预留水位线）不变。非导入部署里预留量恒为 0。测试 <code>test_import_is_not_held_behind_a_running_prefill</code>（分别去掉两处改动都会失败）；调度器、远端 prefill / decode 生命周期和 unified_kv 共 2,500 多个用例的失败集合与改动前相同。</p>
+<p><b>结果。</b>S8c 的整体指标几乎没变（表 3）；重叠组的“到达→加载”从 10.6 s 降到 8.6 s，p50 只从 7.3 s 降到 7.0 s。这两道闸门确实存在，但不是主因。</p>
+
+<h3>7.3 主因：调度步对齐</h3>
+<p><b>原理。</b>在单个推理引擎里，任何请求的进展都对齐到调度步：异步传输完成要等当前步结束才被发现；后续计算要等下一步；结果要等那一步跑完才返回。所以一个“传输 + 少量计算”的请求，延迟下限约等于“步长 × 要跨过的步边界数”，而步长由同批里最重的工作决定。</p>
+<p><b>在本系统里。</b>followup 路由下，首轮请求直接发给 P1，它们没有缓存命中。在 S8c 里，这类请求每个 8192 token 的块 p50 约 2.5 s（p10 1.9 s）。只要有这样的请求在跑，P1 每步就是 2–2.5 s；导入请求要跨过约 3 个步边界（被准入后下一步才开始拉、拉完要等当前步结束、再下一步才算 1 个 token 并返回），合计 7–10 s，与表 4 的重叠组吻合。没有长 prefill 时步很短，P1 段只有约 3.5 s。预算预留只能保证那 1 个 token 挤进那一步，缩短不了步本身。</p>
+<div class="fig"><svg viewBox="0 0 900 230" width="100%" role="img" aria-label="调度步对齐示意">
+<defs><marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#57606a"/></marker></defs>
+<text x="10" y="22" font-size="12.5" font-weight="600">P1 正在跑首轮长 prefill（每步约 2.5 s）</text>
+<rect x="120" y="34" width="185" height="26" fill="#ddf4ff" stroke="#0969da"/><rect x="305" y="34" width="185" height="26" fill="#ddf4ff" stroke="#0969da"/><rect x="490" y="34" width="185" height="26" fill="#ddf4ff" stroke="#0969da"/><rect x="675" y="34" width="185" height="26" fill="#ddf4ff" stroke="#0969da"/>
+<g font-size="11" text-anchor="middle"><text x="212" y="51">步 1：8192 token</text><text x="397" y="51">步 2</text><text x="582" y="51">步 3：+ 导入的 1 token</text><text x="767" y="51">步 4</text></g>
+<rect x="305" y="68" width="111" height="14" fill="#8250df" opacity="0.75"/><text x="420" y="80" font-size="10.5" fill="#8250df">RDMA 拉取约 1.5 s</text>
+<line x1="179" y1="96" x2="179" y2="66" stroke="#cf222e" stroke-width="1.5"/><text x="179" y="110" font-size="10.5" text-anchor="middle" fill="#cf222e">导入到达</text>
+<text x="305" y="110" font-size="10.5" text-anchor="middle">准入、开始拉</text>
+<text x="490" y="110" font-size="10.5" text-anchor="middle">步末才发现拉完</text>
+<text x="675" y="110" font-size="10.5" text-anchor="middle">返回、交接</text>
+<line x1="179" y1="122" x2="673" y2="122" stroke="#cf222e" stroke-width="1.4" marker-end="url(#ar2)"/><text x="426" y="136" font-size="11" text-anchor="middle" fill="#cf222e">约 6.7 s</text>
+<text x="10" y="166" font-size="12.5" font-weight="600">P1 没有长 prefill（步很短）</text>
+<g fill="#ddf4ff" stroke="#0969da"><rect x="120" y="178" width="30" height="22"/><rect x="150" y="178" width="30" height="22"/><rect x="180" y="178" width="30" height="22"/><rect x="210" y="178" width="30" height="22"/><rect x="240" y="178" width="30" height="22"/><rect x="270" y="178" width="30" height="22"/><rect x="300" y="178" width="30" height="22"/><rect x="330" y="178" width="30" height="22"/><rect x="360" y="178" width="30" height="22"/><rect x="390" y="178" width="30" height="22"/></g>
+<rect x="210" y="204" width="111" height="12" fill="#8250df" opacity="0.75"/>
+<line x1="179" y1="218" x2="179" y2="176" stroke="#cf222e" stroke-width="1.5"/>
+<line x1="179" y1="224" x2="358" y2="224" stroke="#cf222e" stroke-width="1.4" marker-end="url(#ar2)"/><text x="440" y="228" font-size="11" fill="#cf222e">约 2.4 s：拉取 + 一两个短步</text>
+</svg><div class="cap">图 3 · 示意图（非实测时间线）。同样 1.5 s 的拉取，在长步下要等到步边界才能推进，总时长被放大到 6–7 s；在短步下只多出零点几秒。实测见表 4。</div></div>
+<p>第 7.2 节的两处改动保留：逻辑正确、有针对性测试、不影响非导入请求，可能对尾部也有帮助；但它们不能解决步长问题。</p>
+
+<h2 id="s8">8. 遗留风险</h2>
+<table>
+<tr><th class="l">问题</th><th class="l">原理与触发条件</th><th class="l">影响与现状</th></tr>
+<tr><td class="l">本地前缀缓存命中后只剩 1 个 token</td><td class="l">与 6.2 同一原理，来源换成本地前缀缓存（命中上限 N−1，按 256 对齐）。需要 prompt 长度对 256 取余为 1，且本地缓存恰好有前 N−1 个 token，现实中主要是同一 prompt 原样重发。P1 本地命中很少（S8b 中约为外部命中的 1.4%）；P2 本地命中率高（S8a 约 68%），暴露面更大。</td><td class="l">原分支已有。概率低，但触发后生产者退出；D 的冷页在 P1 池中，所以 P1 退出会连带 D。修法很小：对要交接的请求把本地命中上限设为 N−2。</td></tr>
+<tr><td class="l">store 任一 key 加载失败，引擎直接退出</td><td class="l">外部存储“先查后取”，读取时 key 可能已被淘汰或遇到故障。健壮的做法是把失败的块标为无效、回退并重算。本仓库的失效块处理按单个 KV group 解包（代码里有 TODO），混合布局下不论哪种失败策略都会抛 <code>ValueError</code>。</td><td class="l">vLLM 上游自带的限制。两轮压测中 store 只用了约 141 / 600 GB，淘汰 0 次，P1 读 1.28 亿个 key、P2 读 4,060 万个 key，失败 0；store 写满开始淘汰后会成为现实的单点。修法需要单独设计（多 group 回退，或至少只让受影响请求失败）。</td></tr>
+<tr><td class="l">代理 keep-alive 竞争</td><td class="l">代理复用一条正好被服务端关闭的空闲连接，读响应头时连接被断开</td><td class="l">812 个请求中出现 1 次；代理层可在“请求未送达”时重试一次</td></tr>
+<tr><td class="l">样本量</td><td class="l">每种配置只跑了一轮</td><td class="l">尾部指标（p99）的噪声范围未知</td></tr>
+</table>
+
+<h2 id="s9">9. 后续方向（待定）</h2>
+<p>要缩短导入请求在 P1 上的时间，需要让 P1 不再跑长步。三个方向：</p>
+<ol>
+<li><b>首轮请求也交给 P2</b>（代理 <code>--import all</code>）。不改代码，符合“P2 专做 prefill、P1 主要负责转交”的设计；P2 的 GPU 利用率只有 42%，有余量。代价是首轮请求也要多走一次导入。这一轮同时可以检验第 7.3 节的判断：P1 不跑长 prefill 时，导入的 P1 段应降到约 3.5 s。</li>
+<li><b>导入在途时限制 P1 的 prefill 块大小</b>（例如 2048 token）。要改调度器，步长可缩到约 0.6 s；但导入几乎一直在途，实际上等于 P1 一直用小块，直连 prefill 的效率会下降。</li>
+<li><b>调小 P1 的 <code>max_num_batched_tokens</code></b>。只改配置，取舍与第二种类似，但全局生效。</li>
+</ol>
+<p>其他待办：遗留风险中的两项修复；诊断跟踪代码是否保留；整理提交（目前全部未提交）；LEASH 账本在导入请求准入时记入借出预算的接口（计划 §3.6）。</p>
+
+<h2 id="sa">附录：产物清单</h2>
+<h3>代码（<code>/dockerdata/wt-p2import</code>，未提交）</h3>
+<table>
+<tr><th class="l">文件</th><th class="l">内容</th></tr>
+<tr><td class="l"><code>vllm/v1/unified_kv/import_handoff.py</code>（新，67 行）</td><td class="l">导入标记与 P2 交接校验</td></tr>
+<tr><td class="l"><code>vllm/v1/core/sched/scheduler.py</code>（+137 / −11）</td><td class="l">交接豁免、准入校验、导入不查本地缓存、结束步跳过早装与重整、导入准入（预算预留、前瞻放行）、诊断日志</td></tr>
+<tr><td class="l"><code>vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py</code></td><td class="l">交接改用 P2 的 warm 列表</td></tr>
+<tr><td class="l"><code>.../mooncake/store/scheduler.py</code></td><td class="l">6.1 被拒绝的加载不登记保存；6.2 查询范围上限</td></tr>
+<tr><td class="l"><code>.../nixl/base_worker.py</code>、<code>.../nixl/peer_fetch_negotiation.py</code></td><td class="l">6.3 TTL 清理豁免消费者；属主绑定诊断跟踪（默认关闭）</td></tr>
+<tr><td class="l"><code>.../mooncake/store/worker.py</code>、<code>.../multi_connector.py</code>、<code>.../nixl/pull_worker.py</code></td><td class="l">只有诊断跟踪（默认关闭）</td></tr>
+</table>
+<h3>测试</h3>
+<ul>
+<li><code>tests/v1/unified_kv/test_import_handoff.py</code>（新，15 个用例）：P2 warm 列表注入、交接校验与失败关闭、结束步钩子、交接豁免、无效导入只让该请求失败、导入不被长 prefill 挡住。</li>
+<li><code>tests/v1/kv_connector/unit/test_mooncake_store_scheduler.py</code>：<code>test_declined_pending_load_queues_nothing</code>、<code>test_producer_hit_never_leaves_one_token</code>（4 组）；补齐请求桩的 <code>kv_transfer_params</code>。</li>
+<li><code>tests/v1/kv_connector/unit/test_nixl_connector.py</code>：<code>test_engine_ttl_keeps_peer_fetch_consumer</code>。</li>
+<li><code>tests/v1/unified_kv/test_archive_integration.py</code>：请求桩补 <code>kv_transfer_params</code>。</li>
+</ul>
+<h3>脚本（<code>pd_dsv4_run/p2import/</code>，部署在各机 <code>/dockerdata/ukv3m/agentx_repro/scripts_p2i</code>）</h3>
+<p><code>p2i_proxy.py</code>、<code>start_p2.sh</code>、<code>run_case_p2i.py</code>、<code>run_p2i.sh</code>、<code>queue_p2i.sh</code>（入口：<code>queue_p2i.sh NAME POLICY PARALLEL:SECONDS [-- HOOK]</code>）、<code>group_g.env</code>、<code>smoke_p2i.py</code>、<code>analyze_p2i.py</code>、<code>drive_s8c.sh</code>；从丙对沿用的 <code>start_3m.sh</code>、<code>env_pair.sh</code>、<code>store_master_3m.sh</code>、<code>kv_sampler.py</code>、<code>analyze.py</code>、<code>smoke_3m.py</code>、<code>common.env</code>。</p>
+<h3>运行数据（28.12.25.81:<code>/dockerdata/ukv3m/agentx_repro/runs_p2i/</code>）</h3>
+<table>
+<tr><th class="l">目录</th><th class="l">内容</th></tr>
+<tr><td class="l"><code>s4_probe_tcp7</code>、<code>s5_probe_rdma</code></td><td class="l">表 1 的探针（TCP / RDMA）</td></tr>
+<tr><td class="l"><code>s6_concurrent</code>、<code>s6b_ab</code></td><td class="l">表 2 的并发测试</td></tr>
+<tr><td class="l"><code>s8a_agx_followup</code>、<code>s8b_agx_none</code>、<code>s8c_agx_followup_admit</code></td><td class="l">表 3 的三轮 AgentX；汇总 <code>summary_s8.json</code>、<code>summary_s8c.json</code></td></tr>
+<tr><td class="l"><code>s8a_agx_followup.crash_1tok</code>、<code>.lookup_fail</code>、<code>.ttl_evict</code>，<code>s8b_agx_none.aborted*</code></td><td class="l">6.2、6.3 中失败或中断的运行，留作证据</td></tr>
+</table>
+</body></html>
