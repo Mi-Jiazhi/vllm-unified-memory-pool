@@ -12,7 +12,7 @@
 #include <cstdint>
 
 constexpr int UKV_MAX_BATCH_REQUESTS = 256;
-constexpr int UKV_MAX_PAGES_PER_REQUEST = 16384;
+constexpr int UKV_MAX_PAGES_PER_REQUEST = 49152;
 constexpr int UKV_BITMAP_WORDS_PER_REQUEST = UKV_MAX_PAGES_PER_REQUEST / 32;
 
 // Fault codes. Any non-zero value after a request has been published is

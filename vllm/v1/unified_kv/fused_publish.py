@@ -50,7 +50,7 @@ FUSED_GROUPING = (
 _MAX_REQUESTS = 256
 # ukv_publish_and_map_kernel assigns one 32-bit bitmap word per thread
 # (kFusedPublishThreads = 512 -> 16384 pages).
-_MAX_PAGE_STRIDE = 16384
+_MAX_PAGE_STRIDE = 49152
 
 
 def page_stride_for(max_pages: int) -> int | None:

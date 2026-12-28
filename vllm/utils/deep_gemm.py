@@ -312,6 +312,53 @@ def set_num_sms(num_sms: int) -> None:
     dg.set_num_sms(num_sms)
 
 
+def apply_deep_gemm_sm_reservation(
+    device: torch.device | int | None = None,
+) -> int:
+    """Apply DeepGEMM SM reservation (even count) and return active num_sms.
+
+    When ``VLLM_DEEP_GEMM_RESERVED_SMS`` is ``-1`` (auto), reserves 1 SM on
+    non-last pipeline stages under ``VLLM_V1_PP_DECODE_CADENCE=1`` so persistent
+    DeepGEMM grids (notably ``sm90_fp8_paged_mqa_logits``) do not spill into a
+    second wave against the resident 1-CTA ``pp_sampled_tokens`` NCCL broadcast.
+    Never increases an already-lowered DeepGEMM SM count (e.g. producer smcut).
+    """
+    _lazy_init()
+    cur_sms = get_num_sms()
+    reserved = envs.VLLM_DEEP_GEMM_RESERVED_SMS
+    if reserved < 0:
+        reserved = 0
+        ring_mode = (
+            os.environ.get("VLLM_PP_TOKEN_RING_MODE", "deferred").strip().lower()
+        )
+        if envs.VLLM_V1_PP_DECODE_CADENCE and ring_mode == "nccl":
+            try:
+                from vllm.distributed.parallel_state import get_pp_group
+
+                pp = get_pp_group()
+                if pp.world_size > 1 and not pp.is_last_rank:
+                    reserved = 1
+            except Exception:
+                reserved = 0
+    if reserved > 0:
+        dev = torch.cuda.current_device() if device is None else device
+        raw_sms = torch.cuda.get_device_properties(dev).multi_processor_count
+        # DeepGEMM FP8 GEMM heuristics assert num_sms % 2 == 0.
+        target_sms = max(2, (raw_sms - reserved) & ~1)
+        if target_sms < cur_sms:
+            set_num_sms(target_sms)
+            cur_sms = get_num_sms()
+            logger.info_once(
+                "DeepGEMM / DSA indexer grids use %d of %d SMs "
+                "(reserved=%d, VLLM_DEEP_GEMM_RESERVED_SMS=%d)",
+                cur_sms,
+                raw_sms,
+                reserved,
+                envs.VLLM_DEEP_GEMM_RESERVED_SMS,
+            )
+    return cur_sms
+
+
 def get_mk_alignment_for_contiguous_layout() -> list[int]:
     _lazy_init()
     if _get_mk_alignment_for_contiguous_layout_impl is None:
@@ -735,6 +782,7 @@ __all__ = [
     "is_deep_gemm_supported",
     "get_num_sms",
     "set_num_sms",
+    "apply_deep_gemm_sm_reservation",
     "should_use_deepgemm_for_fp8_linear",
     "get_col_major_tma_aligned_tensor",
     "get_mk_alignment_for_contiguous_layout",

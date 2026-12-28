@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import array
+import os
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
 
 from vllm.v1.core.block_pool_types import QualifiedBlockId
 
@@ -46,6 +50,43 @@ class NewRequestData:
     prefill_token_ids: list[int] | None = None
     request_generation: int = 0
     prompt_token_ids_offset: int = 0
+    _block_ids_np: tuple[np.ndarray, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_block_ids_np", None)
+        blks = state.get("block_ids")
+        if (
+            blks
+            and len(blks) >= 2
+            and os.environ.get("UNIFIED_KV_PACK_IPC_ARRAYS", "1") != "0"
+        ):
+            lens = tuple(len(r) for r in blks)
+            if sum(lens) >= 256:
+                raw = b"".join(array.array("i", r).tobytes() for r in blks)
+                state["block_ids"] = None
+                state["_packed_block_ids"] = (lens, raw)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        packed = state.pop("_packed_block_ids", None)
+        self.__dict__.update(state)
+        self._block_ids_np = None
+        if packed is not None:
+            lens, raw = packed
+            flat = np.frombuffer(raw, dtype=np.int32)
+            np_rows: list[np.ndarray] = []
+            py_rows: list[list[int]] = []
+            off = 0
+            for ln in lens:
+                sl = flat[off : off + ln]
+                np_rows.append(sl)
+                py_rows.append(sl.tolist())
+                off += ln
+            self.block_ids = tuple(py_rows)
+            self._block_ids_np = tuple(np_rows)
 
     @classmethod
     def from_request(
@@ -56,6 +97,7 @@ class NewRequestData:
         *,
         prompt_token_ids: list[int] | None = None,
         prompt_token_ids_offset: int = 0,
+        sampling_params: SamplingParams | None = None,
     ) -> "NewRequestData":
         return cls(
             req_id=request.request_id,
@@ -65,7 +107,11 @@ class NewRequestData:
                 else request.prompt_token_ids
             ),
             mm_features=request.mm_features,
-            sampling_params=request.sampling_params,
+            sampling_params=(
+                sampling_params
+                if sampling_params is not None
+                else request.sampling_params
+            ),
             pooling_params=request.pooling_params,
             block_ids=block_ids,
             num_computed_tokens=request.num_computed_tokens,

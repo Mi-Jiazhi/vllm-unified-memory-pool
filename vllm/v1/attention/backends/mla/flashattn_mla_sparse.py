@@ -97,7 +97,7 @@ class FlashAttnMLASparseBackend(AttentionBackend):
             if vllm_config.parallel_config.decode_context_parallel_size > 1:
                 return "FlashAttention MLA Sparse does not support DCP for now"
 
-            hf_config = vllm_config.model_config.hf_config
+            hf_config = vllm_config.model_config.hf_text_config
             if not hasattr(hf_config, "index_topk"):
                 return "FlashAttention MLA Sparse requires model with index_topk"
         return None
@@ -149,7 +149,7 @@ class FlashAttnMLASparseMetadataBuilder(
 
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
 
-        self.topk_tokens = vllm_config.model_config.hf_config.index_topk
+        self.topk_tokens = vllm_config.model_config.hf_text_config.index_topk
         self.req_id_per_token_buffer = torch.empty(
             (vllm_config.scheduler_config.max_num_batched_tokens,),
             dtype=torch.int32,

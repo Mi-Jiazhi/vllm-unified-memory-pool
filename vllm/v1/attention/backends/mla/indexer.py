@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+import os
 import torch
 
 import vllm.envs as envs
@@ -11,6 +12,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import (
+    apply_deep_gemm_sm_reservation,
     get_paged_mqa_logits_metadata,
     has_deep_gemm,
 )
@@ -212,6 +214,11 @@ class DeepSeekV32IndexerDecodeMetadata:
     decode_lens: torch.Tensor
     requires_padding: bool
     schedule_metadata: torch.Tensor
+    # Decode TP Batch-Split Indexer shard bounds [shard_req_start, shard_req_end).
+    # shard_req_end == -1 indicates unsharded (legacy/test construction).
+    shard_req_start: int = 0
+    shard_req_end: int = -1
+    shard_active: bool = False
 
 
 @dataclass
@@ -236,15 +243,13 @@ class DeepseekV32IndexerMetadata:
 
 def get_max_prefill_buffer_size(vllm_config: VllmConfig):
     max_model_len = vllm_config.model_config.max_model_len
-    # NOTE(Chen): 40 is a magic number for controlling the prefill buffer size.
+    mult = max(1, int(os.environ.get("VLLM_FLASHMLA_PREFILL_WORKSPACE_MULT", "5") or 5))
     # Each entry is 128 fp8 bytes and 4 scale bytes for a total of 132 bytes.
-    # The flashmla_sparse backend uses a workspace size of 5 * max_model_len.
+    # The flashmla_sparse backend uses a workspace size of mult * max_model_len.
     # The memory usage of the workspace there is 576 * 2 bytes; so we size this as
-    # (576 * 2 // 132) * 5 = 40 to maximize this workspace size while still fitting
-    # within the flashmla_sparse workspace.
-    # For DeepSeek-V3.2, the max_model_len is 163840.
-    #   40 * 163840 * 132 = 865075200 bytes = 825 MB
-    return max_model_len * 40
+    # (576 * 2 // 132) * mult (40 at mult=5, 16 at mult=2) to maximize this
+    # workspace size while still fitting within the flashmla_sparse workspace.
+    return max_model_len * (576 * 2 // 132) * mult
 
 
 class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
@@ -300,6 +305,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         )
 
         sm_count = num_compute_units(self.device.index)
+        if current_platform.is_cuda() and has_deep_gemm():
+            sm_count = apply_deep_gemm_sm_reservation(self.device)
         self.num_sms = sm_count
 
         self.offsets_buffer = torch.arange(
@@ -365,6 +372,63 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 dtype=torch.int32,
                 device=self.device,
             )
+
+        # Eagerly initialize the NVLS/P2P topk channel before any CUDA Graph
+        # capture when Decode TP Batch-Split Indexer is enabled (covers both
+        # UKV=1 and Base3 UKV=0 decode workers).
+        self._maybe_init_batch_split_channel()
+
+    def _maybe_init_batch_split_channel(self) -> None:
+        from vllm.distributed.parallel_state import (
+            get_tp_group,
+            model_parallel_is_initialized,
+        )
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+
+        ukv_cfg = get_unified_kv_config()
+        if (
+            not ukv_cfg.indexer_batch_split
+            or not ukv_cfg.nvls_p2p_topk
+            or not current_platform.is_cuda()
+            or not model_parallel_is_initialized()
+        ):
+            return
+        tp_group = get_tp_group()
+        if tp_group.world_size > 1 and not torch.cuda.is_current_stream_capturing():
+            from vllm.v1.unified_kv.nvls_p2p_bcast import ensure_nvls_p2p_bcast
+
+            ensure_nvls_p2p_bcast(tp_group)
+
+    def _resolve_decode_shard(self, batch_size: int) -> tuple[int, int, bool]:
+        from vllm.distributed.parallel_state import (
+            get_tp_group,
+            model_parallel_is_initialized,
+        )
+        from vllm.v1.unified_kv.config import get_unified_kv_config
+        from vllm.v1.unified_kv.nvls_p2p_bcast import (
+            compute_decode_tp_shard,
+            ensure_nvls_p2p_bcast,
+        )
+
+        ukv_cfg = get_unified_kv_config()
+        if not ukv_cfg.indexer_batch_split or not model_parallel_is_initialized():
+            return 0, batch_size, False
+        tp_group = get_tp_group()
+        if tp_group.world_size <= 1:
+            return 0, batch_size, False
+        if (
+            ukv_cfg.nvls_p2p_topk
+            and current_platform.is_cuda()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            ensure_nvls_p2p_bcast(tp_group)
+        return compute_decode_tp_shard(
+            batch_size,
+            tp_group.rank_in_group,
+            tp_group.world_size,
+            ukv_cfg.indexer_batch_split_min_reqs,
+            enabled=True,
+        )
 
     def _prepare_decode_tensors(
         self,
@@ -567,13 +631,27 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         if seq_lens.dim() == 1:
             seq_lens = seq_lens.unsqueeze(-1)
 
+        req_start, req_end, shard_active = self._resolve_decode_shard(
+            seq_lens.shape[0]
+        )
+
         # DeepGEMM is required for the paged MQA logits on CUDA devices
         if current_platform.is_cuda() and has_deep_gemm():
-            self.scheduler_metadata_buffer[:] = get_paged_mqa_logits_metadata(
-                seq_lens,
-                self.kv_cache_spec.storage_block_size,
-                self.num_sms,
-            )
+            if shard_active:
+                if req_end > req_start:
+                    self.scheduler_metadata_buffer[:] = (
+                        get_paged_mqa_logits_metadata(
+                            seq_lens[req_start:req_end],
+                            self.kv_cache_spec.storage_block_size,
+                            self.num_sms,
+                        )
+                    )
+            else:
+                self.scheduler_metadata_buffer[:] = get_paged_mqa_logits_metadata(
+                    seq_lens,
+                    self.kv_cache_spec.storage_block_size,
+                    self.num_sms,
+                )
 
         return DeepSeekV32IndexerDecodeMetadata(
             block_table=block_table,
@@ -581,6 +659,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             decode_lens=decode_lens,
             requires_padding=requires_padding,
             schedule_metadata=self.scheduler_metadata_buffer,
+            shard_req_start=req_start,
+            shard_req_end=req_end,
+            shard_active=shard_active,
         )
 
     def build(
@@ -882,11 +963,25 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     num_decodes : metadata.num_decode_tokens
                 ] = 0
             if uses_deep_gemm:
-                self.scheduler_metadata_buffer[:] = get_paged_mqa_logits_metadata(
-                    decode.seq_lens,
-                    self.kv_cache_spec.storage_block_size,
-                    self.num_sms,
-                )
+                if decode.shard_active:
+                    if decode.shard_req_end > decode.shard_req_start:
+                        self.scheduler_metadata_buffer[:] = (
+                            get_paged_mqa_logits_metadata(
+                                decode.seq_lens[
+                                    decode.shard_req_start : decode.shard_req_end
+                                ],
+                                self.kv_cache_spec.storage_block_size,
+                                self.num_sms,
+                            )
+                        )
+                else:
+                    self.scheduler_metadata_buffer[:] = (
+                        get_paged_mqa_logits_metadata(
+                            decode.seq_lens,
+                            self.kv_cache_spec.storage_block_size,
+                            self.num_sms,
+                        )
+                    )
         else:
             if self.compress_ratio > 1:
                 num_tokens = metadata.num_decode_tokens

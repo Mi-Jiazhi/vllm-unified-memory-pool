@@ -101,6 +101,10 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# ModelOpt's canonical 2D block-FP8 linear algo, plus the early alias some
+# composed checkpoints use for the same tensor layout.
+_BLOCK_FP8_LINEAR_ALGOS = ("FP8_PB_WO", "FP8_BLOCK_SCALES")
+
 QUANT_ALGOS = [
     # FP8 (per-tensor weight + optional static activation scale).
     "FP8",
@@ -1616,6 +1620,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
             a13_scale=layer.w13_input_scale,
             a2_scale=layer.w2_input_scale,
             swiglu_limit=getattr(layer, "swiglu_limit", None),
+            layer=layer,
         )
 
     @property
@@ -2283,6 +2288,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         fp8_config: ModelOptFp8Config,
         nvfp4_config: ModelOptNvFp4Config,
         w4a16_nvfp4_config: ModelOptNvFp4Config,
+        fp8_pb_wo_config: ModelOptFp8Config | None = None,
     ) -> None:
         super().__init__(exclude_modules)
         self.kv_cache_quant_method = kv_cache_quant_method
@@ -2290,6 +2296,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         self.fp8_config = fp8_config
         self.nvfp4_config = nvfp4_config
         self.w4a16_nvfp4_config = w4a16_nvfp4_config
+        self.fp8_pb_wo_config = fp8_pb_wo_config
 
     def get_name(self) -> QuantizationMethods:
         return "modelopt_mixed"
@@ -2361,6 +2368,14 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             kv_cache_quant_method=kv_cache_quant_method,
             exclude_modules=[],
         )
+        # Sibling config for layers that declare quant_algo: "FP8_PB_WO"
+        # (128x128 block-scaled FP8 weights, dynamic per-block activations).
+        fp8_pb_wo_config = ModelOptFp8Config(
+            quant_method="FP8_PB_WO",
+            is_checkpoint_fp8_serialized=True,
+            kv_cache_quant_method=kv_cache_quant_method,
+            exclude_modules=[],
+        )
         nvfp4_config = ModelOptNvFp4Config(
             is_checkpoint_nvfp4_serialized=True,
             kv_cache_quant_algo=kv_cache_quant_method,
@@ -2387,6 +2402,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             fp8_config=fp8_config,
             nvfp4_config=nvfp4_config,
             w4a16_nvfp4_config=w4a16_nvfp4_config,
+            fp8_pb_wo_config=fp8_pb_wo_config,
         )
 
     def _resolve_quant_algo(self, prefix: str) -> str | None:
@@ -2482,6 +2498,9 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         if isinstance(layer, (LinearBase, ParallelLMHead)):
             if quant_algo == "FP8":
                 return ModelOptFp8LinearMethod(self.fp8_config)
+            if quant_algo in _BLOCK_FP8_LINEAR_ALGOS:
+                assert self.fp8_pb_wo_config is not None
+                return ModelOptFp8PbWoLinearMethod(self.fp8_pb_wo_config)
             if quant_algo == "NVFP4":
                 return ModelOptNvFp4LinearMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":

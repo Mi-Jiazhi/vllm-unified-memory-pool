@@ -15,7 +15,11 @@ def moe_align_block_size(
     expert_map: torch.Tensor | None = None,
     pad_sorted_ids: bool = False,
     ignore_invalid_experts: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_scatter_idx: bool = False,
+) -> (
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+):
     """
     Aligns the token distribution across experts to be compatible with block
     size for matrix multiplication.
@@ -99,6 +103,17 @@ def moe_align_block_size(
 
     if expert_map is not None and not ignore_invalid_experts:
         expert_ids = expert_map[expert_ids]
+
+    if return_scatter_idx:
+        if expert_map is not None and not ignore_invalid_experts:
+            raise ValueError("scatter_idx with expert_map requires ignore_invalid_experts")
+        flat = topk_ids.reshape(-1)
+        valid = (flat >= 0) & (flat < num_experts)
+        if expert_map is not None:
+            valid = valid & (expert_map[flat.clamp(0, num_experts - 1)] >= 0)
+        idx = torch.arange(flat.numel(), dtype=torch.int32, device=topk_ids.device)
+        scatter_idx = torch.where(valid, idx, -1).unsqueeze(1).contiguous()
+        return sorted_ids, expert_ids, num_tokens_post_pad, scatter_idx
 
     return sorted_ids, expert_ids, num_tokens_post_pad
 

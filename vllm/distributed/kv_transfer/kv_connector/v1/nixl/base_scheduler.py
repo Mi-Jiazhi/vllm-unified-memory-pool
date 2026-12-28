@@ -39,7 +39,9 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     MambaSpec,
+    SlidingWindowMLASpec,
     SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.unified_kv.early_install import (
     EARLY_INSTALL_STATS,
@@ -243,12 +245,20 @@ class NixlBaseConnectorScheduler:
 
         # Gather Sliding Window sizes for each kv cache group (if any) in number of
         # blocks per KV cache group. This is used to clip the local attention window.
-        sw_sizes_tokens: list[tuple[int, int]] = [
-            (g.kv_cache_spec.sliding_window, g.kv_cache_spec.block_size)
-            if isinstance(g.kv_cache_spec, SlidingWindowSpec)
-            else (0, self.block_size)
-            for g in kv_cache_config.kv_cache_groups
-        ]
+        sw_sizes_tokens: list[tuple[int, int]] = []
+        for g in kv_cache_config.kv_cache_groups:
+            spec = g.kv_cache_spec
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                inner_specs = list(spec.kv_cache_specs.values())
+                if inner_specs and all(
+                    isinstance(s, (SlidingWindowSpec, SlidingWindowMLASpec))
+                    for s in inner_specs
+                ):
+                    spec = inner_specs[0]
+            if isinstance(spec, (SlidingWindowSpec, SlidingWindowMLASpec)):
+                sw_sizes_tokens.append((spec.sliding_window, spec.block_size))
+            else:
+                sw_sizes_tokens.append((0, self.block_size))
         # cdiv(n_tokens, block_size) gives blocks/window; add 1 to conservatively
         # account for boundary overlap eg window isn't fully aligned with blocks.
         self.blocks_per_sw = [
@@ -768,6 +778,7 @@ class NixlBaseConnectorScheduler:
         block_ids: BlockIds,
     ):
         from vllm.v1.kv_cache_interface import (
+            SlidingWindowMLASpec,
             SlidingWindowSpec,
             UniformTypeKVCacheSpecs,
         )
@@ -813,7 +824,8 @@ class NixlBaseConnectorScheduler:
                 else dict.fromkeys(group.layer_names, group_spec)
             )
             if not all(
-                isinstance(spec, SlidingWindowSpec) for spec in layer_specs.values()
+                isinstance(spec, (SlidingWindowSpec, SlidingWindowMLASpec))
+                for spec in layer_specs.values()
             ):
                 continue
             retained_pages = self.blocks_per_sw[group_id]

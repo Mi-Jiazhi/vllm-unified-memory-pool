@@ -679,6 +679,10 @@ def _split_mla_writeback_layers(no_compile_layers, attn_metadata) -> list:
         if (
             callable(getattr(impl, "_unified_kv_decoder_for", None))
             and getattr(impl, "kv_cache_dtype", None) == "fp8_ds_mla"
+            # A cross-layer KV-sharing layer writes no KV of its own; its
+            # anchor is scanned once, so including it would write the same
+            # rows back once per sharing layer.
+            and getattr(layer, "kv_sharing_target_layer_name", None) is None
         ):
             layers.append((name, layer))
     _SPLIT_MLA_WRITEBACK_LAYERS = (
