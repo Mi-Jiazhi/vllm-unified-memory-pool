@@ -1,5 +1,8 @@
 # Unified KV for DeepSeek V4(vLLM fork)
 
+**论文实验与分支导航**：见 [UnifiedKV / UnifiedSparse 复现手册](UNIFIED_KV_REPRODUCTION.md)。
+手册列出各分支用途、部署源码恢复、AgentX / TraceLab / LEASH 启动方法，以及从原始记录到论文图件的核验步骤。
+
 本仓库是 [vLLM](https://github.com/vllm-project/vllm) 的一个功能分支(基线分支 `lserve`,开发分支 `unified_kv_deepseekV4_flash`),在其上实现了 **Unified KV(统一内存池 / KV 部分驻留)** 系统,目标场景是 **DeepSeek V4 Flash FP8** 在 8×Hopper GPU 上的 **P/D 分离**(Prefill/Decode 解耦)长上下文推理。
 
 核心理念:decode 侧不持有全量 KV cache,而是只驻留一部分"热页"(warm pages);每步 decode 时,稀疏注意力选中但未驻留的页(miss pages)通过 **NVLink peer fetch**(producer 侧常驻拷贝引擎)按需从 prefill 侧拉取,并通过 **split attention**(本地 pass + 远端 pass + LSE 合并)在不阻塞传输的情况下完成注意力计算。
