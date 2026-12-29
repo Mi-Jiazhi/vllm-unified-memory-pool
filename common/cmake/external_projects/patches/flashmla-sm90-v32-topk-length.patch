@@ -1,0 +1,120 @@
+diff --git a/csrc/params.h b/csrc/params.h
+index 4433e8d..1ec95ea 100644
+--- a/csrc/params.h
++++ b/csrc/params.h
+@@ -12,7 +12,7 @@ struct __align__(4*8) DecodingSchedMeta {
+     int begin_block_idx, end_block_idx; // Inclusive, exclusive
+     int begin_split_idx;
+     int is_first_req_splitted, is_last_req_splitted;
+-    int _pad[1];
++    int is_full_width_plan;     // Sparse, planned without topk_length or extra_topk_length
+ };
+ static constexpr int DecodingSchedMetaSize = sizeof(DecodingSchedMeta);
+ 
+diff --git a/csrc/sm90/decode/sparse_fp8/splitkv_mla.cuh b/csrc/sm90/decode/sparse_fp8/splitkv_mla.cuh
+index 9994568..0b30f3e 100644
+--- a/csrc/sm90/decode/sparse_fp8/splitkv_mla.cuh
++++ b/csrc/sm90/decode/sparse_fp8/splitkv_mla.cuh
+@@ -158,14 +158,19 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+         int start_block_idx, end_block_idx;
+         bool is_no_split;
+ 
++        int topk_length;
+         // The following fields are only valid for MODEL1
+-        int topk_length, extra_topk_length, num_orig_kv_blocks;
++        int extra_topk_length, num_orig_kv_blocks;
+     };
+     auto get_cur_req_info = [&](int batch_idx) -> MainloopArgs {
+         MainloopArgs args;
+         int total_topk_padded;
+         if constexpr (MODEL_TYPE == ModelType::V32) {
+-            total_topk_padded = params.topk;
++            int topk_length = params.topk_length ? __ldg(params.topk_length + batch_idx) : params.topk;
++            total_topk_padded = max(ku::ceil(topk_length, (int)TOPK_BLOCK_SIZE), (int)TOPK_BLOCK_SIZE);
++            args.topk_length = topk_length;
++            args.extra_topk_length = 0;
++            args.num_orig_kv_blocks = total_topk_padded / TOPK_BLOCK_SIZE;
+         } else {
+             int topk_length = params.topk_length ? __ldg(params.topk_length + batch_idx) : params.topk;
+             int orig_topk_padded = max(ku::ceil(topk_length, (int)TOPK_BLOCK_SIZE), (int)TOPK_BLOCK_SIZE);
+@@ -176,8 +181,21 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+             args.num_orig_kv_blocks = orig_topk_padded / TOPK_BLOCK_SIZE;
+         }
+ 
+-        args.start_block_idx = batch_idx == sched_meta.begin_req_idx ? sched_meta.begin_block_idx : 0;
+-        args.end_block_idx = batch_idx == sched_meta.end_req_idx ? sched_meta.end_block_idx : total_topk_padded / TOPK_BLOCK_SIZE;
++        int plan_begin_block_idx = sched_meta.begin_block_idx;
++        int plan_end_block_idx = sched_meta.end_block_idx;
++        if constexpr (MODEL_TYPE == ModelType::V32) {
++            if (sched_meta.is_full_width_plan) {
++                // The plan spans params.topk for every row, so it can be reused with any
++                // topk_length: spread this row's blocks over the same splits. A split
++                // left with no blocks stores lse = -inf, which the combine ignores.
++                int planned_blocks = params.topk / TOPK_BLOCK_SIZE;
++                int row_blocks = total_topk_padded / TOPK_BLOCK_SIZE;
++                plan_begin_block_idx = plan_begin_block_idx * row_blocks / planned_blocks;
++                plan_end_block_idx = plan_end_block_idx * row_blocks / planned_blocks;
++            }
++        }
++        args.start_block_idx = batch_idx == sched_meta.begin_req_idx ? plan_begin_block_idx : 0;
++        args.end_block_idx = batch_idx == sched_meta.end_req_idx ? plan_end_block_idx : total_topk_padded / TOPK_BLOCK_SIZE;
+         args.is_no_split = batch_idx == sched_meta.begin_req_idx ? !sched_meta.is_first_req_splitted : (batch_idx == sched_meta.end_req_idx ? !sched_meta.is_last_req_splitted : true);
+ 
+         return args;
+@@ -471,7 +489,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+             int nxt_token_indexs[NUM_TOKENS_PER_THREAD];
+             CUTE_UNROLL
+             for (int round = 0; round < NUM_TOKENS_PER_THREAD; ++round) {
+-                if (MODEL_TYPE == ModelType::V32 || args.start_block_idx < args.num_orig_kv_blocks)
++                if (args.start_block_idx < (MODEL_TYPE == ModelType::V32 ? args.end_block_idx : args.num_orig_kv_blocks))
+                     nxt_token_indexs[round] = __ldg(gIndices + args.start_block_idx*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + round*NUM_TOKENS_PER_ROUND + my_token_idx_base);
+             }
+ 
+@@ -528,11 +546,9 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+                             nxt_token_indexs[round] = __ldg(gExtraIndices + (block_idx+1-args.num_orig_kv_blocks)*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx);
+                     }
+                     
+-                    if constexpr (MODEL_TYPE == ModelType::MODEL1) {
+-                        // For MODEL1, we need to check whether the token_index is within topk_length
+-                        if (rel_block_idx*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx >= topk_length) {
+-                            token_index = -1;   // To prevent IMA when we have invalid (e.g. INT_MAX) topk indexes outside topk_length
+-                        }
++                    // Check whether the token_index is within topk_length
++                    if (rel_block_idx*TOPK_BLOCK_SIZE + idx_in_cluster*(TOPK_BLOCK_SIZE/2) + my_token_idx >= topk_length) {
++                        token_index = -1;   // To prevent IMA when we have invalid (e.g. INT_MAX) topk indexes outside topk_length
+                     }
+ 
+                     int block_index = token_index == -1 ? 0 : (int)((uint32_t)token_index/(uint32_t)page_block_size);   // Use uint32_t division and mod to improve performance
+@@ -628,11 +644,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::devfunc(const SparseAttnD
+                 if (idx_in_warpgroup < 32) {
+                     // We put this after fence_view_async_shared() since this won't be read by async proxy
+                     auto is_index_valid = [&](int index, int offset_within_thread) -> bool {
+-                        if constexpr (MODEL_TYPE == ModelType::V32) {
+-                            return index != -1;
+-                        } else {
+-                            return index != -1 && rel_block_idx*TOPK_BLOCK_SIZE + lane_idx*2 + offset_within_thread < topk_length;
+-                        }
++                        return index != -1 && rel_block_idx*TOPK_BLOCK_SIZE + lane_idx*2 + offset_within_thread < topk_length;
+                     };
+                     int2 indices = __ldg((int2*)(indices_base + lane_idx*2));
+                     *(char2*)(&plan.is_kv_valid[buf_idx][lane_idx*2]) = {
+@@ -698,7 +710,6 @@ void KernelTemplate<MODEL_TYPE, NUM_HEADS>::run(const SparseAttnDecodeParams &pa
+         }
+     } else {
+         KU_ASSERT(params.extra_kv == nullptr, "V3.2 does not support extra KV cache");
+-        KU_ASSERT(params.topk_length == nullptr, "V3.2 does not support dynamic topk length");
+         KU_ASSERT(params.stride_kv_row == 656);  // number of bytes per token (512 fp8 + 4 float32 + 64 bfloat16)
+     }
+ 
+diff --git a/csrc/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu b/csrc/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu
+index 083da60..943862b 100644
+--- a/csrc/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu
++++ b/csrc/smxx/decode/get_decoding_sched_meta/get_decoding_sched_meta.cu
+@@ -69,6 +69,7 @@ get_mla_metadata_kernel(__grid_constant__ const GetDecodeSchedMetaParams params)
+             cur_meta.begin_block_idx = now_block + first_block_idx_shared[now_req_idx];
+             cur_meta.begin_split_idx = now_n_split_idx;
+             cur_meta.is_first_req_splitted = (now_block != 0);
++            cur_meta.is_full_width_plan = params.topk != -1 && !params.topk_length && !params.extra_topk_length;
+             int remain_payload = payload;
+             while (now_req_idx < batch_size) {
+                 int num_blocks = num_blocks_shared[now_req_idx];
