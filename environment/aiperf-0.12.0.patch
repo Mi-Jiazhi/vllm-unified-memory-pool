@@ -1,0 +1,15 @@
+--- a/aiperf/cli_runner/__init__.py
++++ b/aiperf/cli_runner/__init__.py
+@@ -102,10 +102,11 @@
+     setup. Lives at the package root because both consumers live in
+     different submodules.
+     """
++    import os
+     from aiperf.config import BenchmarkRun
+ 
+     return BenchmarkRun(
+-        benchmark_id=benchmark_id or uuid4().hex[:12],
++        benchmark_id=benchmark_id or os.environ.get("AIPERF_BENCHMARK_ID") or uuid4().hex[:12],
+         cfg=config,
+         trial=trial,
+         artifact_dir=artifact_dir or config.artifacts.dir,

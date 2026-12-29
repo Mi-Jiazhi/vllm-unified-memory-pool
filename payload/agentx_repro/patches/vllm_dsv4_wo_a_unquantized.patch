@@ -1,0 +1,30 @@
+diff --git a/vllm/models/deepseek_v4/quant_config.py b/vllm/models/deepseek_v4/quant_config.py
+index 2ffedc97d3..935f3f7fdb 100644
+--- a/vllm/models/deepseek_v4/quant_config.py
++++ b/vllm/models/deepseek_v4/quant_config.py
+@@ -11,6 +11,10 @@ from vllm.model_executor.layers.fused_moe import (
+     RoutedExperts,
+     UnquantizedFusedMoEMethod,
+ )
++from vllm.model_executor.layers.linear import (
++    LinearBase,
++    UnquantizedLinearMethod,
++)
+ from vllm.model_executor.layers.quantization import QuantizationMethods
+ from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+ from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+@@ -191,4 +195,14 @@ class DeepseekV4FP8Config(Fp8Config):
+                 return Mxfp4MoEMethod(layer.moe_config)
+             # expert_dtype == "fp8": fall through to Fp8Config which
+             # returns Fp8MoEMethod with block-wise float32 scales.
++        elif isinstance(layer, LinearBase) and prefix.endswith(".wo_a"):
++            # DeepSeek V4 ships ``wo_a`` as unquantized bf16 while its sibling
++            # attention projections are fp8 block-quantised. Some checkpoints
++            # even list a ``wo_a.scale`` in the safetensors index that no shard
++            # actually contains. Forcing fp8 block quant here therefore leaves
++            # ``weight_scale_inv`` at its zero-initialised value, dequantisation
++            # collapses the weight, and the O projection emits non-finite
++            # values. Keeping it unquantised also selects the plain bmm path in
++            # ``deep_gemm_fp8_o_proj``, which reads the bf16 weight directly.
++            return UnquantizedLinearMethod()
+         return super().get_quant_method(layer, prefix)
