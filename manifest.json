@@ -1,0 +1,271 @@
+{
+  "payload": {
+    "files": 883,
+    "sha256": "22b9934110ed75c422fd8ce10267eef5361b10e40f7978268d406d7be9bc2695"
+  },
+  "trees": {
+    "ctb_new2": {
+      "extensions": "ctb_new2_ext",
+      "files": 5435,
+      "kind": "full",
+      "sha256": "f1f4d947944d6377d32895cb08129e811eeea45a12470c45c9c83e15eef16b81",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "headrb1_dec1": {
+      "files": 2553,
+      "kind": "vllm-only",
+      "sha256": "aacad53938e4df9bbe37a60c1010d285f773059f6ff3f4c8a05f8f376dab5365",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "hg10": {
+      "extensions": "hg10_ext",
+      "files": 5449,
+      "kind": "full",
+      "sha256": "8ad450bc81ee02b1e9bf2e77dd257319aa6eea82486abf53c2a316e6f9873421",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "hg11": {
+      "extensions": "hg11_ext",
+      "files": 5449,
+      "kind": "full",
+      "sha256": "a3ecd4da5f980ee38b35ad66140b29ac95d818c1236abfa28a19d53433204c2c",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "hg12": {
+      "extensions": "hg12_ext",
+      "files": 5449,
+      "kind": "full",
+      "sha256": "a328d3ed30193ae7a3433ed9e1730ff0e0a1d7935446c42bab3b5621bd356fe4",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "hg13": {
+      "extensions": "hg13_ext",
+      "files": 5450,
+      "kind": "full",
+      "sha256": "302b6aeffeb66ffb08af807d3e64ca7375e57ceb0d444ec0dd7f9216d772c1af",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "hg15": {
+      "extensions": "hg15_ext",
+      "files": 5451,
+      "kind": "full",
+      "sha256": "14e7096b09e2d74fb6802d0214a43d4f7548d78a1869e7764e907261698a7dfb",
+      "version": "0.1.dev15566+g7473c3dff.d20261110"
+    },
+    "hg16": {
+      "extensions": "hg16_ext",
+      "files": 5459,
+      "kind": "full",
+      "sha256": "54508a8f913ae11b0c35684f7b0a9efc7e1b36d524cd284199fd1942b2ce1502",
+      "version": "0.1.dev15566+g7473c3dff.d20261110"
+    },
+    "hg17": {
+      "extensions": "hg17_ext",
+      "files": 5459,
+      "kind": "full",
+      "sha256": "407340a25a3d89d95c01fbc4935a2eb5394a7f174b4857a5cd47c28eab26473c",
+      "version": "0.1.dev15566+g7473c3dff.d20261110"
+    },
+    "hg18": {
+      "extensions": "hg18_ext",
+      "files": 5460,
+      "kind": "full",
+      "sha256": "585c10c567c222870f3ff3e3a7e403e18410f68f8437629bf8cb3c52aba1f058",
+      "version": "0.1.dev15566+g7473c3dff.d20261110"
+    },
+    "hg19": {
+      "extensions": "hg19_ext",
+      "files": 5461,
+      "kind": "full",
+      "sha256": "5397361b8c0a537b91902c0aa7e63429e99d08af9e1180905612fc465cfb6f71",
+      "version": "0.1.dev15566+g7473c3dff.d20261110"
+    },
+    "hg20": {
+      "extensions": "hg20_ext",
+      "files": 5463,
+      "kind": "full",
+      "sha256": "29004dc8c38f08ff76aee9a1c63e5dca4e3f9f76a45da13be09951759397666c",
+      "version": "0.1.dev15566+g7473c3dff.d20261110"
+    },
+    "hg9": {
+      "extensions": "hg9_ext",
+      "files": 5449,
+      "kind": "full",
+      "sha256": "2a4efa3dd1108eea893a1e662b6e23c378c94242f46226220b83c6ee7ea9c37c",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "hisparse_pp_pull": {
+      "files": 3,
+      "kind": "hisparse",
+      "sha256": "1c10fcae5f2ba723315528619d5f3c4304e5a8b2b930c98f01a27a4371fd3aaf",
+      "version": "0.1.dev1+ge75ab15c5"
+    },
+    "hisparse_pp_pull_tp_idx": {
+      "files": 7,
+      "kind": "hisparse",
+      "sha256": "e4b954c73f42592c496e0679e3d9c488be61ba743b944f24564b8de751bbcb50",
+      "version": "0.1.dev1+ge75ab15c5"
+    },
+    "kc1_glm_p16": {
+      "extensions": "kc1_glm_p16_ext",
+      "files": 5451,
+      "kind": "full",
+      "sha256": "655796431ec3575b033202a43ff1ffa8f4774bdd568dd68e434b7c66437b677f",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_glm_p16_dp4": {
+      "extensions": "kc1_glm_p16_dp4_ext",
+      "files": 5471,
+      "kind": "full",
+      "sha256": "5dac9443d2d30c1d4b5ecd7e4dd290aaac4597ed92196266e24f362868dd7e27",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_glm_p16_dp4_leash": {
+      "extensions": "kc1_glm_p16_dp4_ext",
+      "files": 5473,
+      "kind": "full",
+      "sha256": "4dc989ebab0df94f7762806aeaebb573e6574e9fa5118c5db36f37077f4bf426",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_glm_p16_opt12": {
+      "extensions": "kc1_glm_p16_opt12_ext",
+      "files": 5451,
+      "kind": "full",
+      "sha256": "b4a4d4b3c4da40be018928340705b539a5ba10bd2ac32df4144127c50d6dc5a2",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_glm_p16_p10_hk0118": {
+      "extensions": "kc1_glm_p16_p10_hk0118_ext",
+      "files": 5460,
+      "kind": "full",
+      "sha256": "833905c70482c619701744153b3aae8eca0ee038f6217c93979eb2ec05471f59",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_glm_p16_p10bubbleopt": {
+      "extensions": "kc1_glm_p16_p10bubbleopt_ext",
+      "files": 5453,
+      "kind": "full",
+      "sha256": "697c70fc8b9e0de3ead779bf92a4269a5fb226d7749a10d2b60628ba2661f616",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_glm_p16_p1opt": {
+      "extensions": "kc1_glm_p16_p1opt_ext",
+      "files": 5451,
+      "kind": "full",
+      "sha256": "8d2d9c3e245892822e9b42ae09925af5834a9028a1e2bf8ea64b4b949913648c",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_glm_p16_p2opt": {
+      "extensions": "kc1_glm_p16_p2opt_ext",
+      "files": 5451,
+      "kind": "full",
+      "sha256": "e9c1db2f5c97cea00ed7f3b4f9fa99b1d404ba9dcbaad72ada16b7ea1ffc1cc2",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_glm_p16_p3kvopt": {
+      "extensions": "kc1_glm_p16_p3kvopt_ext",
+      "files": 5453,
+      "kind": "full",
+      "sha256": "52025eae1e4b2c4d8ca8e1a86733846c3d62043f823042a40430c62bbc30302c",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_glm_p16_p4route": {
+      "extensions": "kc1_glm_p16_p4route_ext",
+      "files": 5453,
+      "kind": "full",
+      "sha256": "9bd9bf86ecda04fbad33490b455792c545ef2c97f1cd3f454416c8ca7b676cc6",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_glm_p16_p6cg3x": {
+      "extensions": "kc1_glm_p16_p6cg3x_ext",
+      "files": 5453,
+      "kind": "full",
+      "sha256": "f51a75e12c972f3e4cacd810e09a42229a7e575f46368bfbcb4fb6f50ad35e05",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_glm_p16_p7grpopt": {
+      "extensions": "kc1_glm_p16_p7grpopt_ext",
+      "files": 5453,
+      "kind": "full",
+      "sha256": "8233c98f6537fb730f9f0ab3958adb4d2f05000b806751b22203f21f981b102d",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_glm_p16_p9hostopt": {
+      "extensions": "kc1_glm_p16_p9hostopt_ext",
+      "files": 5453,
+      "kind": "full",
+      "sha256": "f9862f7d43595292d76fa1ed2baad480a4645398b2340eed61c2ef51e4730f4b",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_glm_p16_storeopt": {
+      "extensions": "kc1_glm_p16_storeopt_ext",
+      "files": 5451,
+      "kind": "full",
+      "sha256": "3a7f2f1d56bab91101bb86abce565d9fc1a21a6a79fb54e81af90a13f2787558",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_mistral4_p16_dp4": {
+      "extensions": "kc1_mistral4_p16_dp4_ext",
+      "files": 5484,
+      "kind": "full",
+      "sha256": "dbeb62a6d774bdd857ed668f49c35605ea8e2c58c4cc48c069229395ce96cd92",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_mistral4_p16_dp4_786k": {
+      "extensions": "kc1_mistral4_p16_dp4_786k_ext",
+      "files": 5489,
+      "kind": "full",
+      "sha256": "79d5414363522f99c565201bb66752eb17dbe7013b836dd9690739ccda3c9664",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "kc1_mistral4_p16_dp4_786k_leash": {
+      "extensions": "kc1_mistral4_p16_dp4_786k_ext",
+      "files": 5489,
+      "kind": "full",
+      "sha256": "85d85f55845657922e66117747579e636ff004c6485351d8c2c50570026cc67c",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "popt1": {
+      "extensions": "popt1_ext",
+      "files": 5436,
+      "kind": "full",
+      "sha256": "5bd779c1902065b67471d244d9cb579d5e56246f2f3ee2f573d198abf8eb8a1b",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "popt2": {
+      "extensions": "popt2_ext",
+      "files": 5436,
+      "kind": "full",
+      "sha256": "941a508e8519e4effcdc77ca02eee640c3ba794fee95df8f2277df6951d480bd",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "popt3": {
+      "extensions": "popt3_ext",
+      "files": 5436,
+      "kind": "full",
+      "sha256": "7c26eedd35da851c23b42c59d21cfca56b35667118c9638d81bed370b4f81792",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "popt4": {
+      "extensions": "popt4_ext",
+      "files": 5436,
+      "kind": "full",
+      "sha256": "06cb95f9e680742b378e9fbe2c696eada513c0515a09784203847a2263a8edcd",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "popt5": {
+      "extensions": "popt5_ext",
+      "files": 5436,
+      "kind": "full",
+      "sha256": "2ff4cc7739abd77fd63055075252b0f68c1f2a48366972d6f1d52d3f00fb8af7",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    },
+    "pprof1": {
+      "extensions": "pprof1_ext",
+      "files": 5436,
+      "kind": "full",
+      "sha256": "9f88114b6d2b4107805f588d1307766dba1405c3302e545619bf0be4175892d3",
+      "version": "0.1.dev15520+g1266fb636.d20261029"
+    }
+  }
+}
